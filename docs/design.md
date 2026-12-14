@@ -732,8 +732,9 @@ byte-identical for any `--threads`.
 
 Failures go to stderr as readable text with names, never ids: for an unsafe end configuration the
 property instances and which end; for cyclic stringent rules the cycle and the property behind
-each step. Exit codes: 0 success; 2 the stringent rules are cyclic; 3 the initial or target
-configuration is unsafe; 1 anything else (unreadable input, invalid model, task too large).
+each step. Exit codes: 0 success; 3 the initial or target configuration is unsafe; 4 the stringent
+rules are cyclic; 2 a usage error (clap's default); 1 anything else (unreadable input, invalid
+model, task too large).
 
 ## 13. `cursor-testkit` and the test strategy
 
