@@ -1,0 +1,28 @@
+{
+  "routers": ["R1", "R2", "R3", "R4"],
+  "links": [
+    {"a": "R1", "b": "R2", "weight": 10},
+    {"a": "R1", "b": "R3", "weight": 10},
+    {"a": "R1", "b": "R4", "weight": 10},
+    {"a": "R2", "b": "R3", "weight": 10},
+    {"a": "R2", "b": "R4", "weight": 10},
+    {"a": "R3", "b": "R4", "weight": 10}
+  ],
+  "ibgp": [
+    {"a": "R1", "b": "R2", "kind": "peer"},
+    {"a": "R1", "b": "R3", "kind": "peer"},
+    {"a": "R1", "b": "R4", "kind": "peer"},
+    {"a": "R2", "b": "R3", "kind": "peer"},
+    {"a": "R2", "b": "R4", "kind": "peer"},
+    {"a": "R3", "b": "R4", "kind": "peer"}
+  ],
+  "external": [{"router": "R3", "prefix": "d"}],
+  "updates": [
+    {"id": "rm-R1-R4", "deltas": [{"remove_session": {"a": "R1", "b": "R4"}}]},
+    {"id": "rm-R2-R3", "deltas": [{"remove_session": {"a": "R2", "b": "R3"}}]},
+    {"id": "rm-R3-R4", "deltas": [{"remove_session": {"a": "R3", "b": "R4"}}]},
+    {"id": "rr-R1-R3", "deltas": [{"set_session": {"a": "R1", "b": "R3", "kind": "client"}}]},
+    {"id": "rr-R2-R4", "deltas": [{"set_session": {"a": "R2", "b": "R4", "kind": "client"}}]}
+  ],
+  "properties": [{"reachability": {"src": "*", "prefix": "d"}}]
+}

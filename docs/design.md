@@ -155,7 +155,8 @@ the decision to switch is taken outside this crate.
   separately. Internally every link is two directed links.
 - iBGP `kind` is `"peer"` or `"client"`. `"client"` means **`b` is a route-reflector client of `a`**.
 - External route attributes default to `local_pref` 100, `as_path_len` 0, `origin` 0, `med` 0.
-- `ibgp`, `external`, `updates` and `properties` may be omitted (empty).
+- `ibgp`, `external`, `updates` and `properties` may be omitted (empty); `routers` and `links` are
+  required (`"links": []` for a network without links). Unknown fields are rejected.
 - Deltas, one object with one key each:
   `set_weight {a, b, weight}` (both directions; add `"directed": true` for `a -> b` only),
   `add_link {a, b, weight}`, `remove_link {a, b}`,
@@ -205,6 +206,22 @@ Helpers the engine needs: number of routers / updates / prefixes; a CSR of incom
 per router; `igp_is_dynamic()` (some link fact is not `Always`); `links_change_existence()` (some
 link is added or removed); `bgp_is_dynamic()`.
 
+Orders the rest of the code may rely on:
+
+- spec link `i` becomes the directed links `2i` (`a -> b`) and `2i + 1` (`b -> a`); links added by
+  updates follow in update order, so the reverse of directed link `l` is always `l ^ 1`;
+- sessions and external routes: initial facts in spec order, then facts created by updates in
+  update order; a changed fact keeps its slot with `Before(u)` and its replacement is appended with
+  `After(u)`;
+- prefixes: order of first appearance (initial external routes, then deltas). A prefix exists only
+  if some external route, initial or added, names it;
+- property instances: spec order; a wildcard source is the outer loop and a wildcard destination
+  the inner loop, both ascending; wildcard pairs with `src == dst` are skipped and exact duplicates
+  dropped, so an instance's index in `Network::properties` is a unique provenance id.
+
+A directed link counts as one element for the "touched by at most one update" rule; `add_link`,
+`remove_link` and an undirected `set_weight` touch both directions.
+
 No function in this crate evaluates a configuration at a concrete assignment.
 
 ## 5. `cursor-rules`
@@ -232,8 +249,12 @@ impl ClauseDb {
 pub struct Levels { pub level_of: Vec<u32>, pub levels: Vec<Vec<UpdateId>> }   // levels[0] is applied first
 pub fn synthesize_levels(db: &ClauseDb, num_updates: usize) -> Result<Levels, SynthError>;
 pub fn sequence(levels: &Levels) -> Vec<UpdateId>;
-pub fn check_sequence(db: &ClauseDb, seq: &[UpdateId]) -> Result<(), usize>;   // Err(clause index)
+pub fn check_sequence(db: &ClauseDb, seq: &[UpdateId], num_updates: usize) -> Result<(), CheckError>;
 ```
+
+`check_sequence` takes the update count so that it can reject a sequence that is not a permutation
+of `0..num_updates`; `CheckError::Violated { clause }` carries the clause index. A clause holding
+both `v_u` and `NOT v_u` is never true: `normalize` drops it, and synthesis and the check ignore it.
 
 - `normalize`: sort literals inside each clause; sort clauses canonically; drop duplicates (keep the
   smallest provenance id); drop every clause that is a superset of another clause (it is implied,
