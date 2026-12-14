@@ -487,7 +487,7 @@ fn primary_prefix_waypoint_sources() {
             Scenario::Mcrr2Fm,
             Scenario::Fm2Msrr,
         ] {
-            for egresses in [None, Some(1), Some(3)] {
+            for egresses in [None, Some(2), Some(3), Some(n)] {
                 let p = Params {
                     primary_prefix: true,
                     egresses,
@@ -495,7 +495,8 @@ fn primary_prefix_waypoint_sources() {
                 };
                 let lay = layout(sc, &t, &p).unwrap();
                 let primary = lay.primary_egress.unwrap();
-                assert_eq!(primary, lay.egresses[0]);
+                let backup = lay.backup_egress.unwrap();
+                assert_eq!((primary, backup), (lay.egresses[0], lay.egresses[1]));
                 let spec = generate(sc, &t, &p).unwrap();
                 let mut got = BTreeSet::new();
                 for prop in &spec.properties {
@@ -505,34 +506,48 @@ fn primary_prefix_waypoint_sources() {
                         got.insert(wp.src.clone());
                     }
                 }
-                // Clusters by their members, recomputed here from the layout's cluster indices.
+                // Clusters by their members (reflector included), recomputed here from the
+                // layout's cluster indices.
                 let cluster_of = &lay.cluster_of;
                 let members = |c: u32| (0..n).filter(move |&x| cluster_of[x] == c);
                 let expect: BTreeSet<String> = (0..n)
                     .filter(|&x| {
-                        let x32 = x as u32;
-                        let non_primary_egress = x32 != primary && lay.egresses.contains(&x32);
                         let c = lay.cluster_of[x];
                         let has_primary = members(c).any(|y| y as u32 == primary);
-                        let has_egress = members(c).any(|y| lay.egresses.contains(&(y as u32)));
-                        !non_primary_egress && (has_primary || !has_egress)
+                        let has_backup = members(c).any(|y| y as u32 == backup);
+                        x as u32 != backup && (has_primary || !has_backup)
                     })
                     .map(|x| t.names[x].clone())
                     .collect();
                 assert_eq!(got, expect, "{sc} on {ts} with {egresses:?}");
                 if !sc.is_multi_cluster() {
-                    assert_eq!(got.len(), n - lay.egresses.len() + 1);
+                    assert_eq!(got.len(), n - 1);
                 }
-                // The primary route is the only one with local preference 200.
-                let lp200: Vec<_> = spec
+                // `primary` is announced by the primary egress with local preference 200 and the
+                // backup egress with 100, by no one else.
+                let mut announcers: Vec<(&str, u32)> = spec
                     .external
                     .iter()
-                    .filter(|e| e.local_pref == 200)
+                    .filter(|e| e.prefix == "primary")
+                    .map(|e| (e.router.as_str(), e.local_pref))
                     .collect();
-                assert_eq!(lp200.len(), 1);
-                assert_eq!(lp200[0].router, t.names[primary as usize]);
-                assert_eq!(lp200[0].prefix, "primary");
+                announcers.sort_unstable();
+                let mut want = vec![
+                    (t.names[primary as usize].as_str(), 200),
+                    (t.names[backup as usize].as_str(), 100),
+                ];
+                want.sort_unstable();
+                assert_eq!(announcers, want, "{sc} on {ts} with {egresses:?}");
             }
+            // One egress cannot provide a primary and a backup.
+            let p = Params {
+                primary_prefix: true,
+                egresses: Some(1),
+                ..Params::default()
+            };
+            let err = generate(sc, &t, &p).unwrap_err().to_string();
+            assert!(err.contains("primary_prefix"), "{sc} on {ts}: {err}");
+            assert!(layout(sc, &t, &p).is_err());
         }
     }
 }

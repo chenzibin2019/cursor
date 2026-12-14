@@ -2,14 +2,16 @@
 //!
 //! ```text
 //! cargo run -p cursor-testkit --release --example bgp_stress -- <scenario> <topology> \
-//!     [--shared-prefix] [--primary-prefix] [--threads N] [--seed S]
+//!     [--shared-prefix] [--primary-prefix] [--threads N] [--seed S] [--max-nodes N] \
+//!     [--max-cubes N]
 //! ```
 //!
 //! Generates the instance with `cursor-scenarios` (default parameters apart from the flags),
-//! lowers it, runs `synthesize`, and prints the outcome, every counter and the wall time of
-//! every phase: generate, lower, analyze (slice with the RMG, run, merge), normalize, levels,
-//! check. When `synthesize` fails after the symbolic phase, the counters come from a separate
-//! `analyze` run.
+//! lowers it, runs `synthesize` (default options apart from the threads and the two budgets,
+//! `Options::max_bdd_nodes` and `Options::max_cubes_per_property`), and prints the outcome,
+//! every counter and the wall time of every phase: generate, lower, analyze (slice with the
+//! RMG, run, merge), normalize, levels, check. When `synthesize` fails after the symbolic
+//! phase, the counters come from a separate `analyze` run.
 
 use std::process::ExitCode;
 use std::time::Instant;
@@ -20,7 +22,7 @@ use cursor_scenarios::{generate, topology, Params, Scenario};
 
 fn usage() -> ExitCode {
     eprintln!(
-        "usage: bgp_stress <scenario> <topology> [--shared-prefix] [--primary-prefix] [--threads N] [--seed S]"
+        "usage: bgp_stress <scenario> <topology> [--shared-prefix] [--primary-prefix] [--threads N] [--seed S] [--max-nodes N] [--max-cubes N]"
     );
     ExitCode::from(2)
 }
@@ -60,14 +62,15 @@ fn main() -> ExitCode {
         match args[i].as_str() {
             "--shared-prefix" => params.shared_prefix = true,
             "--primary-prefix" => params.primary_prefix = true,
-            "--threads" | "--seed" if i + 1 < args.len() => {
+            "--threads" | "--seed" | "--max-nodes" | "--max-cubes" if i + 1 < args.len() => {
                 let Ok(v) = args[i + 1].parse::<u64>() else {
                     return usage();
                 };
-                if args[i] == "--threads" {
-                    opts.threads = v as usize;
-                } else {
-                    params.seed = v;
+                match args[i].as_str() {
+                    "--threads" => opts.threads = v as usize,
+                    "--seed" => params.seed = v,
+                    "--max-nodes" => opts.max_bdd_nodes = v as usize,
+                    _ => opts.max_cubes_per_property = v as usize,
                 }
                 i += 1;
             }
@@ -113,6 +116,10 @@ fn main() -> ExitCode {
         net.num_prefixes(),
         net.num_updates(),
         net.properties.len()
+    );
+    println!(
+        "options: max_bdd_nodes {} max_cubes_per_property {}",
+        opts.max_bdd_nodes, opts.max_cubes_per_property
     );
     println!("time: generate {t_gen:.3?} lower {t_lower:.3?}");
 

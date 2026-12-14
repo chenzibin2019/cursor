@@ -59,8 +59,8 @@ pub struct GenArgs {
     /// Every egress also announces the prefix `shared` (single- and multi-cluster scenarios).
     #[arg(long)]
     pub shared_prefix: bool,
-    /// Every egress also announces `primary`, the first with a higher local preference, and
-    /// waypoint properties require routers to use the first egress.
+    /// The first egress (local preference 200) and the second (100) also announce `primary`,
+    /// and waypoint properties require routers to keep using the first; needs 2 egresses.
     #[arg(long)]
     pub primary_prefix: bool,
     /// Weight changes are two directed updates per link instead of one.

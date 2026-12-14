@@ -29,7 +29,7 @@ Everything except `stats` is identical for any --threads.
 Exit codes:
   0  success
   1  any other failure: unreadable input, invalid JSON, invalid model, unsupported input,
-     cube or BDD budget exceeded, unwritable output
+     cube or BDD node budget exceeded (--max-cubes, --max-nodes), unwritable output
   2  usage error (malformed command line)
   3  the initial or the target configuration violates a property
   4  the stringent rules are cyclic, so the level-based synthesis finds no order (a safe
@@ -52,6 +52,10 @@ pub struct SynthArgs {
     /// Largest number of cubes the violation of one property instance may have.
     #[arg(long, value_name = "N", default_value_t = Options::default().max_cubes_per_property)]
     pub max_cubes: usize,
+    /// Largest number of BDD nodes one task may hold (a task: the properties towards one IGP
+    /// destination, or the BGP prefixes announced by the same egress routers).
+    #[arg(long, value_name = "N", default_value_t = Options::default().max_bdd_nodes)]
+    pub max_nodes: usize,
     /// Add a `stats` object with counters and phase times.
     #[arg(long)]
     pub stats: bool,
@@ -124,7 +128,7 @@ fn run_inner(args: &SynthArgs, summary: &mut Summary) -> Result<(), Failure> {
         threads: args.threads,
         ecmp: !args.no_ecmp,
         max_cubes_per_property: args.max_cubes,
-        ..Options::default()
+        max_bdd_nodes: args.max_nodes,
     };
     let t = Instant::now();
     let result = synthesize(&net, &opts);
@@ -302,6 +306,9 @@ fn failure(net: &Network, e: &Error) -> Failure {
         Error::TooManyCubes { instance, limit } => Failure::other(format!(
             "the violation of {} has more than {limit} cubes (raise --max-cubes)",
             describe_instance(net, *instance)
+        )),
+        Error::TaskTooLarge { what, limit } => Failure::other(format!(
+            "{what} exceeded the budget of {limit} BDD nodes (raise --max-nodes)"
         )),
         other => Failure::other(other.describe(net).to_string()),
     }

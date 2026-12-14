@@ -18,8 +18,9 @@ const BGP_SCENARIOS: [&str; 7] = [
     "split",
 ];
 
-/// IGP instances whose stringent rules are acyclic. With the default seed 0 all four are
-/// cyclic (exit code 4), so these seeds were picked by trying seeds in order.
+/// IGP instances whose stringent rules are acyclic (one flow, the default). The seeds were
+/// picked by trying seeds in order when the default was five flows, under which seed 0 gave
+/// cyclic rules (exit code 4) for all four; they still succeed with one flow.
 const IGP_CASES: [(&str, &str, &str); 4] = [
     ("double-igp", "abilene", "3"),
     ("halve-igp", "abilene", "3"),
@@ -93,8 +94,17 @@ fn s(p: &Path) -> &str {
 }
 
 fn gen(dir: &Path, scenario: &str, topo: &str, seed: &str) -> PathBuf {
-    let file = dir.join(format!("{scenario}-{}-{seed}.json", topo.replace(':', "_")));
-    let r = run(&[
+    gen_with(dir, scenario, topo, seed, &[])
+}
+
+/// `gen` with extra generator flags, which also go into the file name.
+fn gen_with(dir: &Path, scenario: &str, topo: &str, seed: &str, extra: &[&str]) -> PathBuf {
+    let file = dir.join(format!(
+        "{scenario}-{}-{seed}{}.json",
+        topo.replace(':', "_"),
+        extra.concat()
+    ));
+    let mut args = vec![
         "gen",
         scenario,
         "--topology",
@@ -103,7 +113,9 @@ fn gen(dir: &Path, scenario: &str, topo: &str, seed: &str) -> PathBuf {
         seed,
         "-o",
         s(&file),
-    ]);
+    ];
+    args.extend_from_slice(extra);
+    let r = run(&args);
     assert_eq!(r.code, 0, "gen {scenario} {topo}: {}", r.stderr);
     assert!(r.stdout.is_empty(), "gen -o writes nothing to stdout");
     assert!(r.stderr.contains(scenario), "summary line: {}", r.stderr);
@@ -288,8 +300,15 @@ fn output_independent_of_threads() {
     ]);
     assert_eq!(r.code, 0, "{}", r.stderr);
     instances.push(big);
-    // A cyclic instance: the failure message must not depend on the thread count either.
-    instances.push(gen(&dir, "double-igp", "abilene", "0"));
+    // A cyclic instance (five flows; the default of one flow gives an acyclic one here): the
+    // failure message must not depend on the thread count either.
+    let cyclic = gen_with(&dir, "double-igp", "abilene", "0", &["--flows", "5"]);
+    assert_eq!(
+        run(&["synth", s(&cyclic)]).code,
+        4,
+        "abilene seed 0 with five flows is cyclic"
+    );
+    instances.push(cyclic);
     for instance in &instances {
         let one = run(&["synth", s(instance), "--rules", "--threads", "1"]);
         let four = run(&["synth", s(instance), "--rules", "--threads", "4"]);
@@ -441,6 +460,26 @@ fn synth_input_errors() {
 }
 
 #[test]
+fn budgets_name_their_option() {
+    let dir = scratch("budgets_name_their_option");
+    let file = dir.join("h.json");
+    std::fs::write(&file, HAND_WRITTEN).unwrap();
+    // The hand-written instance needs more than one BDD node and has two cubes.
+    assert_failure(
+        &run(&["synth", s(&file), "--max-nodes", "1"]),
+        &["BDD nodes", "--max-nodes"],
+    );
+    assert_failure(
+        &run(&["synth", s(&file), "--max-cubes", "1"]),
+        &["cubes", "--max-cubes"],
+    );
+    // A budget large enough changes nothing.
+    let r = run(&["synth", s(&file), "--max-nodes", "1000000"]);
+    assert_eq!(r.code, 0, "{}", r.stderr);
+    assert_eq!(r.stdout, run(&["synth", s(&file)]).stdout);
+}
+
+#[test]
 fn usage_errors_exit_2() {
     assert_eq!(run(&["synth"]).code, 2);
     assert_eq!(run(&["synth", "x.json", "--threads", "many"]).code, 2);
@@ -469,6 +508,9 @@ fn help_lists_scenarios_topologies_and_exit_codes() {
     }
     let r = run(&["synth", "--help"]);
     assert_eq!(r.code, 0);
+    for option in ["--max-cubes <N>", "--max-nodes <N>"] {
+        assert!(r.stdout.contains(option), "synth help lists {option}");
+    }
     for code in ["  0  ", "  1  ", "  2  ", "  3  ", "  4  "] {
         assert!(
             r.stdout.contains(code),

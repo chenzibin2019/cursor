@@ -128,7 +128,7 @@ impl FromStr for Scenario {
 ///   `fm2mcrr`, `mcrr2fm` and `fm2msrr`; the single-cluster scenarios always use one reflector;
 /// - `flows` at least 1 for the IGP scenarios; ignored by the others;
 /// - `shared_prefix` and `primary_prefix` only for `fm2scrr`, `scrr2fm`, `fm2mcrr`, `mcrr2fm`,
-///   `fm2msrr`;
+///   `fm2msrr`; `primary_prefix` needs at least two egress routers (the primary and the backup);
 /// - `directed_updates` only for the scenarios with `w-` updates (`fm2msrr`, `double-igp`,
 ///   `halve-igp`).
 ///
@@ -144,12 +144,14 @@ pub struct Params {
     pub egresses: Option<usize>,
     /// Number of route reflectors of the multi-cluster scenarios. Default `max(2, n / 20)`.
     pub clusters: Option<usize>,
-    /// Number of waypoint flows of the IGP scenarios. Default 5.
+    /// Number of waypoint flows of the IGP scenarios. Default 1: the stringent rules of different
+    /// flows often contradict each other, so more flows make cyclic instances much more likely.
     pub flows: usize,
     /// Every egress also announces the prefix `shared`.
     pub shared_prefix: bool,
-    /// Every egress also announces the prefix `primary`, the first one with a higher local
-    /// preference, and waypoint properties ask that it be used.
+    /// The first two egresses announce the prefix `primary`, the first one (the primary egress)
+    /// with a higher local preference than the second (the backup egress), and waypoint
+    /// properties ask that the primary egress stay selected.
     pub primary_prefix: bool,
     /// Weight changes are two directed updates per link instead of one.
     pub directed_updates: bool,
@@ -162,7 +164,7 @@ impl Default for Params {
             weight_max: 100,
             egresses: None,
             clusters: None,
-            flows: 5,
+            flows: 1,
             shared_prefix: false,
             primary_prefix: false,
             directed_updates: false,
@@ -183,6 +185,9 @@ pub struct Layout {
     /// The egress announcing `primary` with the higher local preference: the first egress, when
     /// `primary_prefix` is set.
     pub primary_egress: Option<u32>,
+    /// The other egress announcing `primary`, with the lower local preference: the second
+    /// egress, when `primary_prefix` is set.
+    pub backup_egress: Option<u32>,
     /// `acquisition` and `split` only: 0 = side A, 1 = side B; otherwise empty.
     pub side_of: Vec<u8>,
     /// Per topology edge, the base weight `w` of the scenario table.
@@ -272,6 +277,17 @@ fn validate(scenario: Scenario, topo: &Topology, p: &Params) -> Result<(), GenEr
     if p.primary_prefix && !prefix_flags_apply {
         return unused("primary_prefix", "true".into());
     }
+    if p.primary_prefix {
+        // Mirrors the default of `layout` for these scenarios.
+        let k = p.egresses.unwrap_or((n / 10).max(2).min(n));
+        if k < 2 {
+            return Err(param(
+                "egresses",
+                k,
+                "primary_prefix needs at least 2 egress routers (a primary and a backup)",
+            ));
+        }
+    }
     if p.directed_updates && !scenario.has_weight_updates() {
         return unused("directed_updates", "true".into());
     }
@@ -305,6 +321,7 @@ pub fn layout(scenario: Scenario, topo: &Topology, params: &Params) -> Result<La
         cluster_of: Vec::new(),
         egresses: Vec::new(),
         primary_egress: None,
+        backup_egress: None,
         side_of: Vec::new(),
         weights,
     };
@@ -367,28 +384,45 @@ pub fn layout(scenario: Scenario, topo: &Topology, params: &Params) -> Result<La
     }
     lay.egresses.sort_unstable();
     if params.primary_prefix {
+        // `validate` has made sure that there are two egresses.
         lay.primary_egress = Some(lay.egresses[0]);
+        lay.backup_egress = Some(lay.egresses[1]);
     }
     Ok(lay)
 }
 
 /// The sources of the `primary_prefix` waypoint properties (design.md, section 11,
-/// "Properties"): every router that is not a non-primary egress and whose cluster contains the
-/// primary egress or no egress at all. Ascending.
+/// "Properties"): the routers that select the primary egress `p`'s route in both end
+/// configurations under the BGP model of design.md, section 9. Ascending.
+///
+/// Only `p` (local preference 200) and the backup egress `b` (100) announce `primary`. In the
+/// model, a route learned over eBGP or from a client (class 0) beats one learned from a peer or a
+/// reflector (class 1) before local preference is compared.
+///
+/// - Full mesh: `p` and `b` each select their own route (class 0); every other router learns
+///   both from peers (class 1) and takes `p`'s by local preference. So: every router but `b`.
+/// - Cluster layout, a cluster counting its reflector `R`. `R`'s eBGP- and client-learned
+///   routes contain `p`'s if `p` is in the cluster, `b`'s if `b` is. With `p` in the cluster,
+///   `R` selects `p` (local preference decides among class 0, also when `R` is `b`). With `b`
+///   but not `p`, `R` selects `b` (class 0 against `p`'s class 1). With neither, `R` learns
+///   from the other reflectors, whose best eBGP or client routes are `p`'s or `b`'s, and selects
+///   `p` by local preference. A client other than `p` and `b` has no class 0 route and selects
+///   what its reflector reflects. `p` and `b` select their own route unless they are a
+///   reflector, covered above.
+///
+/// Both together: every `x != b` whose cluster contains `p` or does not contain `b`. (`b` as a
+/// reflector with `p` in its cluster selects `p` in the cluster layout, but its own route in the
+/// full mesh, so it is excluded either way.)
 pub fn primary_sources(lay: &Layout) -> Vec<u32> {
-    let Some(primary) = lay.primary_egress else {
+    let (Some(primary), Some(backup)) = (lay.primary_egress, lay.backup_egress) else {
         return Vec::new();
     };
-    let mut has_egress = vec![false; lay.reflectors.len()];
-    for &e in &lay.egresses {
-        has_egress[lay.cluster_of[e as usize] as usize] = true;
-    }
     let primary_cluster = lay.cluster_of[primary as usize];
+    let backup_cluster = lay.cluster_of[backup as usize];
     (0..lay.cluster_of.len() as u32)
         .filter(|&x| {
             let c = lay.cluster_of[x as usize];
-            let other_egress = x != primary && lay.egresses.binary_search(&x).is_ok();
-            !other_egress && (c == primary_cluster || !has_egress[c as usize])
+            x != backup && (c == primary_cluster || c != backup_cluster)
         })
         .collect()
 }
@@ -593,12 +627,13 @@ impl Builder<'_> {
             }
             prefixes.push("shared".to_string());
         }
-        if let Some(primary) = self.lay.primary_egress {
-            for (&r, e) in self.lay.egresses.iter().zip(&egress_names) {
-                let lp = if r == primary { 200 } else { 100 };
-                self.spec
-                    .external
-                    .push(ExternalSpec::new(e, "primary").local_pref(lp));
+        if let (Some(primary), Some(backup)) = (self.lay.primary_egress, self.lay.backup_egress) {
+            // Two announcers only: with every egress announcing, the violation of reachability
+            // would be a product of one alternative per egress (exponentially many cubes), and
+            // equal-preference backups would be chosen by IGP cost, which the option is not about.
+            for (r, lp) in [(primary, 200), (backup, 100)] {
+                let ext = ExternalSpec::new(self.name(r), "primary").local_pref(lp);
+                self.spec.external.push(ext);
             }
             prefixes.push("primary".to_string());
         }
