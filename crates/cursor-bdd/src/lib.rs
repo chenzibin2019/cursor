@@ -106,7 +106,8 @@ impl std::ops::Not for Bdd {
     }
 }
 
-/// A manager-local variable. A smaller index is closer to the root.
+/// A manager-local variable. Variables are numbered in creation order and a newer one (a larger
+/// index) is closer to the root, so conjoining a guard with a fresh variable makes one node.
 pub type Var = u32;
 
 /// A literal: a variable or its negation.
