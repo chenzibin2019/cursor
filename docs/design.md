@@ -457,6 +457,15 @@ Never OR violation BDDs of different instances together.
 
 ## 9. `cursor-core::bgp`
 
+### Model
+
+BiNode, as in section IV-C of the paper. It rests on two observations: only the best route among
+those learned from route-reflector clients and over eBGP is announced to iBGP peers; and such a
+route is always preferred over one learned from a non-client peer or from a route reflector. The
+second observation is implemented as the first step of the ranking (below), which makes the first
+one exact: whenever a router has a client- or eBGP-learned route, that route is its best route,
+so "announce `dbest`" and "announce the best route if it is client- or eBGP-learned" coincide.
+
 ### Route Multiplexing Graph (built once, independent of the prefix)
 
 Two nodes per router: `best(i)` and `dbest(i)` (the best route among those learned from eBGP and
@@ -466,45 +475,73 @@ from clients). Edges, each carrying the presence of the session fact that create
 - peer session between `a` and `b`: `dbest(a) -> best(b)` and `dbest(b) -> best(a)`;
 - client session, `b` a client of `a`: `best(a) -> best(b)` and `dbest(b) -> dbest(a)`.
 
-Topologically sort it once (Kahn). A cycle is an error naming the routers on it: the paper's model
-assumes a DAG.
+Topologically sort it once (Kahn) over all edges, whatever their presence. A cycle is an error
+naming the routers on it: the paper's model assumes a DAG. (It happens when the client relation of
+the two configurations taken together is cyclic.)
 
 ### Routes, classes, tasks
 
-Prefixes with identical sets of external facts (router, attributes, presence) form one **class**.
-Inside a class a route is identified by the index of its external fact; its egress is that fact's
-router. Classes with the same set of egress routers form one **task**, so the label DAGs towards
-those egress routers are computed once per task, in the task's own manager. Nothing is passed
-between managers.
+Prefixes with identical sets of external facts (router, attributes, presence) form one **class**
+and are computed once. Inside a class a route is identified by the index of its external fact; its
+egress is that fact's router. Classes with the same set of egress routers form one **task**, so
+that IGP results towards those routers are computed once per task, in the task's own manager.
+Nothing is passed between managers.
 
 ### Propagation (push-based)
 
 Seed `dbest(e)` with each external route at `e`, guarded by its presence. Visit RMG nodes in
-topological order; a node with an empty inbox is skipped. At a visited node, select (below), store
-the result, and for every out-edge push each `(route, guard AND edge presence)` that is not empty
-into the target's inbox. Routers with nothing to announce cost nothing.
+topological order; only nodes whose inbox is not empty are visited (keep the pending nodes in a
+heap keyed by topological position). At a visited node, select (below), store the result, and for
+every out-edge push each `(route, guard AND edge presence)` that is not empty into the target's
+inbox. Routers with nothing to announce cost nothing: in a full mesh the pull form of Eq. 6 looks
+at every in-edge of every node, pushing only follows the edges that leave a router with a route.
 
-Selection at a node of router `i` is `sweep` over the inbox with this key, smaller is better:
+An inbox entry is `(route, guard, class)`: class 0 for everything in `dbest(i)`'s inbox and for
+what `best(i)` receives from `dbest(i)`; class 1 for what `best(i)` receives from peers and route
+reflectors. Entries with the same route and class are OR-ed together first.
 
-1. class: 0 for everything in `dbest(i)`'s inbox and for the candidate arriving at `best(i)` from
-   `dbest(i)`; 1 for candidates arriving at `best(i)` from peers and route reflectors (BiNode:
-   client- and eBGP-learned routes win);
+### Selection at a node of router `i`
+
+The ranking key, smaller is better:
+
+1. class;
 2. `u32::MAX - local_pref`; 3. `as_path_len`; 4. `origin`; 5. `med`;
 6. 0 if the egress is `i` itself (learned over eBGP here), else 1;
 7. IGP cost from `i` to the egress (0 if the egress is `i`);
 8. egress router id; 9. route index.
 
-A route is a candidate at `i` only in states where `i` can reach its egress in the IGP. Expand each
-inbox entry `(route, g)` by the labels of `i` in the label DAG towards the route's egress: one
-candidate per label with that label's cost in the key and guard `g AND label.guard`. With a static
-IGP there is one label with guard TRUE.
+A route is usable at `i` only in states where `i` can reach its egress in the IGP: every candidate
+guard is conjoined with `reach(i, egress)`.
 
-Two algebras over the same traversal:
+Steps 1 to 6 are plain numbers; only step 7 needs the IGP, and only between routes with different
+egress routers. So the walk goes **tier by tier**, a tier being the candidates with equal steps 1
+to 6, best tier first, carrying the set of states already taken:
 
-- **Presence**: one BDD per node (has any route), joined by OR, no label DAGs. Used when every
-  property instance of the class is reachability, no update adds or removes a link, and the static
-  IGP graph lets every router reach every egress of the class.
-- **Selection**: `Sym<route index>` per node, as described. Used otherwise.
+- a tier whose candidates all have the same egress needs no cost: take them in order of route
+  index, each with `guard AND reach(i, egress)`;
+- a tier with several egress routers is expanded by the labels of `i` in the weighted label DAG
+  towards each egress: one candidate per (entry, label) with key `(cost, egress, route)` and guard
+  `guard AND label.guard` (the label guards already imply reachability);
+- stop as soon as every state is taken.
+
+A node with a single candidate needs no BDD operation beyond the reachability conjunction.
+
+### IGP information, on demand and cached per task
+
+- `reach(i, e)`: TRUE for every pair when no update adds or removes a link and the static graph
+  is connected; a static component check when no update adds or removes a link; otherwise
+  `settled` of a run on the `connectivity` graph towards `e`'s component (section 7).
+- Weighted label DAG towards `e` (all routers): computed the first time a tier with several
+  egress routers needs it, or a waypoint or multi-path property does.
+
+With weight changes only, reachability properties therefore never run the IGP at all.
+
+### Collapsed mode
+
+When every property instance of a class is reachability and `reach` is TRUE for every pair, which
+route a router selects cannot change whether it has one. Then every external fact of the class is
+seeded as the same pseudo-route, and the propagation computes "has a route" with one guard per
+node.
 
 ### Properties for external destinations (Eq. 9)
 
@@ -512,14 +549,19 @@ For source `i` and a class, with `best(i)` as `Sym<route>`:
 
 - reachability: violated where no route is selected;
 - waypoint `via`: OR over routes `r` of `selected(r) AND avoid(i)` in the label DAG towards
-  `egress(r)` (the path ends at the egress, so `via == egress(r)` is satisfied);
+  `egress(r)` (the path ends at the egress, so `via == egress(r)` is satisfied; so is `via == i`);
 - multi-path `k`: complement of the OR over routes of `selected(r) AND (i has k paths to egress(r))`.
 
 Then the same corner checks and cover extraction as in section 8.
 
-Model limits to keep (documented, not fixed): MED is compared across all neighbours; an iBGP
-session exists whenever it is configured, without requiring IGP reachability between its
-endpoints; external routes are guarded inputs at egress routers.
+### Limits of the model (documented, not fixed)
+
+MED is compared across all neighbours. An iBGP session exists whenever it is configured, without
+requiring IGP reachability between its endpoints. External routes are guarded inputs at egress
+routers; the customer / peer / provider split of the paper's Case 3 is not built. A router always
+prefers its own eBGP-learned route, and a reflector a client-learned one, whatever the local
+preference of a route learned from elsewhere: that is the BiNode assumption above, not BGP's
+decision process, and it is where this model differs from a network whose policies break it.
 
 ## 10. `cursor-core::pipeline`
 
@@ -665,14 +707,33 @@ project's reading. Every choice is a parameter.
 ## 12. `cursor-cli`
 
 ```
-cursor gen <scenario> --topology <spec> [--seed N] [--egresses K] [--clusters C] [--flows F]
-                      [--shared-prefix] [--weight-max W] [-o FILE]
-cursor synth <FILE | -> [--threads N] [--no-ecmp] [--stats] [-o FILE]
+cursor gen <scenario> --topology <spec> [--seed N] [--weight-max W] [--egresses K] [--clusters C]
+                      [--flows F] [--shared-prefix] [--primary-prefix] [--directed-updates]
+                      [--pretty] [-o FILE]
+cursor synth <FILE | -> [--threads N] [--no-ecmp] [--max-cubes N] [--stats] [--rules] [-o FILE]
 ```
 
-`synth` writes JSON: `levels` and `sequence` as update names, the number of rules, and `stats` when
-asked. Exit codes: 0 success; 2 the stringent rules are cyclic; 3 the initial or target
-configuration is unsafe; 1 anything else.
+`gen` writes the instance as JSON (compact unless `--pretty`) and a one-line summary to stderr
+(routers, links, sessions, updates, properties, reflectors, egress routers).
+
+`synth` reads an instance and writes JSON:
+
+```json
+{ "updates": 5, "rules": 3,
+  "levels": [["rr-R1-R3", "rr-R2-R4"], ["rm-R1-R4", "rm-R2-R3", "rm-R3-R4"]],
+  "sequence": ["rr-R1-R3", "rr-R2-R4", "rm-R1-R4", "rm-R2-R3", "rm-R3-R4"],
+  "rule_list": [{"one_of": ["rr-R1-R3"], "before_last_of": ["rm-R2-R3"], "property": "reachability R2 -> prefix d"}],
+  "stats": { } }
+```
+
+`rule_list` only with `--rules` (the normalized A-B rules: one of `one_of` must be applied before
+the last of `before_last_of`), `stats` only with `--stats`. Everything except `stats` is
+byte-identical for any `--threads`.
+
+Failures go to stderr as readable text with names, never ids: for an unsafe end configuration the
+property instances and which end; for cyclic stringent rules the cycle and the property behind
+each step. Exit codes: 0 success; 2 the stringent rules are cyclic; 3 the initial or target
+configuration is unsafe; 1 anything else (unreadable input, invalid model, task too large).
 
 ## 13. `cursor-testkit` and the test strategy
 
