@@ -3,4 +3,20 @@ name = "cursor-bdd"
 version.workspace = true
 edition.workspace = true
 
+[lib]
+# Criterion's options would be rejected by the libtest harness of the library itself.
+bench = false
+
 [dependencies]
+
+[dev-dependencies]
+criterion.workspace = true
+oxidd.workspace = true
+
+[[bench]]
+name = "kernel"
+harness = false
+
+[[bench]]
+name = "oxidd"
+harness = false

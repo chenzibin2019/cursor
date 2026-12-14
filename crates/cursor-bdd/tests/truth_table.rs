@@ -1,0 +1,475 @@
+//! The kernel against a truth-table reference.
+//!
+//! Points are numbered so that variable 0 is the most significant bit: in a table over `n`
+//! variables, point `p` gives variable `i` the value `(p >> (n - 1 - i)) & 1`. Then the cofactors
+//! with respect to the top variable are the two halves of the table.
+
+use cursor_bdd::{Bdd, Lit, Manager, Var};
+
+/// A small deterministic PRNG (SplitMix64), enough for test inputs.
+struct Rng(u64);
+
+impl Rng {
+    fn next(&mut self) -> u64 {
+        self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = self.0;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^ (z >> 31)
+    }
+    fn below(&mut self, n: u64) -> u64 {
+        self.next() % n
+    }
+    fn bool(&mut self) -> bool {
+        self.next() & 1 == 1
+    }
+}
+
+type Table = Vec<bool>;
+
+fn var_value(n: u32, p: usize, v: Var) -> bool {
+    (p >> (n - 1 - v)) & 1 == 1
+}
+
+fn new_manager(n: u32) -> Manager {
+    let mut m = Manager::new();
+    for _ in 0..n {
+        m.new_var();
+    }
+    m
+}
+
+/// Build the BDD of a truth table by Shannon expansion through the public operations.
+fn from_table(m: &mut Manager, t: &[bool], var: Var) -> Bdd {
+    if t.len() == 1 {
+        return if t[0] { Bdd::TRUE } else { Bdd::FALSE };
+    }
+    let (lo, hi) = t.split_at(t.len() / 2);
+    let lo = from_table(m, lo, var + 1);
+    let hi = from_table(m, hi, var + 1);
+    let x = m.lit(var, true);
+    m.ite(x, hi, lo)
+}
+
+/// Build the BDD of a truth table as a sum of minterms (a second, independent route).
+fn from_minterms(m: &mut Manager, n: u32, t: &[bool]) -> Bdd {
+    let mut f = Bdd::FALSE;
+    for (p, &bit) in t.iter().enumerate() {
+        if bit {
+            let mut cube = Bdd::TRUE;
+            for v in 0..n {
+                let l = m.lit(v, var_value(n, p, v));
+                cube = m.and(cube, l);
+            }
+            f = m.or(f, cube);
+        }
+    }
+    f
+}
+
+fn to_table(m: &Manager, n: u32, f: Bdd) -> Table {
+    (0..1usize << n)
+        .map(|p| m.eval(f, |v| var_value(n, p, v)))
+        .collect()
+}
+
+fn table_of_index(n: u32, bits: u64) -> Table {
+    (0..1usize << n).map(|p| (bits >> p) & 1 == 1).collect()
+}
+
+fn cube_bdd(m: &mut Manager, cube: &[Lit]) -> Bdd {
+    let mut c = Bdd::TRUE;
+    for l in cube {
+        let x = m.lit(l.var, l.positive);
+        c = m.and(c, x);
+    }
+    c
+}
+
+#[test]
+fn constants_and_negation() {
+    assert!(Bdd::TRUE.is_true() && Bdd::TRUE.is_const() && !Bdd::TRUE.is_false());
+    assert!(Bdd::FALSE.is_false() && Bdd::FALSE.is_const() && !Bdd::FALSE.is_true());
+    assert_eq!(!Bdd::TRUE, Bdd::FALSE);
+    assert_eq!(Bdd::TRUE.raw(), 0);
+    assert_eq!(Bdd::FALSE.raw(), 1);
+    let mut m = new_manager(2);
+    let x = m.lit(0, true);
+    assert!(!x.is_const());
+    assert_eq!(!!x, x);
+    assert_eq!(m.lit(0, false), !x);
+    assert_eq!(m.num_nodes(), 2);
+    assert_eq!(m.node_count(x), 2);
+    assert_eq!(m.node_count(Bdd::TRUE), 1);
+    assert_eq!(m.support(x), vec![0]);
+    assert!(m.support(Bdd::FALSE).is_empty());
+}
+
+#[test]
+fn all_functions_of_three_variables() {
+    const N: u32 = 3;
+    let mut m = new_manager(N);
+    let tables: Vec<Table> = (0..256).map(|b| table_of_index(N, b)).collect();
+    let fs: Vec<Bdd> = tables.iter().map(|t| from_table(&mut m, t, 0)).collect();
+
+    // Canonicity: two independent constructions agree, and distinct functions get distinct
+    // handles.
+    for (t, &f) in tables.iter().zip(&fs) {
+        assert_eq!(to_table(&m, N, f), *t);
+        assert_eq!(from_minterms(&mut m, N, t), f);
+    }
+    let mut raw: Vec<u32> = fs.iter().map(|f| f.raw()).collect();
+    raw.sort_unstable();
+    raw.dedup();
+    assert_eq!(raw.len(), 256);
+    // Every node is a function that depends on its top variable, one per complement pair:
+    // the terminal, 2/2 at level 2, (16 - 4)/2 at level 1, (256 - 16)/2 at level 0.
+    assert_eq!(m.num_nodes(), 1 + 1 + 6 + 120);
+
+    for (i, &f) in fs.iter().enumerate() {
+        let tf = &tables[i];
+        assert_eq!(fs[255 - i], !f, "negation is complement");
+        for (j, &g) in fs.iter().enumerate() {
+            let tg = &tables[j];
+            let and = m.and(f, g);
+            let or = m.or(f, g);
+            let and_not = m.and_not(f, g);
+            let xor = m.xor(f, g);
+            let expect: Table = (0..8).map(|p| tf[p] && tg[p]).collect();
+            assert_eq!(to_table(&m, N, and), expect);
+            assert_eq!(and, fs[i & j]);
+            assert_eq!(or, fs[i | j]);
+            assert_eq!(and_not, fs[i & !j & 255]);
+            assert_eq!(xor, fs[i ^ j]);
+            assert_eq!(m.intersects(f, g), i & j != 0);
+        }
+        for v in 0..N {
+            for value in [false, true] {
+                let r = m.restrict(f, v, value);
+                let expect: Table = (0..8)
+                    .map(|p| {
+                        let q = if value {
+                            p | (1 << (N - 1 - v))
+                        } else {
+                            p & !(1 << (N - 1 - v))
+                        };
+                        tf[q]
+                    })
+                    .collect();
+                assert_eq!(to_table(&m, N, r), expect);
+            }
+        }
+        assert_eq!(m.eval_uniform(f, false), tf[0]);
+        assert_eq!(m.eval_uniform(f, true), tf[7]);
+        let support: Vec<Var> = (0..N)
+            .filter(|&v| {
+                (0..8).any(|p| {
+                    let bit = 1 << (N - 1 - v);
+                    tf[p] != tf[p ^ bit]
+                })
+            })
+            .collect();
+        assert_eq!(m.support(f), support);
+    }
+
+    // ite over all triples is 16M cases; take a random sample.
+    let mut rng = Rng(7);
+    for _ in 0..20_000 {
+        let (i, j, k) = (
+            rng.below(256) as usize,
+            rng.below(256) as usize,
+            rng.below(256) as usize,
+        );
+        let r = m.ite(fs[i], fs[j], fs[k]);
+        assert_eq!(r, fs[(i & j) | (!i & k & 255)]);
+    }
+
+    // Parity of three variables: one node per level with complement edges.
+    let parity = fs[0b1001_0110];
+    assert_eq!(m.node_count(parity), 4);
+}
+
+/// Random expression over `n` variables, evaluated both as a BDD and as a truth table.
+fn random_expr(m: &mut Manager, rng: &mut Rng, n: u32, depth: u32) -> (Bdd, Table) {
+    if depth == 0 || rng.below(5) == 0 {
+        let v = rng.below(u64::from(n)) as Var;
+        let pos = rng.bool();
+        let t = (0..1usize << n)
+            .map(|p| var_value(n, p, v) == pos)
+            .collect();
+        return (m.lit(v, pos), t);
+    }
+    let (f, tf) = random_expr(m, rng, n, depth - 1);
+    let (g, tg) = random_expr(m, rng, n, depth - 1);
+    let zip = |op: fn(bool, bool) -> bool| -> Table {
+        tf.iter().zip(&tg).map(|(&a, &b)| op(a, b)).collect()
+    };
+    match rng.below(7) {
+        0 => (m.and(f, g), zip(|a, b| a && b)),
+        1 => (m.or(f, g), zip(|a, b| a || b)),
+        2 => (m.and_not(f, g), zip(|a, b| a && !b)),
+        3 => (m.xor(f, g), zip(|a, b| a != b)),
+        4 => (!f, tf.iter().map(|&a| !a).collect()),
+        5 => {
+            let (h, th) = random_expr(m, rng, n, depth - 1);
+            let t = (0..tf.len())
+                .map(|p| if tf[p] { tg[p] } else { th[p] })
+                .collect();
+            (m.ite(f, g, h), t)
+        }
+        _ => {
+            let v = rng.below(u64::from(n)) as Var;
+            let value = rng.bool();
+            let bit = 1 << (n - 1 - v);
+            let t = (0..tf.len())
+                .map(|p| tf[if value { p | bit } else { p & !bit }])
+                .collect();
+            (m.restrict(f, v, value), t)
+        }
+    }
+}
+
+#[test]
+fn random_expressions_up_to_sixteen_variables() {
+    let mut rng = Rng(42);
+    let mut m = Manager::new();
+    for round in 0..60 {
+        let n = 1 + (round % 16) as u32;
+        m.reset();
+        for _ in 0..n {
+            m.new_var();
+        }
+        for _ in 0..4 {
+            let (f, t) = random_expr(&mut m, &mut rng, n, 7);
+            assert_eq!(to_table(&m, n, f), t);
+            // Canonicity: the same function built by Shannon expansion has the same handle.
+            assert_eq!(from_table(&mut m, &t, 0), f);
+            assert_eq!(m.eval_uniform(f, false), t[0]);
+            assert_eq!(m.eval_uniform(f, true), t[t.len() - 1]);
+            let support = m.support(f);
+            for v in 0..n {
+                let bit = 1 << (n - 1 - v);
+                let depends = (0..t.len()).any(|p| t[p] != t[p ^ bit]);
+                assert_eq!(support.contains(&v), depends);
+            }
+        }
+    }
+}
+
+/// Check the four `isop` properties for `f`; returns the number of cubes.
+fn check_isop(m: &mut Manager, f: Bdd) -> usize {
+    let mut cubes: Vec<Vec<Lit>> = Vec::new();
+    let cover = m.isop(f, |c| cubes.push(c.to_vec()));
+    assert_eq!(cover, f, "returned cover equals f");
+    if f.is_false() {
+        assert!(cubes.is_empty());
+    }
+    if f.is_true() {
+        assert_eq!(cubes, vec![Vec::<Lit>::new()]);
+    }
+    let cube_fs: Vec<Bdd> = cubes.iter().map(|c| cube_bdd(m, c)).collect();
+    let mut union = Bdd::FALSE;
+    for &c in &cube_fs {
+        union = m.or(union, c);
+    }
+    assert_eq!(union, f, "emitted cubes cover exactly f");
+    for (cube, &c) in cubes.iter().zip(&cube_fs) {
+        assert!(
+            cube.windows(2).all(|w| w[0].var < w[1].var),
+            "ascending literals"
+        );
+        assert!(m.and_not(c, f).is_false(), "cube implies f");
+        for drop in 0..cube.len() {
+            let mut shorter = cube.clone();
+            shorter.remove(drop);
+            let s = cube_bdd(m, &shorter);
+            assert!(!m.and_not(s, f).is_false(), "cube is prime");
+        }
+    }
+    // Irredundant: the union of all cubes but one misses part of f.
+    let k = cube_fs.len();
+    let mut prefix = vec![Bdd::FALSE; k + 1];
+    for i in 0..k {
+        prefix[i + 1] = m.or(prefix[i], cube_fs[i]);
+    }
+    let mut suffix = Bdd::FALSE;
+    for i in (0..k).rev() {
+        let others = m.or(prefix[i], suffix);
+        assert_ne!(others, f, "cube {i} is redundant");
+        suffix = m.or(suffix, cube_fs[i]);
+    }
+    k
+}
+
+#[test]
+fn isop_all_functions_of_four_variables() {
+    const N: u32 = 4;
+    let mut m = Manager::new();
+    let mut total = 0;
+    for bits in 0..1u64 << 16 {
+        if bits % 512 == 0 {
+            m.reset();
+            for _ in 0..N {
+                m.new_var();
+            }
+        }
+        let t = table_of_index(N, bits);
+        let f = from_table(&mut m, &t, 0);
+        total += check_isop(&mut m, f);
+    }
+    assert!(total > 65_536);
+}
+
+#[test]
+fn isop_random_functions_up_to_twelve_variables() {
+    let mut rng = Rng(9);
+    let mut m = Manager::new();
+    for round in 0..40 {
+        let n = 5 + (round % 8) as u32;
+        m.reset();
+        for _ in 0..n {
+            m.new_var();
+        }
+        // Vary the density so that both sparse and dense functions appear.
+        let density = 1 + rng.below(7);
+        let t: Table = (0..1usize << n).map(|_| rng.below(8) < density).collect();
+        let f = from_table(&mut m, &t, 0);
+        check_isop(&mut m, f);
+        // A structured function as well: a random expression.
+        let (g, _) = random_expr(&mut m, &mut rng, n, 6);
+        check_isop(&mut m, g);
+    }
+}
+
+#[test]
+fn gc_keeps_truth_tables() {
+    const N: u32 = 10;
+    let mut rng = Rng(5);
+    let mut m = new_manager(N);
+    let mut kept: Vec<(Bdd, Table)> = Vec::new();
+    for i in 0..40 {
+        let (f, t) = random_expr(&mut m, &mut rng, N, 6);
+        if i % 4 == 0 {
+            kept.push((f, t));
+        }
+    }
+    let before = m.num_nodes();
+    let mut handles: Vec<Bdd> = kept.iter().map(|(f, _)| *f).collect();
+    handles.push(Bdd::TRUE);
+    handles.push(Bdd::FALSE);
+    m.gc(&mut |visit| {
+        for h in handles.iter_mut() {
+            visit(h);
+        }
+    });
+    assert!(m.num_nodes() <= before);
+    assert_eq!(handles[handles.len() - 2], Bdd::TRUE);
+    assert_eq!(handles[handles.len() - 1], Bdd::FALSE);
+    for (h, (_, t)) in handles.iter().zip(&kept) {
+        assert_eq!(to_table(&m, N, *h), *t);
+        // The rebuilt unique table still hash-conses: rebuilding gives the same handle.
+        assert_eq!(from_table(&mut m, t, 0), *h);
+        assert_eq!(m.and(*h, !*h), Bdd::FALSE);
+    }
+    // A gc with no roots leaves only the terminal.
+    m.gc(&mut |_| {});
+    assert_eq!(m.num_nodes(), 1);
+    assert_eq!(m.stats().gcs, 2);
+}
+
+/// A fixed script of operations; returns every handle produced.
+fn script(m: &mut Manager) -> Vec<u32> {
+    let mut rng = Rng(99);
+    for _ in 0..12 {
+        m.new_var();
+    }
+    let mut out = Vec::new();
+    for _ in 0..30 {
+        let (f, _) = random_expr(m, &mut rng, 12, 6);
+        out.push(f.raw());
+    }
+    out.push(m.num_nodes() as u32);
+    out
+}
+
+#[test]
+fn reset_manager_behaves_like_new() {
+    let fresh = script(&mut Manager::new());
+    let mut m = Manager::new();
+    // Grow the tables well past their defaults first.
+    let mut rng = Rng(1);
+    for _ in 0..16 {
+        m.new_var();
+    }
+    for _ in 0..200 {
+        random_expr(&mut m, &mut rng, 16, 9);
+    }
+    assert!(m.num_nodes() > 10_000, "{}", m.num_nodes());
+    m.reset();
+    assert_eq!(m.num_nodes(), 1);
+    assert_eq!(m.num_vars(), 0);
+    assert_eq!(script(&mut m), fresh);
+    m.reset();
+    assert_eq!(script(&mut m), fresh);
+    let s = m.stats();
+    assert_eq!(s.resets, 2);
+    assert!(s.peak_nodes > 10_000);
+    assert!(s.cache_hits <= s.cache_lookups);
+}
+
+#[test]
+fn new_var_keeps_existing_nodes() {
+    let mut m = new_manager(2);
+    let a = m.lit(0, true);
+    let b = m.lit(1, true);
+    let f = m.and(a, b);
+    let c = m.new_var();
+    assert_eq!(c, 2);
+    let x = m.lit(c, true);
+    let g = m.or(f, x);
+    assert!(m.eval(g, |v| v == 2));
+    assert!(m.eval(g, |v| v < 2));
+    assert!(!m.eval(g, |v| v == 0));
+    assert_eq!(m.support(g), vec![0, 1, 2]);
+    assert_eq!(m.and(g, f), f);
+}
+
+/// A task of `n` random 16-variable functions built from truth tables.
+fn table_task(m: &mut Manager, seed: u64, n: usize) {
+    let mut rng = Rng(seed);
+    for _ in 0..16 {
+        m.new_var();
+    }
+    for _ in 0..n {
+        let t: Table = (0..1usize << 16).map(|_| rng.bool()).collect();
+        from_table(m, &t, 0);
+    }
+}
+
+/// Tiny script: a few literals and conjunctions.
+fn tiny_script(m: &mut Manager) -> Vec<u32> {
+    let vars: Vec<Var> = (0..4).map(|_| m.new_var()).collect();
+    let a = m.lit(vars[0], true);
+    let b = m.lit(vars[3], false);
+    let c = m.or(a, b);
+    let d = m.and_not(c, a);
+    vec![a.raw(), b.raw(), c.raw(), d.raw(), m.num_nodes() as u32]
+}
+
+#[test]
+fn reset_after_tasks_of_every_size() {
+    let fresh_tiny = tiny_script(&mut Manager::new());
+    let fresh = script(&mut Manager::new());
+    let mut m = Manager::new();
+    // Very large task (tables replaced by default ones), medium task (tables kept and cleared
+    // in full), tiny task (tables kept, cleared slot by slot), in every order.
+    for (seed, size) in [(1, 20), (2, 2), (3, 0), (4, 2), (5, 20), (6, 0)] {
+        table_task(&mut m, seed, size);
+        m.reset();
+        assert_eq!(tiny_script(&mut m), fresh_tiny);
+        m.reset();
+        assert_eq!(script(&mut m), fresh);
+        m.reset();
+    }
+    assert!(m.stats().peak_nodes > 60_000, "{}", m.stats().peak_nodes);
+}

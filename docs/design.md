@@ -13,6 +13,9 @@ Order Rules".
    evaluating a finished violation BDD at the all-false and all-true points (section 8), and
    checking the final sequence against the derived clauses (section 5). Concrete enumeration lives
    only in `cursor-testkit`, which is a dev-dependency and never linked into the tool.
+   The generators in `cursor-scenarios` build instances, they do not synthesize: they may run
+   plain graph algorithms (BFS, Dijkstra, dominators) on the topology and its initial weights to
+   pick reflectors, clusters and waypoints. They never look at an intermediate configuration.
 2. **Determinism.** Output must not depend on hash-map iteration order, thread count, time or
    randomness. Generators use the in-repo PRNG with an explicit seed.
 3. **Safe Rust.** Every crate has `#![forbid(unsafe_code)]`. If a measured hot spot seems to need
@@ -474,33 +477,101 @@ plus wall time per phase; nothing in `Output` other than `stats` may depend on t
 
 ## 11. `cursor-scenarios`
 
-- **PRNG**: an in-repo SplitMix64-style generator, so instances are reproducible forever.
-- **Topologies**: `ba:<n>:<m>` (Barabasi-Albert power law), `ring:<n>`, `grid:<w>x<h>`,
-  `gml:<path>` (Topology Zoo GML: nodes and edges, parallel edges and self-loops dropped, the
-  largest connected component kept), and a small built-in example network.
-- **Common parameters**: seed; IGP weights uniform in `1..=weight_max` (default 100);
-  `egresses` (default `max(2, n / 10)`), each announcing its own prefix; optionally one shared
-  prefix announced by every egress with equal attributes (exercises hot potato). Default property:
-  reachability from every router to every prefix.
+Builds `cursor_model::spec::Spec` values. Depends on `cursor-model` and `serde_json` only.
 
-| Scenario | Initial | Updates | Notes |
+```rust
+pub struct Rng { .. }                       // SplitMix64; `Rng::new(seed)`, `next_u64`, `below(n)`, `range(lo, hi)`, `shuffle`
+pub struct Topology { pub names: Vec<String>, pub edges: Vec<(u32, u32)> }   // connected, simple, a < b, sorted
+pub fn topology(spec: &str, seed: u64) -> Result<Topology, GenError>;
+pub enum Scenario { Fm2Scrr, Scrr2Fm, Fm2Mcrr, Mcrr2Fm, Fm2Msrr, DoubleIgp, HalveIgp, Acquisition, Split }
+pub struct Params { pub seed: u64, pub weight_max: u32, pub egresses: Option<usize>, pub clusters: Option<usize>,
+                    pub flows: usize, pub shared_prefix: bool, pub primary_prefix: bool, pub directed_updates: bool }
+pub fn generate(scenario: Scenario, topo: &Topology, params: &Params) -> Result<Spec, GenError>;
+```
+
+`Scenario` has `ALL`, `name()` and `FromStr` (names as in the table below). `Params` has `Default`.
+
+### Topologies
+
+| Spec | Meaning |
+|---|---|
+| `ba:<n>:<m>` | Barabasi-Albert preferential attachment: a clique on `m + 1` routers, then every new router attaches to `m` distinct existing routers chosen with probability proportional to degree |
+| `ring:<n>`, `grid:<w>x<h>` | the obvious ones |
+| `abilene` | the 11-router, 14-link Abilene backbone, built in |
+| `gml:<path>` | Topology Zoo GML: `node [ id .. label ".." ]` and `edge [ source .. target .. ]` blocks, every other key ignored; self-loops and parallel edges dropped; only the largest connected component kept (the one with the smallest node id on ties) |
+
+Router names are unique and deterministic: `r0`, `r1`, ... for generated topologies; for GML the
+node label if it is non-empty and unique after replacing whitespace by `_`, otherwise `n<id>`.
+
+### Common construction
+
+- IGP weights: every link gets one weight, uniform in `1..=weight_max` (default 100).
+- Egress routers: `egresses` distinct routers (default `max(2, n / 10)`, at most `n`), chosen by a
+  partial shuffle and then sorted. Egress `e` announces its own prefix `p-<name of e>` with default
+  attributes.
+- `shared_prefix`: every egress also announces the prefix `shared`, all with default attributes,
+  so that the IGP cost decides between them (hot potato).
+- `primary_prefix`: every egress also announces the prefix `primary`; the first egress (the
+  *primary egress*) with `local_pref` 200, the others with 100. See "Properties" for what is asked
+  of it. This is the paper's "require the egress point to always be chosen" experiment (Fig. 9b).
+- Reflectors: the `clusters` routers of highest degree (lower id on ties); one for the
+  single-cluster scenarios. Default for the multi-cluster scenarios: `max(2, n / 20)`. Every other
+  router belongs to the cluster of its nearest reflector (BFS hops; lower reflector id on ties).
+- **Full mesh** (FM): a peer session between every pair of routers.
+  **Cluster layout** (RR): a peer session between every pair of reflectors, and for every other
+  router one client session to its reflector (`a` = reflector, `b` = client). Nothing else.
+- Update names: `rm-<a>-<b>` removes a session, `add-<a>-<b>` adds a peer session,
+  `rr-<reflector>-<client>` creates or converts to a client session, `peer-<a>-<b>` converts a
+  client session to a peer session, `w-<a>-<b>` changes a link weight (`w-<a>-<b>` and `w-<b>-<a>`
+  with `directed_updates`), `link-<a>-<b>` adds a link, `unlink-<a>-<b>` removes one. `a`, `b` are
+  router names in ascending router id unless the name says reflector first.
+- Order of updates in the file: by kind in the order the scenario lists them, inside a kind in
+  ascending `(a, b)` router ids.
+
+### Scenarios
+
+| Name | Initial | Updates (one per item) | Target |
 |---|---|---|---|
-| `fm2scrr` | iBGP full mesh | remove every peer session not touching the reflector; turn each reflector session into a client session | reflector = highest degree, lowest id on ties |
-| `scrr2fm` | single reflector | the reverse | |
-| `fm2mcrr` | iBGP full mesh | as `fm2scrr` with `clusters` reflectors (top degree); each other router joins the nearest reflector (hops, then lower id); reflectors stay fully meshed | |
-| `mcrr2fm` | multi-cluster | the reverse | |
-| `fm2msrr` | iBGP full mesh | `fm2mcrr` plus one update per link that crosses clusters, doubling its weight | exercises symbolic IGP and BGP together |
-| `double-igp` | weights `w` | one update per link: weight `2w` | waypoint properties only |
-| `halve-igp` | even weights `2w` | one update per link: weight `w` | waypoint properties only |
-| `acquisition` | two sides (nearest of the two highest-degree routers), no links between them, a full mesh inside each | add each cross link; make every other router a client of the highest-degree router; remove the remaining mesh sessions | reachability to prefixes of the own side |
-| `split` | one network under a single reflector | the reverse of `acquisition` | reachability to prefixes of the own side |
+| `fm2scrr` | FM | `rr-` for every reflector-router session; `rm-` for every other session | RR, one cluster |
+| `scrr2fm` | RR, one cluster | `add-` for every pair without a session; `peer-` for every client session | FM |
+| `fm2mcrr` | FM | `rr-` for every reflector-client pair of the cluster layout; `rm-` for every session that the cluster layout lacks | RR |
+| `mcrr2fm` | RR | `add-` for every pair without a session; `peer-` for every client session | FM |
+| `fm2msrr` | FM | as `fm2mcrr`, then `w-` for every link whose endpoints are in different clusters: weight doubled | RR, cross-cluster weights doubled |
+| `double-igp` | weights `w` | `w-` for every link: weight `2w` | weights `2w` |
+| `halve-igp` | weights `2w` | `w-` for every link: weight `w` | weights `w` |
+| `acquisition` | two networks A and B: no link between them, FM inside each | `link-` for every A-B link of the topology; `rr-` making every other router a client of the reflector (converting the session for A, adding it for B); `rm-` for every remaining mesh session | one network: RR with one cluster |
+| `split` | the target of `acquisition` | `add-` for every pair inside A and inside B without a session; `peer-` for the client sessions inside A; `rm-` for the client sessions between the reflector and B; `unlink-` for every A-B link | two networks, FM inside each |
 
-Waypoint flows for the IGP scenarios: pick random `(s, d)` at least two hops apart and a `via` that
-lies on every shortest path from `s` to `d` in the initial configuration; `flows` of them
-(default 5). Uniform scaling keeps the target safe too.
+`fm2scrr` on `n` routers therefore has `n (n - 1) / 2` updates: one per session of the full mesh.
+
+For `acquisition` and `split`, the sides come from two seeds, the two routers of highest degree:
+side A is every router at most as far (BFS hops) from the first seed as from the second, side B the
+rest. Both sides are then connected by their own links. The reflector is the first seed. Both
+sides get at least one egress (if `egresses` is 1, use 2).
+
+`double-igp` and `halve-igp` have no BGP at all (no sessions, no external routes).
+
+### Properties
+
+- BGP scenarios (all but the two IGP ones): `reachability` from every router to every prefix
+  `p-..`, to `shared` and to `primary` when present. For `acquisition` and `split`, only to the
+  prefixes `p-..` of egress routers on the router's own side; with `shared_prefix` or
+  `primary_prefix` these two scenarios are rejected (`GenError`).
+- `primary_prefix` adds `waypoint` properties "to `primary` via the primary egress" for every
+  source that selects the primary egress in both end configurations under the BGP model of
+  section 9. By construction these are the routers `x` that are not themselves a non-primary egress
+  and whose cluster (in the cluster layout) either contains the primary egress or contains no
+  egress at all. The reason: a router always prefers its own eBGP-learned route, and a reflector
+  always prefers a client-learned route over one from another reflector.
+- IGP scenarios: `flows` waypoint properties (default 5) between internal routers. Draw `(s, d)`
+  at random; in the initial weights compute the shortest-path DAG from `s` to `d` and the routers
+  that lie on every shortest path (its dominators); if there is one other than `s` and `d`, pick
+  one at random as `via` and emit `waypoint {src: s, dst: d, via}`. Give up after `100 * flows`
+  draws and return what was found (an error if nothing was). Scaling all weights by the same
+  factor keeps every shortest path, so the target is safe as well.
 
 The paper does not pin these details down; `acquisition` and `split` in particular are this
-project's interpretation. Every choice is a parameter.
+project's reading. Every choice is a parameter.
 
 ## 12. `cursor-cli`
 
