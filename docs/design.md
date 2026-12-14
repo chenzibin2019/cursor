@@ -256,6 +256,11 @@ pub struct Levels { pub level_of: Vec<u32>, pub levels: Vec<Vec<UpdateId>> }   /
 pub fn synthesize_levels(db: &ClauseDb, num_updates: usize) -> Result<Levels, SynthError>;
 pub fn sequence(levels: &Levels) -> Vec<UpdateId>;
 pub fn check_sequence(db: &ClauseDb, seq: &[UpdateId], num_updates: usize) -> Result<(), CheckError>;
+pub struct SubsumptionIndex { /* the clauses of one database, bucketed by a literal */ }
+impl SubsumptionIndex {
+    pub fn new(db: &ClauseDb) -> SubsumptionIndex;
+    pub fn subsumes(&self, cube: &[Lit]) -> bool;    // some clause is a subset of the sorted cube
+}
 ```
 
 `check_sequence` takes the update count so that it can reject a sequence that is not a permutation
@@ -274,12 +279,20 @@ both `v_u` and `NOT v_u` is never true: `normalize` drops it, and synthesis and 
   negative literal is an error (`SynthError::Malformed`). A cycle is `SynthError::Cycle` carrying
   one concrete cycle: the updates on it and, for each step, a clause that forces it.
 - `check_sequence`: positions from `seq`; every clause must satisfy `min pos(N) < max pos(P)`.
+- `SubsumptionIndex` answers one question about a fixed database: is a given cube a superset of
+  some clause, so that every state of the cube is a state of that clause? Each clause is stored
+  once, in the bucket of its least frequent literal, with its signature. A clause can only be a
+  subset of a cube that contains its bucket's literal, so a query scans the buckets of the
+  cube's literals, rejects candidates by signature and confirms with a subset test. The answer
+  is exact in both directions. The pipeline uses it to decide which deferred instances are
+  covered (section 10); the cubes it is asked about never enter a database.
 
 Tests: exhaustively over all permutations for random clause sets on up to 7 updates:
 `check_sequence` agrees with the definition (no prefix of the sequence makes a clause true);
 `normalize` does not change which permutations are accepted; when `synthesize_levels` succeeds,
 every permutation that respects the stringent rules is accepted, including the produced sequence;
-when it reports a cycle, no permutation respects all stringent rules.
+when it reports a cycle, no permutation respects all stringent rules. `SubsumptionIndex` is
+compared with the quadratic definition on 3,000 random databases, 40 cubes each.
 
 ## 6. `cursor-core::sym`
 
@@ -426,6 +439,12 @@ other handle into the manager during the run: the pipeline's own connectivity an
 it, BGP tasks do not. Measured, the live share at the first collection is 65 to 94 percent on the
 instances that exceed the budget, so collecting buys little there.
 
+The run is not the only place where nodes are created: the dynamic programs of section 8, the
+conjunctions with route guards and the cover extraction follow it. The pipeline therefore checks
+the budget again after every finished instance (section 10). `collect_keeping(ctx, dag)` is the
+collection for that point: the guards of the label DAG are the only roots, and every other handle
+becomes invalid.
+
 `run_within` is the same executor on the subgraph induced by a node set. The pipeline uses it with
 the block-cut tree of the graph of all links that exist in some state (`cursor-core::blocks`):
 every simple `s`-`d` path, in every state, stays in the blocks on the tree path from `s` to `d`, so
@@ -563,9 +582,17 @@ A node with a single candidate needs no BDD operation beyond the reachability co
   is connected; a static component check when no update adds or removes a link; otherwise TRUE
   for two routers in one component of the always-present links, and else `settled` of a run on
   the `connectivity` graph towards `e`'s component (section 7).
-- Weighted label DAG towards `e`: computed the first time a tier with several egress routers
-  needs it, or a waypoint or multi-path property does. It covers all routers (no targets, no
-  corridor): which routers will ask is not known when it is built.
+- Weighted label DAG towards `e` for the selection: computed the first time a tier with several
+  egress routers needs it. It covers all routers (no targets, no corridor): which routers'
+  selections will read it is not known when it is built.
+- Weighted label DAG towards `e` for a waypoint or multi-path property: the selection's DAG if
+  it exists. Otherwise one run with the sources of the task's waypoint and multi-path instances
+  as targets (`BgpScratch::set_property_targets`, set by the pipeline before the task's first
+  class), built on first use. The early exit and the corridor of section 7 then apply, and the
+  run is complete for what the dynamic programs of section 8 read from a target: the labels of
+  the source and the labels reachable from them through next hops. The gain depends on how
+  many routers are sources: none when nearly every router is (measured, 6,483 labels against
+  6,579 with 393 of 450 routers as sources), large for a few sources in a large network.
 
 These runs do not garbage-collect (section 7): the task holds route guards and earlier label DAGs
 that a collection inside the run would not know about.
@@ -587,11 +614,20 @@ For source `i` and a class, with `best(i)` as `Sym<route>`:
 - waypoint `via`: OR over routes `r` of `selected(r) AND avoid(i)` in the label DAG towards
   `egress(r)` (the path ends at the egress, so `via == egress(r)` is satisfied; so is `via == i`).
   Where no route is selected the waypoint is not violated, as for an unreachable internal
-  destination; where `i` is itself the selected egress and `via` is another router, it is;
+  destination; where `i` is itself the selected egress and `via` is another router, it is, and
+  that term needs no label DAG (the path is empty, so `avoid` is TRUE);
 - multi-path `k`: complement of the OR over routes of `selected(r) AND (i has k paths to egress(r))`;
   violated where no route is selected.
 
 Then the same corner checks and cover extraction as in section 8.
+
+**Relaxed violation of a waypoint instance** (`relaxed_waypoint`): the same OR without the
+`avoid` factor, that is the states in which `i` selects a route through an egress other than
+`via`. It contains the exact violation, it is a function of the session and route updates only,
+and it needs no IGP information. The pipeline uses it to skip instances that other instances
+already cover (section 10). There is none when nothing would be gained: `i` is `via`, or every
+term is exact as it stands because its egress is `via` (the term is FALSE) or `i` (no `avoid`
+factor).
 
 ### Limits of the model (documented, not fixed)
 
@@ -611,7 +647,8 @@ decision process, and it is where this model differs from a network whose polici
 
 ```rust
 pub struct Options { pub threads: usize /* 0 = all cores */, pub ecmp: bool,
-                     pub max_cubes_per_property: usize, pub max_bdd_nodes: usize }
+                     pub max_cubes_per_property: usize, pub max_bdd_nodes: usize,
+                     pub skip_covered: bool /* default true; only synthesize reads it */ }
 pub enum Corner { Initial, Target }
 pub struct UnsafeInstance { pub instance: usize, pub corner: Corner }
 pub struct Analysis { pub clauses: ClauseDb,                 // raw: instance order, provenance = index into net.properties
@@ -627,7 +664,8 @@ pub enum Error {
     Unsupported { what: String },                            // kept for callers; no longer produced
     ThreadPool { message: String },
 }
-pub fn analyze(net: &Network, opts: &Options) -> Result<Analysis, Error>;
+pub fn analyze(net: &Network, opts: &Options) -> Result<Analysis, Error>;                // every instance exactly
+pub fn analyze_for_synthesis(net: &Network, opts: &Options) -> Result<Analysis, Error>;  // covered instances skipped
 pub fn synthesize(net: &Network, opts: &Options) -> Result<Output, Error>;
 ```
 
@@ -641,7 +679,8 @@ pub fn synthesize(net: &Network, opts: &Options) -> Result<Output, Error>;
    - prefix destinations: BGP tasks as in section 9.
 2. **Run tasks** on a rayon pool of `threads` workers created for the call, each worker with its
    own `Ctx` that is `reset` at the start of every task, and with a large stack (BDD recursion
-   depth is the number of variables on a path). Collect per-task results in task order.
+   depth is the number of variables on a path). Collect per-task results in task order. The
+   first failing task in task order is the one reported, whatever the thread count.
 3. **Merge** into one `ClauseDb` in instance order; `synthesize` then runs `normalize`,
    `synthesize_levels`, `sequence` and `check_sequence` (a failing check is a bug and panics).
 
@@ -650,8 +689,79 @@ pub fn synthesize(net: &Network, opts: &Options) -> Result<Output, Error>;
 `Network` for names (`error.describe(&net)`). `Stats` has counters only (tasks, labels, heap
 pushes, pruned pushes, BDD nodes created, peak nodes, cache lookups and hits, cubes, clauses before
 and after normalization, levels, and for BGP: classes, collapsed classes, RMG nodes and edges,
-nodes visited, pushes, candidates, sweeps, cost tiers, IGP runs) plus wall time per phase; nothing
-in `Output` or `Analysis` other than `stats` may depend on timing or on the number of threads.
+nodes visited, pushes, candidates, sweeps, cost tiers, IGP runs and how many of them were run
+towards property sources; for the lazy pipeline below: deferred and covered instances, relaxed
+cubes, second-round tasks; collections made to stay within the budget) plus wall time per phase;
+nothing in `Output` or `Analysis` other than `stats` may depend on timing or on the number of
+threads.
+
+### The node budget
+
+`max_bdd_nodes` bounds what one task may hold. `igp::run` checks it once per label (section 7).
+The pipeline checks it again after every finished instance, in every task kind, because the
+dynamic programs, the conjunctions with route guards and the cover extraction that follow a run
+create nodes as well (before this check a task was measured at 57 million nodes against a budget
+of 33.5 million). A BGP task over the budget fails with `TaskTooLarge`: it holds route guards and
+label DAGs that are still needed, so nothing can be collected. A connectivity or IGP task holds
+only the label DAG of its current run at that point: it first collects garbage with that DAG as
+the roots and fails only if the live nodes still take more than seven eighths of the budget.
+
+### Skipping covered waypoint instances
+
+A waypoint instance towards a prefix has the violation `OR over r of selected(r) AND avoid_r`
+(section 9). `selected(r)` depends on session and route updates and is cheap. `avoid_r` depends on
+the link weights and, when weights change, needs a label DAG under symbolic weights. In the
+scenario that showed the problem (`fm2msrr` with `primary_prefix`, 101,653 updates) computing it
+took 23 s and 15.9 million BDD nodes, and normalization then deleted every clause it had
+produced, because a reachability clause of another instance was a subset of each.
+
+`synthesize` therefore computes it only when it is needed (`Options::skip_covered`, on by
+default; `analyze` always computes every instance, and `analyze_for_synthesis` is the function
+`synthesize` works from):
+
+1. **First round.** When some link weight or link existence depends on an update, a BGP task
+   *defers* each waypoint instance that has a relaxed violation (section 9) and extracts the cover
+   of that instead. Every other instance is computed exactly. With a static IGP graph the label
+   DAGs are concrete, so nothing is deferred.
+2. **Cover check.** Let `E` be the clauses of the first round. A deferred instance is *covered*
+   when every cube of its relaxed cover is a superset of some clause of `E`
+   (`SubsumptionIndex`, section 5). Relaxed cubes are only asked about: they never enter the
+   database and never count towards another instance's check.
+3. **Second round.** The deferred instances that are not covered are computed exactly, one task
+   per BGP task that has such instances, propagating only the classes they need. An instance
+   whose relaxed cover had more cubes than `max_cubes_per_property` counts as not covered.
+
+Why a covered instance can be dropped: its exact violation lies inside its relaxed violation,
+which lies inside the union of the clauses of `E`. A sequence none of whose prefixes makes a
+clause of `E` true therefore never violates the instance, whatever its own clauses would have
+been. No clause of `E` contains the initial or the target state (an instance violated at a corner
+contributes no clause), so a covered instance is safe at both corners and the list of unsafe
+instances is that of `analyze`. The check is syntactic and one-sided: an instance whose violation
+lies inside the union of `E` without each cube lying inside one clause is simply computed.
+
+What is preserved and what is not:
+
+- The clauses are true in exactly the states where some instance is violated, as those of
+  `analyze`.
+- Every instance that is not covered has a prime irredundant cover of its exact violation. A
+  second-round task meets the updates in another order than the full task, so where a violation
+  has several such covers it can get a different one. On the 6,000 random networks of the test,
+  1,291 of them with a second round, every instance that kept clauses had the ones `analyze`
+  gives it; the networks have at most 10 updates, so this says little about large violations.
+- After normalization the rule sets can differ in both directions: the clauses of covered
+  instances are gone, and a clause that only one of them subsumed stays. Either set of stringent
+  rules can therefore be cyclic where the other is not. In the test this did not happen: 16 of
+  the 6,000 networks are cyclic, the same 16 either way.
+- The result does not depend on timing or on the thread count: both rounds run every task in a
+  freshly reset context and merge in instance order.
+
+Not every instance of the scenario above is covered. When the primary and the backup egress are
+clients of one reflector, the reflector prefers the backup's client-learned route to the
+primary's peer-learned one in the states where the backup's client session exists and the
+primary's does not yet. No reachability clause contains that violation, so the instance goes to
+the second round and contributes its own rule (smallest case: `fm2msrr` on `ring:6` with
+`primary_prefix`: 4 instances deferred, 3 covered, and the rule "one of [rr-r0-r4] before the
+last of [rr-r0-r5]").
 
 ## 11. `cursor-scenarios`
 
@@ -782,7 +892,7 @@ cursor gen <scenario> --topology <spec> [--seed N] [--weight-max W] [--egresses 
                       [--flows F] [--shared-prefix] [--primary-prefix] [--directed-updates]
                       [--pretty] [-o FILE]
 cursor synth <FILE | -> [--threads N] [--no-ecmp] [--max-cubes N] [--max-nodes N]
-                        [--stats] [--rules] [--summary] [-o FILE]
+                        [--no-skip-covered] [--stats] [--rules] [--summary] [-o FILE]
 ```
 
 `gen` writes the instance as JSON (compact unless `--pretty`) and a one-line summary to stderr
@@ -806,7 +916,9 @@ stderr (`summary`, routers, updates, rules, levels, exit code, synthesis time), 
 `scripts/sweep.sh` turns into its table.
 
 `--max-cubes` and `--max-nodes` are the two budgets of section 10 (`max_cubes_per_property`,
-`max_bdd_nodes`); a run that exceeds one says which option raises it.
+`max_bdd_nodes`); a run that exceeds one says which option raises it. `--no-skip-covered` turns
+`skip_covered` off, so that every waypoint instance towards a prefix is computed exactly; the
+order found is safe either way, the rules reported can differ (section 10).
 
 Failures go to stderr as readable text with names, never ids: for an unsafe end configuration the
 property instances and which end (the first 20, then a count); for cyclic stringent rules the
@@ -844,4 +956,20 @@ Test-only. Contains the one place where configuration states are enumerated.
   search then confirms that a safe order exists, so that a cycle caused by an unsafe network
   would not pass unnoticed. A separate test places the primary and the backup egress of
   `primary_prefix` in each position relative to the reflectors that the source rule
-  distinguishes, asserting that each placement really occurs.
+  distinguishes, asserting that each placement really occurs. Another asserts what the lazy
+  pipeline must do there: in `fm2msrr` every deferred instance is covered and no IGP run happens
+  when the two egresses are in different clusters or the primary one is a reflector, and
+  otherwise some instance goes to the second round and has a clause of its own; the scenarios
+  without weight changes defer nothing.
+- **The lazy pipeline** (`tests/lazy.rs`), on random networks with a preferred and a backup
+  egress (`BgpGenConfig::primary`) that mix session, route, weight and link updates. On 6,000 of
+  them, `synthesize` with skipping on and off reports the same unsafe instances; where there are
+  none, the clauses of the lazy pipeline are true in exactly the states where the brute force
+  finds a violated instance (857,722 state checks), and each of the 9,206 sequences passes the
+  concrete walk. The run has 2,059 deferred instances, 90 of them covered, and 10,493 waypoint
+  instances towards prefixes that are not deferred. Further: identical output for 1 and 4
+  threads on the 667 networks with deferred instances, also for the errors under tight node
+  budgets; the same violations, as BDD handles in one manager, from label DAGs over all routers
+  and from targeted ones (21,652 violations, 5,050 targeted runs); BGP tasks that pass the
+  budget only in the property phase fail with `TaskTooLarge`; and a collection after an
+  instance lets IGP tasks finish with the clauses of an unlimited run (155 runs).
