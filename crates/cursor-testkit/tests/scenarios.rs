@@ -266,3 +266,74 @@ fn scenario_output_does_not_depend_on_thread_count() {
         }
     }
 }
+
+/// `primary_prefix` with skipping (the default of `synthesize`). `fm2mcrr` and `fm2scrr` change
+/// no weight, so the IGP graph is static and nothing is deferred. In `fm2msrr` cross-cluster
+/// weights change, so every waypoint instance whose source can select the backup egress `b` is
+/// deferred, and:
+///
+/// - `b`'s route can only beat `p`'s where it is learned ahead of it by the class step of the
+///   ranking: at `b` itself, and at the reflector of `b`'s cluster while `b` is its client and
+///   `p` is not. When `b` is not in `p`'s cluster, or `p` is the reflector of that cluster (and
+///   always selects its own route), no source and no router whose selection a source depends on
+///   is such a place. A source then selects `b` only where `p`'s route does not arrive, and
+///   `p`'s route for `primary` travels exactly like the route of `p`'s own prefix, whose
+///   reachability is asked from every router: every deferred instance is covered. Selection
+///   never needs a label DAG (no tier has two egress routers) and reachability needs no run
+///   (no link comes or goes), so no IGP run happens at all;
+/// - when `p` and `b` are clients in one cluster, its reflector selects `b` although `p`'s
+///   route arrives in the states where `b`'s client session exists and `p`'s does not yet (and
+///   its clients that already lost their session to `p` follow it). That is a real violation
+///   in intermediate states, which reachability does not cover: those instances are computed
+///   exactly in the second round, with a label DAG.
+#[test]
+fn primary_prefix_waypoints_are_covered() {
+    let (mut apart, mut together) = (0, 0);
+    for sc in [Scenario::Fm2Msrr, Scenario::Fm2Mcrr, Scenario::Fm2Scrr] {
+        for t in TOPOLOGIES {
+            let params = Params {
+                primary_prefix: true,
+                ..Params::default()
+            };
+            let topo = topology(t, 1).unwrap();
+            let net = Network::from_spec(&generate(sc, &topo, &params).unwrap()).unwrap();
+            let out = synthesize(&net, &Options::default())
+                .unwrap_or_else(|e| panic!("{sc} on {t}: {}", e.describe(&net)));
+            let s = out.stats;
+            eprintln!(
+                "{sc} on {t}: {} deferred, {} covered, {} IGP runs, {} clauses",
+                s.deferred_instances, s.covered_instances, s.bgp_igp_runs, s.clauses
+            );
+            if sc != Scenario::Fm2Msrr {
+                assert_eq!(s.deferred_instances, 0, "{sc} on {t}");
+                continue;
+            }
+            assert!(s.deferred_instances > 0, "{sc} on {t}");
+            let lay = layout(sc, &topo, &params).unwrap();
+            let (p, b) = (lay.primary_egress.unwrap(), lay.backup_egress.unwrap());
+            let shared = lay.cluster_of[p as usize] == lay.cluster_of[b as usize];
+            if !shared || lay.reflectors.contains(&p) {
+                assert_eq!(s.covered_instances, s.deferred_instances, "{sc} on {t}");
+                assert_eq!(s.rerun_tasks, 0, "{sc} on {t}");
+                assert_eq!(s.bgp_igp_runs, 0, "{sc} on {t}");
+                assert_eq!(s.labels, 0, "{sc} on {t}");
+                apart += 1;
+            } else {
+                assert!(s.covered_instances < s.deferred_instances, "{sc} on {t}");
+                // The uncovered instances have clauses of their own: they are real.
+                let lazy = cursor_core::analyze_for_synthesis(&net, &Options::default()).unwrap();
+                let exact = analyze(&net, &Options::default()).unwrap();
+                assert!(lazy.clauses.len() < exact.clauses.len() || s.covered_instances == 0);
+                assert!(net.properties.iter().enumerate().any(|(i, p)| {
+                    matches!(p.kind, cursor_model::PropertyKind::Waypoint { .. })
+                        && lazy.clauses.iter().any(|(_, q)| q == i as u32)
+                }));
+                together += 1;
+            }
+        }
+    }
+    eprintln!(
+        "fm2msrr: {apart} instances with p and b apart or p the reflector, {together} with p and b clients in one cluster"
+    );
+    assert!(apart > 0 && together > 0);
+}

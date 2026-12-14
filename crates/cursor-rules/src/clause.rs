@@ -462,6 +462,154 @@ impl ClauseDb {
     }
 }
 
+/// An index over the clauses of a [`ClauseDb`] for one question: is a given cube a superset of
+/// some clause (is it subsumed by the database)?
+///
+/// Each clause is stored once, sorted and without repeated literals, in the bucket of its least
+/// frequent literal over the whole database (the smallest literal on ties), so that buckets stay
+/// small. A clause can only be a subset of a cube that contains its bucket's literal, so a
+/// query scans the buckets of the cube's literals and nothing else: the answer is exact in both
+/// directions. Entries carry the 64-bit signature used by [`ClauseDb::normalize`], which rejects
+/// most candidates without touching their literals.
+#[derive(Clone, Debug, Default)]
+pub struct SubsumptionIndex {
+    /// Literals of all indexed clauses, sorted and deduplicated per clause.
+    lits: Vec<Lit>,
+    /// `bucket_start[code]..bucket_start[code + 1]` is the bucket of the literal with raw value
+    /// `code` in `entries`.
+    bucket_start: Vec<u32>,
+    entries: Vec<IndexEntry>,
+    /// The database holds the empty clause, a subset of every cube.
+    has_empty: bool,
+    clauses: usize,
+}
+
+#[derive(Copy, Clone, Debug)]
+struct IndexEntry {
+    sig: u64,
+    start: u32,
+    end: u32,
+}
+
+impl SubsumptionIndex {
+    /// Indexes every clause of `db`.
+    pub fn new(db: &ClauseDb) -> SubsumptionIndex {
+        let mut lits: Vec<Lit> = Vec::with_capacity(db.num_lits());
+        let mut spans: Vec<(u32, u32)> = Vec::with_capacity(db.len());
+        let mut has_empty = false;
+        for i in 0..db.len() {
+            let start = lits.len();
+            lits.extend_from_slice(db.clause(i));
+            lits[start..].sort_unstable();
+            let mut w = start;
+            for r in start..lits.len() {
+                if w == start || lits[w - 1] != lits[r] {
+                    lits[w] = lits[r];
+                    w += 1;
+                }
+            }
+            lits.truncate(w);
+            if w == start {
+                has_empty = true;
+            } else {
+                spans.push((start as u32, w as u32));
+            }
+        }
+        let max_code = lits
+            .iter()
+            .map(|l| l.raw())
+            .max()
+            .map_or(0, |m| m as usize + 1);
+        let mut freq = vec![0u32; max_code];
+        for l in &lits {
+            freq[l.raw() as usize] += 1;
+        }
+        // The key of a clause: its least frequent literal; `min_by_key` keeps the first, that
+        // is the smallest literal, on ties.
+        let key = |&(s, e): &(u32, u32)| {
+            lits[s as usize..e as usize]
+                .iter()
+                .min_by_key(|l| freq[l.raw() as usize])
+                .expect("non-empty clause")
+                .raw() as usize
+        };
+        let mut bucket_start = vec![0u32; max_code + 1];
+        for sp in &spans {
+            bucket_start[key(sp) + 1] += 1;
+        }
+        for c in 0..max_code {
+            bucket_start[c + 1] += bucket_start[c];
+        }
+        let mut fill = bucket_start.clone();
+        let mut entries = vec![
+            IndexEntry {
+                sig: 0,
+                start: 0,
+                end: 0
+            };
+            spans.len()
+        ];
+        for sp in &spans {
+            let slot = &mut fill[key(sp)];
+            entries[*slot as usize] = IndexEntry {
+                sig: signature(&lits[sp.0 as usize..sp.1 as usize]),
+                start: sp.0,
+                end: sp.1,
+            };
+            *slot += 1;
+        }
+        SubsumptionIndex {
+            lits,
+            bucket_start,
+            entries,
+            has_empty,
+            clauses: db.len(),
+        }
+    }
+
+    /// Number of clauses indexed.
+    pub fn len(&self) -> usize {
+        self.clauses
+    }
+
+    /// True if no clause is indexed.
+    pub fn is_empty(&self) -> bool {
+        self.clauses == 0
+    }
+
+    /// True if some indexed clause is a subset of `cube`, whose literals must be sorted
+    /// ascending (repeats are allowed). Every state of `cube` is then a state of that clause.
+    pub fn subsumes(&self, cube: &[Lit]) -> bool {
+        debug_assert!(cube.windows(2).all(|w| w[0] <= w[1]), "cube not sorted");
+        if self.has_empty {
+            return true;
+        }
+        let sig = signature(cube);
+        let mut prev = None;
+        for &l in cube {
+            if prev == Some(l) {
+                continue;
+            }
+            prev = Some(l);
+            let code = l.raw() as usize;
+            if code + 1 >= self.bucket_start.len() {
+                continue;
+            }
+            let bucket = &self.entries
+                [self.bucket_start[code] as usize..self.bucket_start[code + 1] as usize];
+            for e in bucket {
+                if e.sig & !sig != 0 {
+                    continue;
+                }
+                if is_subset(&self.lits[e.start as usize..e.end as usize], cube) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

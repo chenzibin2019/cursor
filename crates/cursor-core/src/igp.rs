@@ -14,7 +14,7 @@ use std::cmp::{Ordering, Reverse};
 use std::collections::BinaryHeap;
 use std::ops::Range;
 
-use cursor_bdd::Bdd;
+use cursor_bdd::{Bdd, Visit};
 use cursor_model::{Network, Presence};
 use smallvec::SmallVec;
 
@@ -340,6 +340,20 @@ impl LabelDag {
         let r = &self.labels[i as usize].edges;
         &self.edges[r.start as usize..r.end as usize]
     }
+
+    /// Calls `visit` on every guard the DAG holds (labels, edges, `settled`), for a garbage
+    /// collection that rewrites them in place.
+    pub fn visit_guards(&mut self, visit: Visit<'_>) {
+        for l in &mut self.labels {
+            visit(&mut l.guard);
+        }
+        for e in &mut self.edges {
+            visit(&mut e.guard);
+        }
+        for s in &mut self.settled {
+            visit(s);
+        }
+    }
 }
 
 /// Options of the IGP executor.
@@ -572,20 +586,19 @@ fn compute_bounds(
 fn collect(ctx: &mut Ctx, out: &mut LabelDag, heap: &mut BinaryHeap<Item>) {
     let mut items = std::mem::take(heap).into_vec();
     ctx.gc(&mut |visit| {
-        for l in &mut out.labels {
-            visit(&mut l.guard);
-        }
-        for e in &mut out.edges {
-            visit(&mut e.guard);
-        }
-        for s in &mut out.settled {
-            visit(s);
-        }
+        out.visit_guards(&mut *visit);
         for it in &mut items {
             visit(&mut it.guard);
         }
     });
     *heap = BinaryHeap::from(items);
+}
+
+/// Garbage-collects the manager keeping only `dag` (its label, edge and `settled` guards,
+/// rewritten in place) and the context's literals. For a caller whose only other handles are
+/// ones it no longer reads; every other handle becomes invalid.
+pub fn collect_keeping(ctx: &mut Ctx, dag: &mut LabelDag) {
+    ctx.gc(&mut |visit| dag.visit_guards(visit));
 }
 
 /// Symbolic Dijkstra towards `dest` (design.md, section 7, "Algorithm").

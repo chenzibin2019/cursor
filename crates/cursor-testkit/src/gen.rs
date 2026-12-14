@@ -202,6 +202,9 @@ pub struct BgpGenConfig {
     pub only_reachability: bool,
     /// Also some properties towards routers.
     pub internal_properties: bool,
+    /// Add a preferred-egress structure (see [`random_bgp_spec`]): waypoint instances whose
+    /// relaxed violation other instances often, but not always, cover.
+    pub primary: bool,
 }
 
 impl Default for BgpGenConfig {
@@ -215,6 +218,7 @@ impl Default for BgpGenConfig {
             existence_changes: true,
             only_reachability: false,
             internal_properties: true,
+            primary: false,
         }
     }
 }
@@ -250,6 +254,14 @@ fn random_external(rng: &mut Rng, router: usize, prefix: &str) -> ExternalSpec {
 /// - Up to `max_updates` updates over every delta kind, every element touched at most once.
 /// - Properties of all three kinds towards prefixes (only reachability with
 ///   `only_reachability`), and some towards routers.
+/// - With `primary`: two distinct routers `a` and `b` announce the prefix `pp`, `a` with local
+///   preference 200 and `b` with 100, and `a` alone announces `pa`; added are waypoint
+///   properties "to `pp` via `a`" from one to three sources (mostly initial peers of `b`), each
+///   with reachability of `pa` from the same source. `b` is mostly a router without client sessions.
+///   A source that selects `b`'s route for `pp` then usually lacks `a`'s route, which is a
+///   violation of the reachability of `pa`; where the class step of the ranking lets a
+///   reflector prefer `b`'s client-learned route, it is not. Updates do not touch these
+///   routes.
 pub fn random_bgp_spec(rng: &mut Rng, cfg: &BgpGenConfig) -> Spec {
     let n = rng.range(cfg.min_routers as u64, cfg.max_routers as u64) as usize;
     let mut spec = Spec::new((0..n).map(name));
@@ -333,6 +345,39 @@ pub fn random_bgp_spec(rng: &mut Rng, cfg: &BgpGenConfig) -> Spec {
         }
         all_prefixes.push("twin".into());
     }
+
+    let primary = (cfg.primary && n >= 2).then(|| {
+        let a = rng.index(n);
+        // Mostly a backup egress without client sessions in the initial configuration: its
+        // route then reaches other routers only as a peer route, where `a`'s route wins, so
+        // that a router selects `b` only where `a`'s routes, for `pp` and `pa` alike, do not
+        // reach it, and the waypoint instances tend to be covered.
+        let plain: Vec<usize> = (0..n)
+            .filter(|&r| {
+                r != a
+                    && !sessions
+                        .iter()
+                        .any(|(&(x, y), &client)| client && (x == r || y == r))
+            })
+            .collect();
+        let b = if !plain.is_empty() && rng.chance(3, 4) {
+            plain[rng.index(plain.len())]
+        } else {
+            let b = rng.index(n - 1);
+            if b >= a {
+                b + 1
+            } else {
+                b
+            }
+        };
+        for (r, p, lp) in [(a, "pp", 200), (b, "pp", 100), (a, "pa", 100)] {
+            // Not in `externals`: updates leave these routes alone, so that `a`'s two routes
+            // stay alike.
+            spec.external
+                .push(ExternalSpec::new(name(r), p).local_pref(lp));
+        }
+        (a, b)
+    });
 
     let mut link_touched: BTreeSet<(usize, usize)> = BTreeSet::new();
     let mut added_links: BTreeSet<(usize, usize)> = BTreeSet::new();
@@ -490,6 +535,27 @@ pub fn random_bgp_spec(rng: &mut Rng, cfg: &BgpGenConfig) -> Spec {
                 _ => PropertySpec::multipath(src, dst, rng.range(1, 2) as u32),
             }
         });
+    }
+    if let Some((a, b)) = primary {
+        // Mostly initial peers of `b`: they hear `b`'s route, so they select it in the states
+        // where `a`'s route does not reach them.
+        let peers: Vec<usize> = (0..n)
+            .filter(|&r| r != a && sessions.get(&(r.min(b), r.max(b))) == Some(&false))
+            .collect();
+        for _ in 0..rng.range(1, 3) {
+            let src = if !peers.is_empty() && rng.chance(3, 4) {
+                name(peers[rng.index(peers.len())])
+            } else {
+                name(rng.index(n))
+            };
+            spec.properties.push(PropertySpec::waypoint(
+                src.clone(),
+                Dst::prefix("pp"),
+                name(a),
+            ));
+            spec.properties
+                .push(PropertySpec::reachability(src, Dst::prefix("pa")));
+        }
     }
     spec
 }

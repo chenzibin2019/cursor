@@ -17,8 +17,9 @@
 //! expands a tier by the label DAGs towards its egress routers only when it has several.
 //!
 //! IGP information is computed on demand and cached per task: `reach(i, e)` from the contracted
-//! connectivity graph (or statically), the weighted label DAG towards `e` only when a tier or a
-//! waypoint or multi-path property needs it.
+//! connectivity graph (or statically), the weighted label DAG towards `e` over every router
+//! only when a tier needs it; a waypoint or multi-path property reads that DAG if it exists and
+//! otherwise one run with the task's property sources as targets.
 //!
 //! Nothing here evaluates a configuration state (design.md, ground rule 1).
 
@@ -557,6 +558,9 @@ pub struct BgpStats {
     pub cost_tiers: u64,
     /// IGP runs triggered: connectivity runs for `reach`, weighted runs for label DAGs.
     pub igp_runs: u64,
+    /// Of the weighted runs, those for properties with the instance sources as targets
+    /// ([`BgpScratch::set_property_targets`]).
+    pub targeted_runs: u64,
 }
 
 impl BgpStats {
@@ -570,6 +574,7 @@ impl BgpStats {
         self.sweeps += o.sweeps;
         self.cost_tiers += o.cost_tiers;
         self.igp_runs += o.igp_runs;
+        self.targeted_runs += o.targeted_runs;
     }
 }
 
@@ -585,6 +590,14 @@ struct IgpCache {
     dag_slot: Vec<u32>,
     dag_used: Vec<u32>,
     dags: Vec<LabelDag>,
+    /// Per router: index into `pdags`, or `NONE`. Label DAGs for properties, run with
+    /// `targets`; only used while no full DAG towards the same router exists.
+    pdag_slot: Vec<u32>,
+    pdag_used: Vec<u32>,
+    pdags: Vec<LabelDag>,
+    /// Sources of the task's waypoint and multi-path instances, sorted and deduplicated;
+    /// empty: properties use the full DAGs.
+    targets: Vec<u32>,
     igp: IgpScratch,
     tmp: LabelDag,
 }
@@ -602,6 +615,12 @@ impl IgpCache {
         }
         self.dag_used.clear();
         self.dag_slot.resize(env.rmg.num_routers(), NONE);
+        for &r in &self.pdag_used {
+            self.pdag_slot[r as usize] = NONE;
+        }
+        self.pdag_used.clear();
+        self.pdag_slot.resize(env.rmg.num_routers(), NONE);
+        self.targets.clear();
     }
 
     /// `reach(i, e)`: the states in which `i` can reach `e` in the IGP.
@@ -680,6 +699,54 @@ impl IgpCache {
 
     fn dag(&self, slot: u32) -> &LabelDag {
         &self.dags[slot as usize]
+    }
+
+    /// The label DAG a waypoint or multi-path property of a source in `targets` reads towards
+    /// `e`: the full DAG if the selection already built it; otherwise a run with `targets` as
+    /// early-exit targets, built on first use. Without targets, the full DAG.
+    ///
+    /// A targeted run is complete for what the properties read (`igp::run`; design.md,
+    /// section 7): every label on a shortest path from a target has a smaller cost than the
+    /// target's labels, so it exists when the run stops, and its cost is within the corridor
+    /// limit of its node, so none of its next hops was pruned. The dynamic programs of
+    /// `crate::fwd` read only the labels of the source and the labels reachable from them
+    /// through next hops.
+    fn property_dag(
+        &mut self,
+        ctx: &mut Ctx,
+        env: &BgpEnv<'_>,
+        stats: &mut BgpStats,
+        e: RouterId,
+    ) -> Result<&LabelDag, TaskTooLarge> {
+        if self.targets.is_empty() {
+            let slot = self.ensure_dag(ctx, env, stats, e)?;
+            return Ok(self.dag(slot));
+        }
+        let full = self.dag_slot[e as usize];
+        if full != NONE {
+            return Ok(self.dag(full));
+        }
+        let mut slot = self.pdag_slot[e as usize];
+        if slot == NONE {
+            slot = self.pdag_used.len() as u32;
+            if self.pdags.len() <= slot as usize {
+                self.pdags.push(LabelDag::new());
+            }
+            igp::run(
+                ctx,
+                env.graph,
+                e,
+                &self.targets,
+                &env.igp,
+                &mut self.igp,
+                &mut self.pdags[slot as usize],
+            )?;
+            stats.igp_runs += 1;
+            stats.targeted_runs += 1;
+            self.pdag_used.push(e);
+            self.pdag_slot[e as usize] = slot;
+        }
+        Ok(&self.pdags[slot as usize])
     }
 }
 
@@ -765,8 +832,8 @@ impl BgpScratch {
         BgpScratch::default()
     }
 
-    /// Prepares for a new task (in a freshly reset context): forgets the IGP cache and zeroes
-    /// the counters.
+    /// Prepares for a new task (in a freshly reset context): forgets the IGP cache and the
+    /// property targets, and zeroes the counters.
     pub fn begin_task(&mut self, env: &BgpEnv<'_>) {
         self.cache.begin_task(env);
         self.stats = BgpStats::default();
@@ -778,6 +845,19 @@ impl BgpScratch {
             self.res_span.resize(nn, (0, 0));
             self.epoch = 0;
         }
+    }
+
+    /// Declares the sources of the waypoint and multi-path instances that [`violation`] will be
+    /// asked about in this task (after [`BgpScratch::begin_task`]). Their label DAGs are then
+    /// run with these routers as early-exit targets instead of for every router, unless the
+    /// selection already needed the full DAG towards the same egress. [`violation`] must only be
+    /// called for such instances whose source is among `targets`. Empty (the default): every
+    /// DAG covers all routers.
+    pub fn set_property_targets(&mut self, targets: &[u32]) {
+        self.cache.targets.clear();
+        self.cache.targets.extend_from_slice(targets);
+        self.cache.targets.sort_unstable();
+        self.cache.targets.dedup();
     }
 
     /// The selection of the last [`run_class`] at `node`: `(route, guard)` with distinct routes
@@ -1104,6 +1184,9 @@ fn select(
 ///   `via`;
 /// - multi-path `k`: the complement of the OR over selected routes of `selected(r) AND (src has
 ///   k paths to egress(r))`.
+///
+/// With property targets set ([`BgpScratch::set_property_targets`]), the source of a waypoint or
+/// multi-path instance must be one of them.
 pub fn violation(
     ctx: &mut Ctx,
     env: &BgpEnv<'_>,
@@ -1113,6 +1196,12 @@ pub fn violation(
 ) -> Result<Bdd, TaskTooLarge> {
     let src = p.src;
     let node = best(src);
+    debug_assert!(
+        p.kind == PropertyKind::Reachability
+            || s.cache.targets.is_empty()
+            || s.cache.targets.binary_search(&src).is_ok(),
+        "source {src} is not a property target"
+    );
     match p.kind {
         PropertyKind::Reachability => Ok(!s.has_route(ctx, node)),
         PropertyKind::Waypoint { via } => {
@@ -1132,9 +1221,14 @@ pub fn violation(
                 if e == via {
                     continue;
                 }
-                let slot = s.cache.ensure_dag(ctx, env, &mut s.stats, e)?;
-                let a = waypoint_violation(&mut ctx.mgr, s.cache.dag(slot), src, via, &mut s.fwd);
-                let t = ctx.mgr.and(g, a);
+                let t = if e == src {
+                    // The path ends where it starts and misses `via`: `avoid` is TRUE.
+                    g
+                } else {
+                    let dag = s.cache.property_dag(ctx, env, &mut s.stats, e)?;
+                    let a = waypoint_violation(&mut ctx.mgr, dag, src, via, &mut s.fwd);
+                    ctx.mgr.and(g, a)
+                };
                 viol = ctx.mgr.or(viol, t);
             }
             Ok(viol)
@@ -1150,20 +1244,47 @@ pub fn violation(
             for j in st..en {
                 let (r, g) = s.res[j as usize];
                 let e = class.routes[r as usize].egress;
-                let slot = s.cache.ensure_dag(ctx, env, &mut s.stats, e)?;
-                let m = multipath_violation(
-                    &mut ctx.mgr,
-                    s.cache.dag(slot),
-                    src,
-                    min_paths,
-                    &mut s.fwd,
-                );
+                let dag = s.cache.property_dag(ctx, env, &mut s.stats, e)?;
+                let m = multipath_violation(&mut ctx.mgr, dag, src, min_paths, &mut s.fwd);
                 let t = ctx.mgr.and_not(g, m);
                 have = ctx.mgr.or(have, t);
             }
             Ok(!have)
         }
     }
+}
+
+/// The relaxed violation of a waypoint instance with a prefix destination, after
+/// [`run_class`]: the OR over the selected routes `r` of `best(src)` with `egress(r) != via` of
+/// `selected(r)`, that is [`violation`] without the `avoid` factor. It contains the exact
+/// violation and needs no IGP information.
+///
+/// Returns `None` when nothing is gained: the instance is not a waypoint instance, `src` is
+/// `via`, or every term is exact as it stands (its egress is `via`, where the term is FALSE, or
+/// `src` itself, where `avoid` is TRUE), so that [`violation`] needs no label DAG.
+pub fn relaxed_waypoint(ctx: &mut Ctx, class: &Class, s: &BgpScratch, p: &Property) -> Option<Bdd> {
+    let PropertyKind::Waypoint { via } = p.kind else {
+        return None;
+    };
+    let src = p.src;
+    if src == via {
+        return None;
+    }
+    let terms = s.result(best(src));
+    let egress = |r: u32| class.routes[r as usize].egress;
+    if !terms
+        .iter()
+        .any(|&(r, _)| egress(r) != via && egress(r) != src)
+    {
+        return None;
+    }
+    let mut viol = Bdd::FALSE;
+    for &(r, g) in terms {
+        if egress(r) != via {
+            viol = ctx.mgr.or(viol, g);
+        }
+    }
+    Some(viol)
 }
 
 #[cfg(test)]

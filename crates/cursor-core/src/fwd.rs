@@ -31,6 +31,15 @@ impl FwdScratch {
         FwdScratch::default()
     }
 
+    /// Drops every BDD handle the buffers still hold from earlier calls (they are never read
+    /// again, but a garbage collection would leave them dangling), keeping the allocations.
+    pub fn forget_handles(&mut self) {
+        self.val.fill(Bdd::FALSE);
+        self.act.fill(Bdd::FALSE);
+        self.acc.fill(Bdd::FALSE);
+        self.next.fill(Bdd::FALSE);
+    }
+
     /// Fills `order` with the labels reachable from the labels of `src`, ascending. Labels of
     /// `stop` are included but not expanded.
     fn collect(&mut self, dag: &LabelDag, src: u32, stop: Option<u32>) {

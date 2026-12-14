@@ -245,6 +245,12 @@ fn stats_and_summary() {
         "levels",
         "time_slice",
         "time_run",
+        "deferred_instances",
+        "covered_instances",
+        "relaxed_cubes",
+        "rerun_tasks",
+        "time_cover",
+        "time_rerun",
         "time_read",
         "time_parse",
         "time_lower",
@@ -508,7 +514,7 @@ fn help_lists_scenarios_topologies_and_exit_codes() {
     }
     let r = run(&["synth", "--help"]);
     assert_eq!(r.code, 0);
-    for option in ["--max-cubes <N>", "--max-nodes <N>"] {
+    for option in ["--max-cubes <N>", "--max-nodes <N>", "--no-skip-covered"] {
         assert!(r.stdout.contains(option), "synth help lists {option}");
     }
     for code in ["  0  ", "  1  ", "  2  ", "  3  ", "  4  "] {

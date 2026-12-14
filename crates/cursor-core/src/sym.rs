@@ -112,6 +112,11 @@ pub struct TaskStats {
     pub pruned_pushes: u64,
     /// Cubes produced by cover extraction.
     pub cubes: u64,
+    /// Of the cover extractions, cubes of relaxed violations (moved out of `cubes` by the
+    /// caller that extracted them).
+    pub relaxed_cubes: u64,
+    /// Garbage collections after a finished property instance, to stay within the node budget.
+    pub budget_collections: u64,
 }
 
 impl TaskStats {
@@ -121,6 +126,8 @@ impl TaskStats {
         self.heap_pushes += other.heap_pushes;
         self.pruned_pushes += other.pruned_pushes;
         self.cubes += other.cubes;
+        self.relaxed_cubes += other.relaxed_cubes;
+        self.budget_collections += other.budget_collections;
     }
 }
 

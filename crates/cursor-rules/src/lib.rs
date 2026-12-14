@@ -12,5 +12,5 @@
 mod clause;
 mod synth;
 
-pub use clause::{ClauseDb, Lit, NormalizeStats, UpdateId};
+pub use clause::{ClauseDb, Lit, NormalizeStats, SubsumptionIndex, UpdateId};
 pub use synth::{check_sequence, sequence, synthesize_levels, CheckError, Levels, SynthError};

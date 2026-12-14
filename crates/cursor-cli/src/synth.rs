@@ -56,6 +56,12 @@ pub struct SynthArgs {
     /// destination, or the BGP prefixes announced by the same egress routers).
     #[arg(long, value_name = "N", default_value_t = Options::default().max_bdd_nodes)]
     pub max_nodes: usize,
+    /// Compute every waypoint instance towards a prefix exactly. By default such an instance
+    /// is skipped when the clauses of the other instances already cover the states in which its
+    /// selected route leaves through another egress (a superset of its violation); it then
+    /// adds no rule. The order is safe either way; the rules reported can differ.
+    #[arg(long)]
+    pub no_skip_covered: bool,
     /// Add a `stats` object with counters and phase times.
     #[arg(long)]
     pub stats: bool,
@@ -129,6 +135,7 @@ fn run_inner(args: &SynthArgs, summary: &mut Summary) -> Result<(), Failure> {
         ecmp: !args.no_ecmp,
         max_cubes_per_property: args.max_cubes,
         max_bdd_nodes: args.max_nodes,
+        skip_covered: !args.no_skip_covered,
     };
     let t = Instant::now();
     let result = synthesize(&net, &opts);

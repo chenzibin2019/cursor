@@ -578,3 +578,46 @@ fn medium_acyclic_instance_from_a_hidden_order() {
         Err(CheckError::Violated { .. })
     ));
 }
+
+/// `SubsumptionIndex::subsumes` against the quadratic definition (some clause's literal set is a
+/// subset of the cube's), on random databases with repeated, contradictory and empty clauses
+/// and random cubes, many of them built as supersets of a clause so that both answers occur.
+#[test]
+fn subsumption_index_matches_the_definition() {
+    let mut rng = Rng(0x5ab5_0001);
+    let (mut yes, mut no) = (0usize, 0usize);
+    for it in 0..3000 {
+        let n = 2 + rng.below(12);
+        let m = rng.below(40);
+        let mut db = random_db(&mut rng, n, m, it % 2 == 0);
+        if it % 97 == 0 {
+            db.push(&[], m as u32);
+        }
+        let idx = SubsumptionIndex::new(&db);
+        assert_eq!(idx.len(), db.len());
+        assert_eq!(idx.is_empty(), db.is_empty());
+        for _ in 0..40 {
+            let mut cube: Vec<Lit> = if !db.is_empty() && rng.coin(50) {
+                db.clause(rng.below(db.len())).to_vec()
+            } else {
+                Vec::new()
+            };
+            for _ in 0..rng.below(6) {
+                cube.push(Lit::new(rng.below(n + 2) as u32, rng.coin(50)));
+            }
+            if rng.coin(30) && !cube.is_empty() {
+                // Drop one literal: often no longer a superset.
+                cube.swap_remove(rng.below(cube.len()));
+            }
+            cube.sort_unstable();
+            let want = db.iter().any(|(c, _)| c.iter().all(|l| cube.contains(l)));
+            assert_eq!(idx.subsumes(&cube), want, "iteration {it}: {cube:?}");
+            if want {
+                yes += 1;
+            } else {
+                no += 1;
+            }
+        }
+    }
+    assert!(yes > 10_000 && no > 10_000, "{yes} subsumed, {no} not");
+}

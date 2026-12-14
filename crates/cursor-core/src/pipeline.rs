@@ -8,6 +8,11 @@
 //! 3. **Merge** the clauses into one database in instance order. [`synthesize`] then
 //!    normalizes, layers the stringent rules and checks the sequence.
 //!
+//! [`synthesize`] (with [`Options::skip_covered`]) runs step 2 lazily for waypoint instances
+//! towards prefixes: an instance whose relaxed violation (without the IGP factor) is covered by
+//! clauses of other instances needs no clause of its own, and only the instances that are not
+//! covered are computed exactly, in a second round ([`analyze_for_synthesis`]).
+//!
 //! Nothing in [`Analysis`] or [`Output`] other than `stats` depends on timing or on the number
 //! of threads: every task runs in a freshly reset context, so its BDDs (and the cubes extracted
 //! from them) are the same whichever worker runs it.
@@ -20,7 +25,9 @@ use std::time::{Duration, Instant};
 
 use cursor_bdd::Bdd;
 use cursor_model::{Network, PropertyKind, RouterId, Target, UpdateId};
-use cursor_rules::{check_sequence, sequence, synthesize_levels, ClauseDb, Lit, SynthError};
+use cursor_rules::{
+    check_sequence, sequence, synthesize_levels, ClauseDb, Lit, SubsumptionIndex, SynthError,
+};
 use rayon::prelude::*;
 use serde::Serialize;
 
@@ -45,6 +52,9 @@ pub struct Options {
     pub max_cubes_per_property: usize,
     /// Largest number of BDD nodes one task may hold.
     pub max_bdd_nodes: usize,
+    /// [`synthesize`] skips the waypoint instances towards prefixes that other instances
+    /// already cover ([`analyze_for_synthesis`]). [`analyze`] ignores it.
+    pub skip_covered: bool,
 }
 
 impl Default for Options {
@@ -54,6 +64,7 @@ impl Default for Options {
             ecmp: true,
             max_cubes_per_property: 100_000,
             max_bdd_nodes: 1 << 25,
+            skip_covered: true,
         }
     }
 }
@@ -81,8 +92,11 @@ pub struct UnsafeInstance {
 /// timing or on the number of threads.
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Serialize)]
 pub struct Stats {
-    /// Tasks run (static checks done while slicing do not count).
+    /// Tasks run in the first round (static checks done while slicing do not count).
     pub tasks: usize,
+    /// Tasks run in the second round of [`analyze_for_synthesis`]: one per BGP task with
+    /// deferred instances that are not covered. Their work is included in the other counters.
+    pub rerun_tasks: usize,
     /// Worker threads of the pool.
     pub threads: usize,
     /// Labels created by the IGP executor.
@@ -101,6 +115,16 @@ pub struct Stats {
     pub cache_hits: u64,
     /// Cubes extracted from violations.
     pub cubes: u64,
+    /// Waypoint instances deferred in the first round of [`analyze_for_synthesis`].
+    pub deferred_instances: usize,
+    /// Of those, covered by the clauses of the instances computed exactly in the first round:
+    /// they contribute no clause. The others are computed exactly in the second round.
+    pub covered_instances: usize,
+    /// Cubes of the relaxed violations of deferred instances (not in `cubes`).
+    pub relaxed_cubes: u64,
+    /// Garbage collections after a finished instance of a connectivity or IGP task, when the
+    /// task was over the node budget.
+    pub budget_collections: u64,
     /// Clauses before normalization.
     pub clauses_raw: usize,
     /// Clauses after normalization (0 for [`analyze`]).
@@ -128,12 +152,18 @@ pub struct Stats {
     /// IGP runs triggered by the BGP executor (reachability and label DAGs); their labels and
     /// pushes are included in `labels` and `heap_pushes`.
     pub bgp_igp_runs: u64,
+    /// Of those, label DAGs for properties, run with the instance sources as targets.
+    pub bgp_targeted_runs: u64,
     /// Slicing.
     pub time_slice: Duration,
     /// Building and sorting the route multiplexing graph (part of `time_slice`).
     pub time_rmg: Duration,
-    /// Running the tasks.
+    /// Running the tasks (the first round).
     pub time_run: Duration,
+    /// Deciding which deferred instances are covered.
+    pub time_cover: Duration,
+    /// The second round.
+    pub time_rerun: Duration,
     /// Merging the task results.
     pub time_merge: Duration,
     /// Normalization, levels and the sequence check.
@@ -146,11 +176,12 @@ pub struct Stats {
     pub time_check: Duration,
 }
 
-/// The result of [`analyze`].
+/// The result of [`analyze`] and [`analyze_for_synthesis`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Analysis {
     /// Raw clauses in instance order; the provenance is the index into `Network::properties`.
-    /// Inside one instance clauses are sorted by length, then literals.
+    /// Inside one instance clauses are sorted by length, then literals. From
+    /// [`analyze_for_synthesis`], covered instances have none.
     pub clauses: ClauseDb,
     /// Instances violated at a corner, ascending by `(instance, corner)`. They contribute no
     /// clause.
@@ -468,6 +499,43 @@ pub struct TaskOutput {
     pub stats: TaskStats,
     /// Counters of the BGP executor.
     pub bgp_stats: BgpStats,
+    /// Waypoint instances deferred by the first round of [`analyze_for_synthesis`], in the
+    /// order they were met.
+    pub deferred: Vec<Deferred>,
+    /// The cubes of their relaxed violations, provenance the instance; never exact clauses.
+    pub relaxed: ClauseDb,
+}
+
+/// A waypoint instance whose exact violation was not computed: the cover of its relaxed
+/// violation, which contains the exact one ([`bgp::relaxed_waypoint`]).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct Deferred {
+    /// The instance.
+    pub instance: u32,
+    /// `start..end` in [`TaskOutput::relaxed`]; `None` when the cover had more cubes than
+    /// [`Options::max_cubes_per_property`], so that the instance counts as not covered.
+    pub cover: Option<(u32, u32)>,
+}
+
+/// Which instances of a task are computed, and how.
+#[derive(Copy, Clone, Debug)]
+enum Mode<'a> {
+    /// Every instance, exactly.
+    Exact,
+    /// Every instance; with a dynamic IGP graph, waypoint instances towards prefixes whose
+    /// violation needs a label DAG are deferred instead.
+    Defer,
+    /// Only these instances (ascending), exactly.
+    Only(&'a [u32]),
+}
+
+impl Mode<'_> {
+    fn wants(&self, i: u32) -> bool {
+        match self {
+            Mode::Only(list) => list.binary_search(&i).is_ok(),
+            Mode::Exact | Mode::Defer => true,
+        }
+    }
 }
 
 /// Read-only inputs shared by all tasks of one call.
@@ -480,6 +548,8 @@ struct Env<'a> {
     conn: Option<&'a Connectivity>,
     bgp: Option<&'a BgpSlice>,
     rmg: Option<Rmg>,
+    /// Some link weight depends on an update ([`Graph::is_dynamic`]).
+    dynamic: bool,
 }
 
 /// A worker's context and buffers, reused across the tasks it runs.
@@ -546,7 +616,38 @@ fn finish_instance(
     Ok(())
 }
 
-fn run_task(w: &mut Worker, env: &Env<'_>, task: &Task) -> Result<TaskOutput, Error> {
+/// The node budget after a finished instance of a connectivity or IGP task, whose only live
+/// handles are those of `dag`: over budget, collect with the DAG as the roots, and fail only if
+/// the live nodes still take more than the share of the budget at which `igp::run` gives up.
+///
+/// Nothing else the task holds is read again: `fwd`'s handles are dropped here, the IGP
+/// scratch's queue is emptied at the start of every run before it is read, clauses hold no
+/// handles, and the violation was finished.
+fn fit_budget(
+    ctx: &mut Ctx,
+    dag: &mut LabelDag,
+    fwd: &mut FwdScratch,
+    max: usize,
+) -> Result<(), igp::TaskTooLarge> {
+    if ctx.mgr.num_nodes() <= max {
+        return Ok(());
+    }
+    fwd.forget_handles();
+    igp::collect_keeping(ctx, dag);
+    ctx.stats.budget_collections += 1;
+    let nodes = ctx.mgr.num_nodes();
+    if nodes > max - max / 8 {
+        return Err(igp::TaskTooLarge { nodes, limit: max });
+    }
+    Ok(())
+}
+
+fn run_task(
+    w: &mut Worker,
+    env: &Env<'_>,
+    task: &Task,
+    mode: Mode<'_>,
+) -> Result<TaskOutput, Error> {
     let Worker {
         ctx,
         igp: scratch,
@@ -578,7 +679,7 @@ fn run_task(w: &mut Worker, env: &Env<'_>, task: &Task) -> Result<TaskOutput, Er
             );
             targets.sort_unstable();
             targets.dedup();
-            igp::run(ctx, &conn.graph, dest_comp, targets, &iopts, scratch, dag).map_err(|e| {
+            let too_large = |e: igp::TaskTooLarge| {
                 let Target::Router(d) = net.properties[task.instances[0] as usize].dst else {
                     unreachable!()
                 };
@@ -589,12 +690,15 @@ fn run_task(w: &mut Worker, env: &Env<'_>, task: &Task) -> Result<TaskOutput, Er
                     ),
                     limit: e.limit,
                 }
-            })?;
+            };
+            igp::run(ctx, &conn.graph, dest_comp, targets, &iopts, scratch, dag)
+                .map_err(too_large)?;
             for &i in &task.instances {
                 let src = conn.comp_of[net.properties[i as usize].src as usize];
                 // Reachability: violated where the source's component is not settled.
                 let viol = !dag.settled[src as usize];
                 finish_instance(ctx, i, viol, env.opts, &mut out)?;
+                fit_budget(ctx, dag, fwd, env.opts.max_bdd_nodes).map_err(too_large)?;
             }
         }
         TaskKind::Igp { dest } => {
@@ -610,7 +714,13 @@ fn run_task(w: &mut Worker, env: &Env<'_>, task: &Task) -> Result<TaskOutput, Er
                 .map(|&i| (i, net.properties[i as usize]))
                 .collect();
             plan_igp_task(bc, dest, &props, plan);
+            let too_large = |e: igp::TaskTooLarge| Error::TaskTooLarge {
+                what: format!("the IGP task towards {}", net.router_name(dest)),
+                limit: e.limit,
+            };
             for &(i, always) in &plan.decided {
+                // Constant violations create no node, so the budget cannot be passed here
+                // (and `dag` still belongs to an earlier task: it must not be a root).
                 let viol = if always { Bdd::TRUE } else { Bdd::FALSE };
                 finish_instance(ctx, i, viol, env.opts, &mut out)?;
             }
@@ -629,10 +739,7 @@ fn run_task(w: &mut Worker, env: &Env<'_>, task: &Task) -> Result<TaskOutput, Er
                     scratch,
                     dag,
                 )
-                .map_err(|e| Error::TaskTooLarge {
-                    what: format!("the IGP task towards {}", net.router_name(dest)),
-                    limit: e.limit,
-                })?;
+                .map_err(too_large)?;
                 for &(i, p) in &run.items {
                     let viol = match p.kind {
                         PropertyKind::Reachability => !dag.settled[p.src as usize],
@@ -644,6 +751,7 @@ fn run_task(w: &mut Worker, env: &Env<'_>, task: &Task) -> Result<TaskOutput, Er
                         }
                     };
                     finish_instance(ctx, i, viol, env.opts, &mut out)?;
+                    fit_budget(ctx, dag, fwd, env.opts.max_bdd_nodes).map_err(too_large)?;
                 }
             }
         }
@@ -680,15 +788,73 @@ fn run_task(w: &mut Worker, env: &Env<'_>, task: &Task) -> Result<TaskOutput, Er
                     limit: e.limit,
                 }
             };
+            // The label DAGs of the properties only need to be complete for the sources that
+            // ask (design.md, section 7, early exit and corridor). In the first round of the
+            // lazy pipeline this includes the sources of instances that end up deferred.
+            targets.clear();
+            targets.extend(
+                bt.instances
+                    .iter()
+                    .filter(|&&i| mode.wants(i))
+                    .filter_map(|&i| {
+                        let p = &net.properties[i as usize];
+                        matches!(
+                            p.kind,
+                            PropertyKind::Waypoint { .. } | PropertyKind::MultiPath { .. }
+                        )
+                        .then_some(p.src)
+                    }),
+            );
             bscratch.begin_task(&benv);
+            bscratch.set_property_targets(targets);
+            // With a static graph the label DAGs are concrete and cheap: nothing is deferred.
+            let defer = matches!(mode, Mode::Defer) && env.dynamic;
+            let max = env.opts.max_bdd_nodes;
+            let budget = |ctx: &Ctx| {
+                let nodes = ctx.mgr.num_nodes();
+                if nodes > max {
+                    Err(too_large(igp::TaskTooLarge { nodes, limit: max }))
+                } else {
+                    Ok(())
+                }
+            };
             for &c in &bt.classes {
                 let class = &sl.classes[c as usize];
+                if !class.instances.iter().any(|&i| mode.wants(i)) {
+                    continue;
+                }
                 bgp::run_class(ctx, &benv, class, bscratch).map_err(too_large)?;
                 for &i in &class.instances {
+                    if !mode.wants(i) {
+                        continue;
+                    }
                     let p = net.properties[i as usize];
+                    if defer {
+                        if let Some(relaxed) = bgp::relaxed_waypoint(ctx, class, bscratch, &p) {
+                            let start = out.relaxed.len() as u32;
+                            let cubes = ctx.stats.cubes;
+                            let fits = ctx
+                                .emit_clauses(
+                                    relaxed,
+                                    i,
+                                    env.opts.max_cubes_per_property,
+                                    &mut out.relaxed,
+                                )
+                                .is_ok();
+                            ctx.stats.relaxed_cubes += ctx.stats.cubes - cubes;
+                            ctx.stats.cubes = cubes;
+                            out.deferred.push(Deferred {
+                                instance: i,
+                                cover: fits.then(|| (start, out.relaxed.len() as u32)),
+                            });
+                            budget(ctx)?;
+                            continue;
+                        }
+                    }
                     let viol =
                         bgp::violation(ctx, &benv, class, bscratch, &p).map_err(too_large)?;
                     finish_instance(ctx, i, viol, env.opts, &mut out)?;
+                    budget(ctx)?;
                 }
             }
             out.bgp_stats = bscratch.stats;
@@ -699,8 +865,82 @@ fn run_task(w: &mut Worker, env: &Env<'_>, task: &Task) -> Result<TaskOutput, Er
 }
 
 /// Computes the clauses of every property instance and the instances that are unsafe at a
-/// corner (design.md, sections 8 and 10).
+/// corner (design.md, sections 8 and 10). Every instance is computed exactly, whatever
+/// [`Options::skip_covered`] says.
 pub fn analyze(net: &Network, opts: &Options) -> Result<Analysis, Error> {
+    run_pipeline(net, opts, false)
+}
+
+/// What [`synthesize`] works from: as [`analyze`], except that with [`Options::skip_covered`]
+/// the waypoint instances towards prefixes that other instances cover contribute no clause.
+///
+/// **First round.** With a dynamic IGP graph, a BGP task defers each waypoint instance whose
+/// violation needs a label DAG (`bgp::violation`) and extracts instead the cover of its relaxed
+/// violation ([`bgp::relaxed_waypoint`]), which contains the exact one. Every other instance is
+/// computed exactly. **Cover check.** Let `E` be the exact clauses of the first round. A
+/// deferred instance is *covered* when every cube of its relaxed cover is a superset of some
+/// clause of `E` ([`SubsumptionIndex`]). Its violation then lies inside the union of the clauses
+/// of `E`: a sequence that makes no clause of `E` true never violates it, so its own clauses
+/// are not needed. No clause of `E` contains the initial or the target state (an instance
+/// violated at a corner contributes no clause), so a covered instance is safe at both corners
+/// and the list of unsafe instances is that of [`analyze`]. **Second round.** The deferred
+/// instances that are not covered (including those whose relaxed cover exceeded
+/// [`Options::max_cubes_per_property`]) are computed exactly, one task per BGP task that has
+/// such instances, propagating only the classes they need.
+///
+/// The clauses are those of [`analyze`] without the covered instances: every other instance
+/// has a prime irredundant cover of its exact violation, in instance order. For an instance of
+/// the second round the cover can be a different one where the violation has several, because
+/// that task meets the updates, and so allocates its variables, in another order. The clauses
+/// are true in the same states as those of [`analyze`]. After normalization the rules can still
+/// differ in both directions: the clauses of a covered instance are gone, and a clause that
+/// only one of them subsumed stays. Like [`analyze`], the result does not depend on timing or
+/// on the thread count.
+pub fn analyze_for_synthesis(net: &Network, opts: &Options) -> Result<Analysis, Error> {
+    run_pipeline(net, opts, opts.skip_covered)
+}
+
+/// Runs `jobs` on the pool, each worker with its own reused context. Returns the outputs in
+/// job order, or the error of the first failing job in job order: jobs after a failed one are
+/// skipped, every job before it still runs, so the error does not depend on the thread count.
+fn run_jobs(
+    pool: &rayon::ThreadPool,
+    workers: &[Mutex<Option<Worker>>],
+    env: &Env<'_>,
+    jobs: &[(&Task, Mode<'_>)],
+) -> Result<Vec<TaskOutput>, Error> {
+    let nu = env.net.num_updates();
+    let first_failed = AtomicUsize::new(usize::MAX);
+    let results: Vec<Option<Result<TaskOutput, Error>>> = pool.install(|| {
+        jobs.par_iter()
+            .enumerate()
+            .with_max_len(1)
+            .map(|(t, &(task, mode))| {
+                if t > first_failed.load(AtomicOrdering::Relaxed) {
+                    return None;
+                }
+                let idx = rayon::current_thread_index().expect("inside the pool");
+                // One worker per thread: the lock is never contended.
+                let mut slot = workers[idx].lock().expect("worker lock poisoned");
+                let w = slot.get_or_insert_with(|| Worker::new(nu));
+                let r = run_task(w, env, task, mode);
+                if r.is_err() {
+                    first_failed.fetch_min(t, AtomicOrdering::Relaxed);
+                }
+                Some(r)
+            })
+            .collect()
+    });
+    // The first failing job in job order, whatever the thread count. A skipped job always
+    // follows a failed one.
+    results
+        .into_iter()
+        .map(|r| r.expect("a job is skipped only after a failed job"))
+        .collect()
+}
+
+/// [`analyze`] (`lazy` false) and [`analyze_for_synthesis`] (`lazy` true).
+fn run_pipeline(net: &Network, opts: &Options, lazy: bool) -> Result<Analysis, Error> {
     let mut stats = Stats::default();
     let t0 = Instant::now();
     let sl = slice(net)?;
@@ -732,6 +972,7 @@ pub fn analyze(net: &Network, opts: &Options) -> Result<Analysis, Error> {
         } else {
             None
         },
+        dynamic: graph.as_ref().is_some_and(Graph::is_dynamic),
         graph,
         conn: sl.connectivity.as_ref(),
         bgp: sl.bgp.as_ref(),
@@ -749,35 +990,92 @@ pub fn analyze(net: &Network, opts: &Options) -> Result<Analysis, Error> {
         })?;
     let nthreads = pool.current_num_threads();
     let workers: Vec<Mutex<Option<Worker>>> = (0..nthreads).map(|_| Mutex::new(None)).collect();
-    let nu = net.num_updates();
-    // Index of the first task (in task order) known to have failed. Tasks after it are
-    // skipped: only the first failure in task order is reported, and every task before it
-    // still runs, so the reported error does not depend on the thread count.
-    let first_failed = AtomicUsize::new(usize::MAX);
-    let results: Vec<Option<Result<TaskOutput, Error>>> = pool.install(|| {
-        sl.tasks
-            .par_iter()
-            .enumerate()
-            .with_max_len(1)
-            .map(|(t, task)| {
-                if t > first_failed.load(AtomicOrdering::Relaxed) {
-                    return None;
-                }
-                let idx = rayon::current_thread_index().expect("inside the pool");
-                // One worker per thread: the lock is never contended.
-                let mut slot = workers[idx].lock().expect("worker lock poisoned");
-                let w = slot.get_or_insert_with(|| Worker::new(nu));
-                let r = run_task(w, &env, task);
-                if r.is_err() {
-                    first_failed.fetch_min(t, AtomicOrdering::Relaxed);
-                }
-                Some(r)
-            })
-            .collect()
-    });
+    let mode = if lazy { Mode::Defer } else { Mode::Exact };
+    let jobs: Vec<(&Task, Mode<'_>)> = sl.tasks.iter().map(|t| (t, mode)).collect();
+    let mut outputs = run_jobs(&pool, &workers, &env, &jobs)?;
     stats.time_run = t1.elapsed();
     stats.threads = nthreads;
     stats.tasks = sl.tasks.len();
+
+    let t2 = Instant::now();
+    let mut unsafe_instances = sl.static_unsafe;
+    // (instance, output, start, end): the clause spans of every exactly computed instance.
+    let mut spans: Vec<(u32, usize, u32, u32)> = Vec::new();
+    let mut ts = TaskStats::default();
+    let mut bs = BgpStats::default();
+    let mut merge = |outputs: &[TaskOutput], base: usize, spans: &mut Vec<_>| {
+        for (t, o) in outputs.iter().enumerate() {
+            ts.add(&o.stats);
+            bs.add(&o.bgp_stats);
+            unsafe_instances.extend_from_slice(&o.unsafe_instances);
+            spans.extend(o.spans.iter().map(|&(i, s, e)| (i, base + t, s, e)));
+        }
+    };
+    merge(&outputs, 0, &mut spans);
+    let build = |spans: &mut Vec<(u32, usize, u32, u32)>, outputs: &[TaskOutput]| {
+        spans.sort_unstable();
+        let total: usize = spans.iter().map(|&(_, _, s, e)| (e - s) as usize).sum();
+        let mut db = ClauseDb::with_capacity(total, 0);
+        for &(i, t, s, e) in spans.iter() {
+            let o = &outputs[t].clauses;
+            for c in s..e {
+                db.push(o.clause(c as usize), i);
+            }
+        }
+        db
+    };
+    let mut clauses = build(&mut spans, &outputs);
+    stats.time_merge = t2.elapsed();
+
+    let deferred: usize = outputs.iter().map(|o| o.deferred.len()).sum();
+    if deferred > 0 {
+        let tc = Instant::now();
+        let index = SubsumptionIndex::new(&clauses);
+        // Per first-round output: its deferred instances that are not covered, ascending.
+        let mut rerun: Vec<(usize, Vec<u32>)> = Vec::new();
+        let mut covered = 0usize;
+        for (t, o) in outputs.iter().enumerate() {
+            let mut left: Vec<u32> = o
+                .deferred
+                .iter()
+                .filter(|d| {
+                    let is_covered = d.cover.is_some_and(|(s, e)| {
+                        (s..e).all(|c| index.subsumes(o.relaxed.clause(c as usize)))
+                    });
+                    covered += usize::from(is_covered);
+                    !is_covered
+                })
+                .map(|d| d.instance)
+                .collect();
+            if !left.is_empty() {
+                left.sort_unstable();
+                rerun.push((t, left));
+            }
+        }
+        drop(index);
+        stats.deferred_instances = deferred;
+        stats.covered_instances = covered;
+        stats.time_cover = tc.elapsed();
+
+        if !rerun.is_empty() {
+            let t3 = Instant::now();
+            let jobs: Vec<(&Task, Mode<'_>)> = rerun
+                .iter()
+                .map(|(t, list)| (&sl.tasks[*t], Mode::Only(list)))
+                .collect();
+            let second = run_jobs(&pool, &workers, &env, &jobs)?;
+            stats.rerun_tasks = second.len();
+            stats.time_rerun = t3.elapsed();
+            let t4 = Instant::now();
+            let base = outputs.len();
+            merge(&second, base, &mut spans);
+            outputs.extend(second);
+            clauses = build(&mut spans, &outputs);
+            stats.time_merge += t4.elapsed();
+        }
+    }
+    unsafe_instances.sort_unstable();
+
     for w in workers {
         if let Some(w) = w.into_inner().expect("worker lock poisoned") {
             let b = w.ctx.mgr.stats();
@@ -787,39 +1085,12 @@ pub fn analyze(net: &Network, opts: &Options) -> Result<Analysis, Error> {
             stats.cache_hits += b.cache_hits;
         }
     }
-
-    let t2 = Instant::now();
-    let mut outputs = Vec::with_capacity(results.len());
-    for r in results {
-        // The first failing task in task order, whatever the thread count. A skipped task
-        // always follows a failed one.
-        outputs.push(r.expect("a task is skipped only after a failed task")?);
-    }
-    let mut unsafe_instances = sl.static_unsafe;
-    let mut spans: Vec<(u32, usize, u32, u32)> = Vec::new();
-    let mut ts = TaskStats::default();
-    let mut bs = BgpStats::default();
-    for (t, o) in outputs.iter().enumerate() {
-        ts.add(&o.stats);
-        bs.add(&o.bgp_stats);
-        unsafe_instances.extend_from_slice(&o.unsafe_instances);
-        spans.extend(o.spans.iter().map(|&(i, s, e)| (i, t, s, e)));
-    }
-    unsafe_instances.sort_unstable();
-    spans.sort_unstable();
-    let total: usize = outputs.iter().map(|o| o.clauses.len()).sum();
-    let lits: usize = outputs.iter().map(|o| o.clauses.num_lits()).sum();
-    let mut clauses = ClauseDb::with_capacity(total, lits);
-    for &(i, t, s, e) in &spans {
-        let db = &outputs[t].clauses;
-        for c in s..e {
-            clauses.push(db.clause(c as usize), i);
-        }
-    }
     stats.labels = ts.labels;
     stats.heap_pushes = ts.heap_pushes;
     stats.pruned_pushes = ts.pruned_pushes;
     stats.cubes = ts.cubes;
+    stats.relaxed_cubes = ts.relaxed_cubes;
+    stats.budget_collections = ts.budget_collections;
     stats.bgp_classes = bs.classes;
     stats.bgp_collapsed_classes = bs.collapsed_classes;
     stats.rmg_nodes_visited = bs.nodes_visited;
@@ -828,8 +1099,8 @@ pub fn analyze(net: &Network, opts: &Options) -> Result<Analysis, Error> {
     stats.bgp_sweeps = bs.sweeps;
     stats.bgp_cost_tiers = bs.cost_tiers;
     stats.bgp_igp_runs = bs.igp_runs;
+    stats.bgp_targeted_runs = bs.targeted_runs;
     stats.clauses_raw = clauses.len();
-    stats.time_merge = t2.elapsed();
     Ok(Analysis {
         clauses,
         unsafe_instances,
@@ -839,8 +1110,11 @@ pub fn analyze(net: &Network, opts: &Options) -> Result<Analysis, Error> {
 
 /// Computes an update order in which every intermediate configuration satisfies every property
 /// instance (design.md, section 10, step 3).
+///
+/// The clauses come from [`analyze_for_synthesis`]: with [`Options::skip_covered`] (the
+/// default), covered waypoint instances contribute none.
 pub fn synthesize(net: &Network, opts: &Options) -> Result<Output, Error> {
-    let a = analyze(net, opts)?;
+    let a = analyze_for_synthesis(net, opts)?;
     if !a.unsafe_instances.is_empty() {
         return Err(Error::Unsafe {
             instances: a.unsafe_instances,

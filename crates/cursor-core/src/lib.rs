@@ -30,5 +30,6 @@ pub use cursor_model as model;
 pub use cursor_rules as rules;
 
 pub use pipeline::{
-    analyze, synthesize, Analysis, Corner, Error, Options, Output, Stats, UnsafeInstance,
+    analyze, analyze_for_synthesis, synthesize, Analysis, Corner, Error, Options, Output, Stats,
+    UnsafeInstance,
 };
