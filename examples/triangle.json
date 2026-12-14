@@ -1,0 +1,14 @@
+{
+  "routers": ["R1", "R2", "R3"],
+  "links": [
+    {"a": "R3", "b": "R2", "weight": 4},
+    {"a": "R2", "b": "R1", "weight": 4},
+    {"a": "R3", "b": "R1", "weight": 9}
+  ],
+  "updates": [
+    {"id": "a", "deltas": [{"set_weight": {"a": "R3", "b": "R2", "weight": 8}}]},
+    {"id": "b", "deltas": [{"set_weight": {"a": "R2", "b": "R1", "weight": 8}}]},
+    {"id": "c", "deltas": [{"set_weight": {"a": "R3", "b": "R1", "weight": 18}}]}
+  ],
+  "properties": [{"waypoint": {"src": "R3", "dst": "R1", "via": "R2"}}]
+}

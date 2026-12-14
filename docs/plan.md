@@ -1,12 +1,16 @@
 # CURSOR in Rust: update-order synthesis as one symbolic execution
 
+This is the plan as it stood before the first line of code. The implementation followed it with
+a few changes, listed in the README under "Where the implementation differs from the plan";
+`docs/design.md` describes what was actually built.
+
 ## Context
 
 The repository is empty. This plan builds CURSOR (Chen and Gao, "Configuration Update Synthesis Through Order Rules") from scratch. Input: an initial network configuration, a set of n updates leading to the target configuration, and safety properties. Output: an order of the updates in which every intermediate configuration is safe.
 
 The whole computation is one symbolic execution. Each update gets a Boolean variable (applied or not), routing is computed once with those variables left symbolic, and every intermediate result carries a BDD saying in which configuration states it holds. **The tool never instantiates or simulates a configuration state**: not the 2^n possible ones, and not the n+1 along the output sequence.
 
-Scope, from your answers: the paper's pipeline only (forwarding-path derivation for IGP and BGP, order rules, stringent rules, level-based synthesis); input is a vendor-neutral model plus generators for the paper's scenarios. Efficiency is a primary requirement, with 10^5 or more updates as the target scale.
+Scope: the paper's pipeline only (forwarding-path derivation for IGP and BGP, order rules, stringent rules, level-based synthesis); input is a vendor-neutral model plus generators for the paper's scenarios. Efficiency is a primary requirement, with 10^5 or more updates as the target scale.
 
 ## The three picks
 
@@ -19,8 +23,8 @@ Scope, from your answers: the paper's pipeline only (forwarding-path derivation 
 Why not an existing engine:
 
 - **Symbolic execution.** haybale (Rust), KLEE and angr execute programs (LLVM IR, binaries) one path at a time and ask an SMT solver at each branch. Here the program is fixed routing semantics and every branch condition is a Boolean function of the n update variables, so a BDD decides it exactly and no solver is needed. What fits is the value-summary style of symbolic execution (as in MultiSE): every value is a set of guarded alternatives, and states merge at every join. That is what `sym` implements.
-- **BDD.** Rust has real options: OxiDD (complement edges, MTBDDs, parallel apply; its README claims parity with CUDD and Sylvan), biodivine-lib-bdd, rsdd. OxiDD is the serious one. Its manager is created with a fixed node capacity and a thread pool, with levels declared up front: a design aimed at a few very large diagrams. I could not read its API documentation from this sandbox (docs.rs is blocked), so rather than argue from its internals, milestone M1 measures.
-- **Gate at M1.** Benchmark `cursor-bdd` against OxiDD on a workload shaped like ours (tiny guards over a 10^5-variable universe, weight-sum guards, cover extraction). If OxiDD is within 1.5x, I switch to OxiDD behind the same `cursor-bdd` API and delete the custom kernel. Nothing else changes either way.
+- **BDD.** Rust has real options: OxiDD (complement edges, MTBDDs, parallel apply; its README claims parity with CUDD and Sylvan), biodivine-lib-bdd, rsdd. OxiDD is the serious one. Its manager is created with a fixed node capacity and a thread pool, with levels declared up front: a design aimed at a few very large diagrams. Its API documentation could not be consulted while planning, so rather than argue from its internals, milestone M1 measures.
+- **Gate at M1.** Benchmark `cursor-bdd` against OxiDD on a workload shaped like ours (tiny guards over a 10^5-variable universe, weight-sum guards, cover extraction). If OxiDD is within 1.5x, switch to OxiDD behind the same `cursor-bdd` API and delete the custom kernel. Nothing else changes either way.
 
 ## How the paper reads as symbolic execution
 
@@ -129,7 +133,7 @@ Paths are never enumerated. The path guards of Eq. 7 to 9 (conjunctions along ho
 - Stringent rule per clause: every update in N before every update in P. (See the note on Eq. 12 under assumptions.)
 - One hub node per rule (N to hub, hub to P), so a rule costs |N| + |P| edges, not |N| x |P|.
 - Levels by Kahn's algorithm with longest-path layering. This is the fixpoint that the paper's repeated "align and push" converges to, computed in one linear pass. Higher levels are applied first; order inside a level is free and is emitted by update id so output is deterministic.
-- A cycle means the stringent rules cannot all hold. The tool reports the cycle and the provenance of the rules on it. The paper's heuristic has no answer in that case, and exact search is out of scope by your choice.
+- A cycle means the stringent rules cannot all hold. The tool reports the cycle and the provenance of the rules on it. The paper's heuristic has no answer in that case, and exact search is out of scope.
 - Last step: replay the sequence against the clause database with one counter per clause (linear time) and assert that no clause ever becomes true. This evaluates the rules along the sequence; it does not recompute routing.
 
 ### 8. Pipeline and parallelism (`pipeline.rs`)
@@ -159,7 +163,7 @@ Expectation to confirm or refute at M5: a full-mesh to route-reflector migration
 
 ## Milestones
 
-About 8,000 lines including tests. Each milestone lands as its own commit on `claude/clever-bell-ym5hce`.
+About 8,000 lines including tests. Each milestone lands as its own commit.
 
 | | Deliverable | Done when |
 |---|---|---|
@@ -178,7 +182,7 @@ All layers run under `cargo test --workspace --release`.
 1. **BDD kernel against truth tables**: exhaustive for up to 4 variables, randomized up to 16. For `isop`: the cover equals the function and every cube is prime.
 2. **Symbolic against symbolic**: the Dijkstra executor against a literal transcription of Alg. 1 to 3, and push-based BGP against a pull-based evaluation of Eq. 6, on random networks. Both references live in `cursor-testkit` and are themselves symbolic. They double as the baseline for measuring what each technique buys.
 3. **Golden cases from the paper.** Fig. 3: R2 to R1 costs 1 if u2 is applied and 5 otherwise; R3 to R1 costs 10 if u1 is applied, else 18 if u2 is applied, else 20. Fig. 1 / Table I: R2 loses its route exactly when "remove R2-R3" is applied and "R3 becomes client of R1" is not; expected levels are the two client sessions first, then the three removals.
-4. **Tiny brute force, test-only.** The one place concrete states are enumerated: instances with at most 10 updates, all 2^n states, each compared with the symbolic result restricted to that state. It is in `cursor-testkit`, never linked into the tool. Say so if you would rather not have even this; layers 2 and 3 remain.
+4. **Tiny brute force, test-only.** The one place concrete states are enumerated: instances with at most 10 updates, all 2^n states, each compared with the symbolic result restricted to that state. It is in `cursor-testkit`, never linked into the tool.
 5. **Rules are exact**: for n up to 7, every permutation is checked: it avoids all violation guards exactly when it satisfies all A-B rules, and every topological order of the stringent graph satisfies them.
 6. **Determinism**: byte-identical output for `--threads 1` and `--threads 4`.
 
@@ -192,15 +196,15 @@ cargo bench -p cursor-bdd
 
 ## Assumptions to confirm, and known limits
 
-1. **Eq. 12 looks swapped.** Eq. 11 says an update from the negative literals must come before the positive ones, but Eq. 12 prints the positive-literal updates as the pre-group. Applying those first is exactly the unsafe state. I will implement negative-literal updates first. Tell me if the printed version is what you meant.
+1. **Eq. 12 looks swapped.** Eq. 11 says an update from the negative literals must come before the positive ones, but Eq. 12 prints the positive-literal updates as the pre-group. Applying those first is exactly the unsafe state. The implementation applies negative-literal updates first.
 2. Updates are atomic and the network converges between them; only converged intermediate states are checked. Every mutable configuration element belongs to exactly one update.
 3. IGP weights are positive integers and ECMP is on. Waypoint is violated if any equal-cost path misses the waypoint; reachability is violated when no path exists.
 4. BGP follows BiNode: client- and eBGP-learned routes outrank routes from non-client peers, and MED is compared across all neighbours. External routes are guarded inputs at egress routers; the multi-AS customer/peer split of reference [31] is not built.
 5. The RMG must be acyclic, as the paper assumes. A cyclic route-reflector dependency between the two configurations is rejected with a diagnostic.
 6. External destinations follow Eq. 9: the egress that the source selects, then the IGP path to it.
-7. Generator parameters that the paper does not pin down (number of egress routers, weight range, cluster assignment) are flags with defaults. Give me the paper's values if you want the same instances.
-8. Topology Zoo files have to be supplied: this sandbox cannot reach topology-zoo.org. Until then, benchmarks use the power-law generator and hand-written topologies.
-9. The Fig. 10 comparison (sequence space under A-B and stringent rules) is left out until you tell me how sequences were counted.
+7. Generator parameters that the paper does not pin down (number of egress routers, weight range, cluster assignment) are flags with defaults. The paper's values, where known, can be passed as flags.
+8. Topology Zoo files have to be supplied; they are not bundled. Without them, benchmarks use the power-law generator and hand-written topologies.
+9. The Fig. 10 comparison (sequence space under A-B and stringent rules) is left out: the paper does not say how sequences were counted.
 
 Known limits:
 

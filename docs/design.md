@@ -24,7 +24,7 @@ Order Rules".
    Report before adding another.
 5. **Quality bar.** `cargo fmt`, and `cargo clippy -p <crate> --all-targets -- -D warnings` clean.
    Public items documented. Comments explain why and cite the paper where code implements it
-   (for example "Alg. 1, case 3"). No mention of AI tools or model names anywhere in the repo.
+   (for example "Alg. 1, case 3").
 6. **Numeric conventions.** Router, update, prefix and link ids are dense `u32` indices. Link
    weights are `u32` in `1..=16_777_215`. Path costs are `u64`.
 
@@ -129,8 +129,7 @@ Tests (a truth-table reference lives in the test code, not in the library):
   new one.
 
 Benchmarks (criterion, `benches/`), and the same workloads through OxiDD in a second bench target
-so the two can be compared (OxiDD's API has to be learned from its source under
-`~/.cargo/registry/src`, since docs.rs is not reachable from this sandbox):
+so the two can be compared:
 
 - **W1, tiny guards**: per simulated task, pick about 40 ids out of a 100,000-id universe, allocate
   local variables on first use, run about 2,000 mixed `and` / `or` / `and_not` / emptiness tests on
@@ -666,9 +665,16 @@ pub enum Scenario { Fm2Scrr, Scrr2Fm, Fm2Mcrr, Mcrr2Fm, Fm2Msrr, DoubleIgp, Halv
 pub struct Params { pub seed: u64, pub weight_max: u32, pub egresses: Option<usize>, pub clusters: Option<usize>,
                     pub flows: usize, pub shared_prefix: bool, pub primary_prefix: bool, pub directed_updates: bool }
 pub fn generate(scenario: Scenario, topo: &Topology, params: &Params) -> Result<Spec, GenError>;
+pub struct Layout { pub reflectors: Vec<u32>, pub cluster_of: Vec<u32>, pub egresses: Vec<u32>,
+                    pub primary_egress: Option<u32>, pub backup_egress: Option<u32>,
+                    pub side_of: Vec<u8>, pub weights: Vec<u32> }
+pub fn layout(scenario: Scenario, topo: &Topology, params: &Params) -> Result<Layout, GenError>;
+pub fn primary_sources(lay: &Layout) -> Vec<u32>;
 ```
 
 `Scenario` has `ALL`, `name()` and `FromStr` (names as in the table below). `Params` has `Default`.
+`layout` returns the decisions `generate` builds on (reflectors, clusters, egress routers, sides,
+weights), so that tests can state what an instance looks like without parsing it back.
 
 ### Topologies
 
@@ -690,9 +696,15 @@ node label if it is non-empty and unique after replacing whitespace by `_`, othe
   attributes.
 - `shared_prefix`: every egress also announces the prefix `shared`, all with default attributes,
   so that the IGP cost decides between them (hot potato).
-- `primary_prefix`: every egress also announces the prefix `primary`; the first egress (the
-  *primary egress*) with `local_pref` 200, the others with 100. See "Properties" for what is asked
-  of it. This is the paper's "require the egress point to always be chosen" experiment (Fig. 9b).
+- `primary_prefix`: the first egress (the *primary egress* `p`) also announces the prefix
+  `primary` with `local_pref` 200 and the second (the *backup egress* `b`) with 100; no other
+  router announces it. Fewer than two egress routers is a parameter error. See "Properties" for
+  what is asked of it. This is the paper's "require the egress point to always be chosen"
+  experiment (Fig. 9b): one preferred egress that must stay selected and one alternative that
+  must not take over. Two announcers and not all of them, for two measured reasons: with `k`
+  announcers the violation of reachability has on the order of `2^k` cubes, and equally preferred
+  backups would be chosen between by IGP cost, which this option is not about (`shared_prefix`
+  is).
 - Reflectors: the `clusters` routers of highest degree (lower id on ties); one for the
   single-cluster scenarios. Default for the multi-cluster scenarios: `max(2, n / 20)`. Every other
   router belongs to the cluster of its nearest reflector (BFS hops; lower reflector id on ties).
@@ -736,18 +748,29 @@ sides get at least one egress (if `egresses` is 1, use 2).
   `p-..`, to `shared` and to `primary` when present. For `acquisition` and `split`, only to the
   prefixes `p-..` of egress routers on the router's own side; with `shared_prefix` or
   `primary_prefix` these two scenarios are rejected (`GenError`).
-- `primary_prefix` adds `waypoint` properties "to `primary` via the primary egress" for every
-  source that selects the primary egress in both end configurations under the BGP model of
-  section 9. By construction these are the routers `x` that are not themselves a non-primary egress
-  and whose cluster (in the cluster layout) either contains the primary egress or contains no
-  egress at all. The reason: a router always prefers its own eBGP-learned route, and a reflector
-  always prefers a client-learned route over one from another reflector.
-- IGP scenarios: `flows` waypoint properties (default 5) between internal routers. Draw `(s, d)`
+- `primary_prefix` adds `waypoint` properties "to `primary` via `p`" for every source that
+  selects `p`'s route in both end configurations under the BGP model of section 9: every router
+  `x != b` whose cluster (reflector included) contains `p` or does not contain `b`
+  (`primary_sources`). The reasoning, with class 0 for eBGP- and client-learned routes and class
+  1 for the rest:
+  - full mesh: `p` and `b` each select their own route (class 0); every other router learns both
+    at class 1 and takes `p`'s by local preference;
+  - cluster layout, reflector `R`: with `p` in its cluster `R` selects `p` (local preference
+    among class-0 routes, also when `R` is `b`); with `b` but not `p` it selects `b` (class 0
+    against class 1); with neither it learns both from the other reflectors and selects `p`. A
+    client other than `p` and `b` has no class-0 route and takes what its reflector reflects.
+
+  `b` is excluded even where it would select `p` in the cluster layout (as a reflector with `p`
+  as its client), because in the full mesh it selects its own route.
+- IGP scenarios: `flows` waypoint properties (default 1) between internal routers. Draw `(s, d)`
   at random; in the initial weights compute the shortest-path DAG from `s` to `d` and the routers
   that lie on every shortest path (its dominators); if there is one other than `s` and `d`, pick
   one at random as `via` and emit `waypoint {src: s, dst: d, via}`. Give up after `100 * flows`
   draws and return what was found (an error if nothing was). Scaling all weights by the same
-  factor keeps every shortest path, so the target is safe as well.
+  factor keeps every shortest path, so the target is safe as well. One flow by default because
+  the stringent rules of different flows often contradict each other: over 20 seeds on six small
+  topologies, 14 to 20 instances had acyclic stringent rules with one flow and 1 to 9 with five
+  (README, "Limits").
 
 The paper does not pin these details down; `acquisition` and `split` in particular are this
 project's reading. Every choice is a parameter.
@@ -758,7 +781,8 @@ project's reading. Every choice is a parameter.
 cursor gen <scenario> --topology <spec> [--seed N] [--weight-max W] [--egresses K] [--clusters C]
                       [--flows F] [--shared-prefix] [--primary-prefix] [--directed-updates]
                       [--pretty] [-o FILE]
-cursor synth <FILE | -> [--threads N] [--no-ecmp] [--max-cubes N] [--stats] [--rules] [-o FILE]
+cursor synth <FILE | -> [--threads N] [--no-ecmp] [--max-cubes N] [--max-nodes N]
+                        [--stats] [--rules] [--summary] [-o FILE]
 ```
 
 `gen` writes the instance as JSON (compact unless `--pretty`) and a one-line summary to stderr
@@ -775,14 +799,21 @@ cursor synth <FILE | -> [--threads N] [--no-ecmp] [--max-cubes N] [--stats] [--r
 ```
 
 `rule_list` only with `--rules` (the normalized A-B rules: one of `one_of` must be applied before
-the last of `before_last_of`), `stats` only with `--stats`. Everything except `stats` is
-byte-identical for any `--threads`.
+the last of `before_last_of`), `stats` only with `--stats` (the engine's counters and phase times
+plus the tool's own phases: read, parse, lower, synthesize, write; times in seconds). Everything
+except `stats` is byte-identical for any `--threads`. `--summary` adds one tab-separated line on
+stderr (`summary`, routers, updates, rules, levels, exit code, synthesis time), which
+`scripts/sweep.sh` turns into its table.
+
+`--max-cubes` and `--max-nodes` are the two budgets of section 10 (`max_cubes_per_property`,
+`max_bdd_nodes`); a run that exceeds one says which option raises it.
 
 Failures go to stderr as readable text with names, never ids: for an unsafe end configuration the
-property instances and which end; for cyclic stringent rules the cycle and the property behind
-each step. Exit codes: 0 success; 3 the initial or target configuration is unsafe; 4 the stringent
-rules are cyclic; 2 a usage error (clap's default); 1 anything else (unreadable input, invalid
-model, task too large).
+property instances and which end (the first 20, then a count); for cyclic stringent rules the
+cycle and the property behind each step. Exit codes: 0 success; 3 the initial or target
+configuration is unsafe; 4 the stringent rules are cyclic, so the level-based synthesis finds no
+order (a safe order may still exist); 2 a usage error (clap's default); 1 anything else
+(unreadable input, invalid model, a budget exceeded).
 
 ## 13. `cursor-testkit` and the test strategy
 
@@ -806,3 +837,11 @@ Test-only. Contains the one place where configuration states are enumerated.
     `rm-R3-R4 AND rm-R2-R3 AND NOT rr-R1-R3`; the last is subsumed by R2's clause. Levels: the two
     `rr-` updates first, then the three `rm-` updates.
 - **Determinism**: identical `Output` (apart from `stats`) for 1 and 4 threads.
+- **Scenario instances**: every scenario, in every parameter variant it accepts, on four small
+  topologies. Each returned sequence is checked concretely at each of its `n + 1` prefixes (a
+  walk along the sequence, linear in `n`). The IGP scenarios must succeed with one flow; a
+  five-flow variant keeps the cyclic outcome exercised, and for small instances an exhaustive
+  search then confirms that a safe order exists, so that a cycle caused by an unsafe network
+  would not pass unnoticed. A separate test places the primary and the backup egress of
+  `primary_prefix` in each position relative to the reflectors that the source rule
+  distinguishes, asserting that each placement really occurs.
