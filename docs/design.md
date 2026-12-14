@@ -417,10 +417,15 @@ With no dynamic link the same code runs with every guard TRUE and, thanks to the
 only shortest-path edges; there is no separate concrete implementation.
 
 Heap entries are ordered by `(cost, node, insertion counter)` so runs are deterministic. When the
-manager holds more than `max_nodes` nodes (checked once per label) the run garbage-collects, with
-every label, edge, `settled` and queued guard as roots, and fails with `TaskTooLarge` only if the
-live nodes still take more than seven eighths of the budget, so a pathological task ends with an
-error and not with the machine out of memory (or thrashing).
+manager holds more than `max_nodes` nodes (checked once per label) the run fails with
+`TaskTooLarge`, so a pathological task ends with an error and not with the machine out of memory.
+With `IgpOptions::collect` set it first garbage-collects, with every label, edge, `settled` and
+queued guard as roots, and fails only if the live nodes still take more than seven eighths of the
+budget (a collection that frees less would be followed by the next one a few labels later). A
+collection only knows the handles of the run itself, so the option is for callers that hold no
+other handle into the manager during the run: the pipeline's own connectivity and IGP tasks set
+it, BGP tasks do not. Measured, the live share at the first collection is 65 to 94 percent on the
+instances that exceed the budget, so collecting buys little there.
 
 `run_within` is the same executor on the subgraph induced by a node set. The pipeline uses it with
 the block-cut tree of the graph of all links that exist in some state (`cursor-core::blocks`):
@@ -486,9 +491,19 @@ from clients). Edges, each carrying the presence of the session fact that create
 - peer session between `a` and `b`: `dbest(a) -> best(b)` and `dbest(b) -> best(a)`;
 - client session, `b` a client of `a`: `best(a) -> best(b)` and `dbest(b) -> dbest(a)`.
 
-Topologically sort it once (Kahn) over all edges, whatever their presence. A cycle is an error
+Kahn's algorithm over all edges, whatever their presence, detects a cycle, which is an error
 naming the routers on it: the paper's model assumes a DAG. (It happens when the client relation of
-the two configurations taken together is cyclic.)
+the two configurations taken together is cyclic.) The graph is only built when some property
+instance has a prefix destination.
+
+The order in which nodes are visited is not Kahn's but a depth-first postorder over in-edges
+("fan-in first"): each node comes right after the nodes it depends on. Any topological order gives
+the same routes; this one gives small BDDs. Update variables are created when first used, the
+kernel puts a new variable on top, and a guard is small when the variables it depends on are
+neighbours in the order. Kahn's breadth-first order visits every reflector after all clients, and
+a client's "has a route" guard then grows roughly as 2^(number of clusters): measured on `fm2msrr`
+with a shared prefix, 30,000 nodes for one guard at 250 routers against 162 with the fan-in-first
+order.
 
 ### Routes, classes, tasks
 
@@ -509,7 +524,11 @@ at every in-edge of every node, pushing only follows the edges that leave a rout
 
 An inbox entry is `(route, guard, class)`: class 0 for everything in `dbest(i)`'s inbox and for
 what `best(i)` receives from `dbest(i)`; class 1 for what `best(i)` receives from peers and route
-reflectors. Entries with the same route and class are OR-ed together first.
+reflectors. Entries with the same route and class are OR-ed together first, as a balanced tree
+(one by one, every intermediate result is as large as the final one). Merging stops after the
+first tier that holds an entry which is TRUE and usable everywhere: nothing ranked below it can
+be selected. At `best(i)` the class-0 entries are the selection of `dbest(i)` and are copied
+unchanged (their guards are disjoint and already restricted to reachable egress routers).
 
 ### Selection at a node of router `i`
 
@@ -519,7 +538,9 @@ The ranking key, smaller is better:
 2. `u32::MAX - local_pref`; 3. `as_path_len`; 4. `origin`; 5. `med`;
 6. 0 if the egress is `i` itself (learned over eBGP here), else 1;
 7. IGP cost from `i` to the egress (0 if the egress is `i`);
-8. egress router id; 9. route index.
+8. egress router id; 9. route index (the position in the class's facts sorted by egress,
+   attributes and presence; it never decides, because two facts of one router for one prefix
+   have disjoint presences).
 
 A route is usable at `i` only in states where `i` can reach its egress in the IGP: every candidate
 guard is conjoined with `reach(i, egress)`.
@@ -540,19 +561,24 @@ A node with a single candidate needs no BDD operation beyond the reachability co
 ### IGP information, on demand and cached per task
 
 - `reach(i, e)`: TRUE for every pair when no update adds or removes a link and the static graph
-  is connected; a static component check when no update adds or removes a link; otherwise
-  `settled` of a run on the `connectivity` graph towards `e`'s component (section 7).
-- Weighted label DAG towards `e` (all routers): computed the first time a tier with several
-  egress routers needs it, or a waypoint or multi-path property does.
+  is connected; a static component check when no update adds or removes a link; otherwise TRUE
+  for two routers in one component of the always-present links, and else `settled` of a run on
+  the `connectivity` graph towards `e`'s component (section 7).
+- Weighted label DAG towards `e`: computed the first time a tier with several egress routers
+  needs it, or a waypoint or multi-path property does. It covers all routers (no targets, no
+  corridor): which routers will ask is not known when it is built.
+
+These runs do not garbage-collect (section 7): the task holds route guards and earlier label DAGs
+that a collection inside the run would not know about.
 
 With weight changes only, reachability properties therefore never run the IGP at all.
 
 ### Collapsed mode
 
-When every property instance of a class is reachability and `reach` is TRUE for every pair, which
-route a router selects cannot change whether it has one. Then every external fact of the class is
-seeded as the same pseudo-route, and the propagation computes "has a route" with one guard per
-node.
+When every property instance of a class is reachability and `reach` is TRUE for every pair (no
+update adds or removes a link and the static graph is connected), which route a router selects
+cannot change whether it has one. Then every external fact of the class is seeded as the same
+pseudo-route, and the propagation computes "has a route" with one guard per node.
 
 ### Properties for external destinations (Eq. 9)
 
@@ -560,12 +586,20 @@ For source `i` and a class, with `best(i)` as `Sym<route>`:
 
 - reachability: violated where no route is selected;
 - waypoint `via`: OR over routes `r` of `selected(r) AND avoid(i)` in the label DAG towards
-  `egress(r)` (the path ends at the egress, so `via == egress(r)` is satisfied; so is `via == i`);
-- multi-path `k`: complement of the OR over routes of `selected(r) AND (i has k paths to egress(r))`.
+  `egress(r)` (the path ends at the egress, so `via == egress(r)` is satisfied; so is `via == i`).
+  Where no route is selected the waypoint is not violated, as for an unreachable internal
+  destination; where `i` is itself the selected egress and `via` is another router, it is;
+- multi-path `k`: complement of the OR over routes of `selected(r) AND (i has k paths to egress(r))`;
+  violated where no route is selected.
 
 Then the same corner checks and cover extraction as in section 8.
 
 ### Limits of the model (documented, not fixed)
+
+Two costs are inherent in representing the result exactly and were measured (README, "Limits"):
+a prefix announced by k routers can have a violation with on the order of 2^k cubes, and choosing
+between equally preferred egress routers by IGP cost while link weights change makes the
+selection a function of all weight variables on the candidate paths.
 
 MED is compared across all neighbours. An iBGP session exists whenever it is configured, without
 requiring IGP reachability between its endpoints. External routes are guarded inputs at egress
@@ -591,7 +625,8 @@ pub enum Error {
     TaskTooLarge { what: String, limit: usize },
     NoStringentOrder { updates: Vec<UpdateId>, clauses: Vec<Vec<Lit>>, instances: Vec<u32> },   // one cycle
     RmgCycle { routers: Vec<RouterId> },
-    Unsupported { what: String },
+    Unsupported { what: String },                            // kept for callers; no longer produced
+    ThreadPool { message: String },
 }
 pub fn analyze(net: &Network, opts: &Options) -> Result<Analysis, Error>;
 pub fn synthesize(net: &Network, opts: &Options) -> Result<Output, Error>;
@@ -601,8 +636,9 @@ pub fn synthesize(net: &Network, opts: &Options) -> Result<Output, Error>;
    - internal destination `d`, reachability: no task when no update adds or removes a link (one
      static connectivity check, shared by all such instances); otherwise one connectivity task per
      destination component;
-   - internal destination `d`, waypoint or multi-path: one weighted IGP task per `d`, with the
-     instance sources as early-exit targets;
+   - internal destination `d`, waypoint or multi-path: one weighted IGP task per `d`, planned
+     with the block-cut tree (section 7) into static verdicts and restricted runs, each run in a
+     freshly reset context with the instance sources as early-exit targets;
    - prefix destinations: BGP tasks as in section 9.
 2. **Run tasks** on a rayon pool of `threads` workers created for the call, each worker with its
    own `Ctx` that is `reset` at the start of every task, and with a large stack (BDD recursion
@@ -614,8 +650,9 @@ pub fn synthesize(net: &Network, opts: &Options) -> Result<Output, Error>;
 `synthesize` turns a non-empty list into `Error::Unsafe`. `Error` implements `Display` given a
 `Network` for names (`error.describe(&net)`). `Stats` has counters only (tasks, labels, heap
 pushes, pruned pushes, BDD nodes created, peak nodes, cache lookups and hits, cubes, clauses before
-and after normalization, levels) plus wall time per phase; nothing in `Output` or `Analysis` other
-than `stats` may depend on timing or on the number of threads.
+and after normalization, levels, and for BGP: classes, collapsed classes, RMG nodes and edges,
+nodes visited, pushes, candidates, sweeps, cost tiers, IGP runs) plus wall time per phase; nothing
+in `Output` or `Analysis` other than `stats` may depend on timing or on the number of threads.
 
 ## 11. `cursor-scenarios`
 
