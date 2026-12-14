@@ -8,3 +8,6 @@ cursor-bdd.workspace = true
 cursor-model.workspace = true
 cursor-rules.workspace = true
 cursor-core.workspace = true
+
+[dev-dependencies]
+cursor-scenarios.workspace = true

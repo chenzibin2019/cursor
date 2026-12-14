@@ -1,14 +1,16 @@
-//! Brute force for tiny instances: concrete configurations, plain Dijkstra and concrete
-//! property checks. Enumerating configuration states is allowed here and only here (design.md,
-//! ground rule 1).
+//! Brute force for tiny instances: concrete configurations, plain Dijkstra, a plain BiNode
+//! evaluation and concrete property checks. Enumerating configuration states is allowed here
+//! and only here (design.md, ground rule 1).
 
 use std::cmp::Reverse;
-use std::collections::BinaryHeap;
+use std::collections::{BTreeMap, BinaryHeap};
 
 use cursor_bdd::Bdd;
 use cursor_core::igp::Graph;
 use cursor_core::sym::Ctx;
-use cursor_model::{Network, Presence, Property, PropertyKind, Target};
+use cursor_model::{
+    Network, PrefixId, Presence, Property, PropertyKind, RouterId, SessionKind, Target,
+};
 
 /// Unreachable.
 pub const INF: u64 = u64::MAX;
@@ -187,12 +189,210 @@ impl Forwarding {
 
 /// Whether property `prop` of `net` is violated in the configuration `applied`.
 pub fn violated(net: &Network, g: &Graph, applied: &[bool], prop: &Property, ecmp: bool) -> bool {
-    let Target::Router(d) = prop.dst else {
-        panic!("the brute force handles router destinations only")
-    };
-    debug_assert_eq!(g.num_nodes(), net.num_routers());
-    let w = weights(g, applied);
-    Forwarding::new(g, &w, d, ecmp).violated(g, prop)
+    State::new(net, g, applied, ecmp).violated(prop)
+}
+
+/// One concrete configuration: link weights, and on demand the forwarding towards each router
+/// and the BiNode selection for each prefix (both cached).
+pub struct State<'a> {
+    net: &'a Network,
+    g: &'a Graph,
+    applied: Vec<bool>,
+    ecmp: bool,
+    w: Vec<Option<u32>>,
+    fwd: BTreeMap<u32, Forwarding>,
+    bgp: BTreeMap<PrefixId, Vec<Option<u32>>>,
+}
+
+/// The ranking of design.md, section 9, on concrete numbers (smaller is better): class, local
+/// preference (higher first), AS-path length, origin, MED, eBGP-learned here first, IGP cost,
+/// egress id, then the fact itself as `(router, attributes, presence)` (the class order).
+type ConcreteKey = (
+    u8,
+    u32,
+    u32,
+    u8,
+    u32,
+    bool,
+    u64,
+    RouterId,
+    (RouterId, cursor_model::RouteAttrs, Presence),
+);
+
+impl<'a> State<'a> {
+    /// The configuration `applied` (indexed by update id) of `net`; `g` is its IGP graph.
+    pub fn new(net: &'a Network, g: &'a Graph, applied: &[bool], ecmp: bool) -> State<'a> {
+        debug_assert_eq!(g.num_nodes(), net.num_routers());
+        State {
+            net,
+            g,
+            applied: applied.to_vec(),
+            ecmp,
+            w: weights(g, applied),
+            fwd: BTreeMap::new(),
+            bgp: BTreeMap::new(),
+        }
+    }
+
+    /// Distances and next hops towards router `d`.
+    pub fn forwarding(&mut self, d: u32) -> &Forwarding {
+        let (g, w, ecmp) = (self.g, &self.w, self.ecmp);
+        self.fwd
+            .entry(d)
+            .or_insert_with(|| Forwarding::new(g, w, d, ecmp))
+    }
+
+    /// Plain BiNode for `prefix` (design.md, section 9, on one configuration): per RMG node
+    /// (`dbest(i) = 2i`, `best(i) = 2i + 1`) the index into `net.externals` of the selected
+    /// route, or `None`.
+    ///
+    /// The concrete graph has the edges of the present sessions; its nodes are visited in a
+    /// topological order of that graph (Kahn). A node's candidates are the external routes of
+    /// the prefix present at the router (at `dbest` only) and the selections of the tails of
+    /// its in-edges, each with the edge's class; candidates whose egress the router cannot
+    /// reach are dropped; the smallest [`ConcreteKey`] wins.
+    pub fn selection(&mut self, prefix: PrefixId) -> &[Option<u32>] {
+        if !self.bgp.contains_key(&prefix) {
+            let sel = self.binode(prefix);
+            self.bgp.insert(prefix, sel);
+        }
+        &self.bgp[&prefix]
+    }
+
+    fn binode(&mut self, prefix: PrefixId) -> Vec<Option<u32>> {
+        let net = self.net;
+        let nr = net.num_routers();
+        let nn = 2 * nr;
+        // In-edges: (tail, class).
+        let mut ins: Vec<Vec<(usize, u8)>> = vec![Vec::new(); nn];
+        for r in 0..nr {
+            ins[2 * r + 1].push((2 * r, 0));
+        }
+        for s in &net.sessions {
+            if !present(s.presence, &self.applied) {
+                continue;
+            }
+            let (a, b) = (s.a as usize, s.b as usize);
+            match s.kind {
+                SessionKind::Peer => {
+                    ins[2 * b + 1].push((2 * a, 1));
+                    ins[2 * a + 1].push((2 * b, 1));
+                }
+                SessionKind::Client => {
+                    ins[2 * b + 1].push((2 * a + 1, 1));
+                    ins[2 * a].push((2 * b, 0));
+                }
+            }
+        }
+        let mut outs: Vec<Vec<usize>> = vec![Vec::new(); nn];
+        let mut indeg = vec![0usize; nn];
+        for (v, l) in ins.iter().enumerate() {
+            for &(u, _) in l {
+                outs[u].push(v);
+                indeg[v] += 1;
+            }
+        }
+        let mut order: Vec<usize> = (0..nn).filter(|&v| indeg[v] == 0).collect();
+        let mut head = 0;
+        while head < order.len() {
+            let v = order[head];
+            head += 1;
+            for &x in &outs[v] {
+                indeg[x] -= 1;
+                if indeg[x] == 0 {
+                    order.push(x);
+                }
+            }
+        }
+        assert_eq!(order.len(), nn, "the concrete BiNode graph has a cycle");
+        let egress_dist: BTreeMap<u32, Vec<u64>> = net
+            .externals
+            .iter()
+            .filter(|e| e.prefix == prefix)
+            .map(|e| e.router)
+            .collect::<std::collections::BTreeSet<_>>()
+            .into_iter()
+            .map(|e| (e, self.forwarding(e).dist.clone()))
+            .collect();
+        let mut sel: Vec<Option<u32>> = vec![None; nn];
+        for &v in &order {
+            let i = (v / 2) as RouterId;
+            let mut best: Option<(ConcreteKey, u32)> = None;
+            let mut offer = |f: u32, class: u8| {
+                let e = &net.externals[f as usize];
+                let d = egress_dist[&e.router][i as usize];
+                if d == INF {
+                    return;
+                }
+                let key: ConcreteKey = (
+                    class,
+                    u32::MAX - e.attrs.local_pref,
+                    e.attrs.as_path_len,
+                    e.attrs.origin,
+                    e.attrs.med,
+                    e.router != i,
+                    d,
+                    e.router,
+                    (e.router, e.attrs, e.presence),
+                );
+                if best.as_ref().is_none_or(|b| key < b.0) {
+                    best = Some((key, f));
+                }
+            };
+            if v % 2 == 0 {
+                for (f, e) in net.externals.iter().enumerate() {
+                    if e.prefix == prefix && e.router == i && present(e.presence, &self.applied) {
+                        offer(f as u32, 0);
+                    }
+                }
+            }
+            for &(u, class) in &ins[v] {
+                if let Some(f) = sel[u] {
+                    offer(f, class);
+                }
+            }
+            sel[v] = best.map(|b| b.1);
+        }
+        sel
+    }
+
+    /// Whether `prop` is violated in this configuration.
+    ///
+    /// Router destinations: see [`Forwarding::violated`]. Prefix destinations (Eq. 9): the
+    /// route selected at `best(src)` with egress `e` is followed along the IGP towards `e`;
+    /// reachability is violated without a route; waypoint `via` when there is a route,
+    /// `via` is neither `src` nor `e`, and some forwarding path to `e` misses `via`; multi-path
+    /// `k` when there is no route or fewer than `k` forwarding paths to `e`.
+    pub fn violated(&mut self, prop: &Property) -> bool {
+        match prop.dst {
+            Target::Router(d) => {
+                let g = self.g;
+                self.forwarding(d).violated(g, prop)
+            }
+            Target::Prefix(p) => {
+                let s = prop.src;
+                let chosen = self.selection(p)[2 * s as usize + 1];
+                let Some(f) = chosen else {
+                    // No route: reachability and multi-path are violated; a waypoint is not
+                    // (as for router destinations, unreachable states are no waypoint
+                    // violations).
+                    return !matches!(prop.kind, PropertyKind::Waypoint { .. });
+                };
+                let e = self.net.externals[f as usize].router;
+                let g = self.g;
+                match prop.kind {
+                    PropertyKind::Reachability => false,
+                    PropertyKind::Waypoint { via } => {
+                        via != s && via != e && self.forwarding(e).some_path_avoids(g, s, via)
+                    }
+                    PropertyKind::MultiPath { min_paths } => {
+                        let k = u64::from(min_paths);
+                        self.forwarding(e).paths(g, s, k) < k
+                    }
+                }
+            }
+        }
+    }
 }
 
 /// Keeps only the property instances that hold in both the initial and the target

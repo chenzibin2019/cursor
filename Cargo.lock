@@ -323,6 +323,7 @@ dependencies = [
  "cursor-core",
  "cursor-model",
  "cursor-rules",
+ "cursor-scenarios",
 ]
 
 [[package]]

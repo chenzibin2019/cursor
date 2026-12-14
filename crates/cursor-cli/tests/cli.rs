@@ -8,11 +8,6 @@ use serde_json::Value;
 
 const BIN: &str = env!("CARGO_BIN_EXE_cursor");
 
-/// Whether `cursor-core` handles prefix destinations. Until the BGP executor is merged, every
-/// scenario except `double-igp` and `halve-igp` ends with exit code 1 and an "unsupported"
-/// message; set this to `true` then, and the BGP tests expect a synthesized order instead.
-const BGP_SUPPORTED: bool = false;
-
 const BGP_SCENARIOS: [&str; 7] = [
     "fm2scrr",
     "scrr2fm",
@@ -158,22 +153,6 @@ fn check_order(stdout: &str, instance: &Path) -> Value {
     out
 }
 
-/// The single place that knows what a BGP instance currently produces.
-fn check_bgp_outcome(r: &Run, instance: &Path) {
-    if BGP_SUPPORTED {
-        assert!(r.code == 0 || r.code == 4, "exit {}: {}", r.code, r.stderr);
-        if r.code == 0 {
-            check_order(&r.stdout, instance);
-        }
-    } else {
-        assert_eq!(r.code, 1, "{}", r.stderr);
-        assert!(r.stdout.is_empty());
-        assert!(r.stderr.contains("unsupported"), "{}", r.stderr);
-        assert!(r.stderr.contains("BGP"), "{}", r.stderr);
-        assert!(r.stderr.contains("prefix"), "{}", r.stderr);
-    }
-}
-
 #[test]
 fn igp_round_trip() {
     let dir = scratch("igp_round_trip");
@@ -194,7 +173,8 @@ fn bgp_scenarios() {
     for scenario in BGP_SCENARIOS {
         let instance = gen(&dir, scenario, "ring:8", "0");
         let r = run(&["synth", s(&instance)]);
-        check_bgp_outcome(&r, &instance);
+        assert_eq!(r.code, 0, "{scenario}: {}", r.stderr);
+        check_order(&r.stdout, &instance);
     }
 }
 

@@ -1,14 +1,17 @@
-//! Random small instances for the cross-checks.
+//! Random small instances for the cross-checks: IGP-only networks ([`random_network`]) and
+//! BGP networks ([`random_bgp_network`]).
 //!
 //! Networks are connected, with small weights (1 to 10 by default) so that equal-cost paths are
 //! common. Updates are drawn from `set_weight` (both directions or one), `add_link` and
 //! `remove_link`, and every directed link is touched by at most one update, as the model
 //! requires. Updates sometimes bundle two deltas.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
-use cursor_model::spec::{Delta, Dst, LinkSpec, PropertySpec, UpdateSpec};
-use cursor_model::{Network, Spec};
+use cursor_model::spec::{
+    Delta, Dst, ExternalSpec, LinkSpec, PropertySpec, SessionSpec, UpdateSpec, WILDCARD,
+};
+use cursor_model::{Network, SessionKind, Spec};
 
 use crate::rng::Rng;
 
@@ -176,6 +179,331 @@ pub fn random_spec(rng: &mut Rng, cfg: &GenConfig) -> Spec {
 /// A random lowered network.
 pub fn random_network(rng: &mut Rng, cfg: &GenConfig) -> Network {
     let spec = random_spec(rng, cfg);
+    Network::from_spec(&spec)
+        .unwrap_or_else(|e| panic!("generated spec does not lower: {e}\n{}", spec.to_json()))
+}
+
+/// Shape of the random BGP instances.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct BgpGenConfig {
+    /// Fewest routers.
+    pub min_routers: usize,
+    /// Most routers.
+    pub max_routers: usize,
+    /// Largest initial or new link weight.
+    pub max_weight: u32,
+    /// Most updates.
+    pub max_updates: usize,
+    /// Most property specs (each one instance).
+    pub max_properties: usize,
+    /// Allow `add_link` and `remove_link`.
+    pub existence_changes: bool,
+    /// Only reachability properties towards prefixes (collapsed mode becomes possible).
+    pub only_reachability: bool,
+    /// Also some properties towards routers.
+    pub internal_properties: bool,
+}
+
+impl Default for BgpGenConfig {
+    fn default() -> Self {
+        BgpGenConfig {
+            min_routers: 3,
+            max_routers: 7,
+            max_weight: 4,
+            max_updates: 10,
+            max_properties: 8,
+            existence_changes: true,
+            only_reachability: false,
+            internal_properties: true,
+        }
+    }
+}
+
+/// Small attribute ranges, so that ties occur at every step of the ranking. Half of the time
+/// all attributes but one are the defaults, so that routes from several egress routers often
+/// tie up to the IGP cost (hot potato).
+fn random_external(rng: &mut Rng, router: usize, prefix: &str) -> ExternalSpec {
+    let e = ExternalSpec::new(name(router), prefix);
+    if rng.chance(1, 2) {
+        return match rng.index(6) {
+            0 => e.local_pref(200),
+            1 => e.med(1),
+            2 => e.as_path_len(1),
+            _ => e,
+        };
+    }
+    e.local_pref(if rng.chance(1, 4) { 200 } else { 100 })
+        .as_path_len(rng.index(2) as u32)
+        .origin(rng.index(2) as u8)
+        .med(rng.index(2) as u32)
+}
+
+/// A random BGP spec (3 to 7 routers by default).
+///
+/// - IGP: a random spanning tree plus chords, weights in `1..=max_weight`.
+/// - Sessions: a random order of the routers; a client session always has the earlier router
+///   as reflector, in the initial configuration and in every update, so that the client
+///   relation of both configurations together is acyclic and the RMG is a DAG.
+/// - External routes for 1 to 3 prefixes (`p0`, `p1`, `p2`), 1 to 3 egress routers each,
+///   attributes from small ranges; sometimes a prefix `twin` with exactly the routes of `p0`,
+///   so that classes with several prefixes occur.
+/// - Up to `max_updates` updates over every delta kind, every element touched at most once.
+/// - Properties of all three kinds towards prefixes (only reachability with
+///   `only_reachability`), and some towards routers.
+pub fn random_bgp_spec(rng: &mut Rng, cfg: &BgpGenConfig) -> Spec {
+    let n = rng.range(cfg.min_routers as u64, cfg.max_routers as u64) as usize;
+    let mut spec = Spec::new((0..n).map(name));
+    let w = |rng: &mut Rng| rng.range(1, u64::from(cfg.max_weight)) as u32;
+
+    let mut linked: BTreeSet<(usize, usize)> = BTreeSet::new();
+    for i in 1..n {
+        let j = rng.index(i);
+        linked.insert((j, i));
+    }
+    for _ in 0..rng.index(n) {
+        let a = rng.index(n);
+        let b = rng.index(n);
+        if a != b {
+            linked.insert((a.min(b), a.max(b)));
+        }
+    }
+    let initial: Vec<(usize, usize)> = linked.iter().copied().collect();
+    for &(a, b) in &initial {
+        spec.links.push(LinkSpec::new(name(a), name(b), w(rng)));
+    }
+
+    // rank[r]: position in the random order; reflectors come before their clients.
+    let mut perm: Vec<usize> = (0..n).collect();
+    rng.shuffle(&mut perm);
+    let mut rank = vec![0usize; n];
+    for (i, &r) in perm.iter().enumerate() {
+        rank[r] = i;
+    }
+    let client = |a: usize, b: usize| -> SessionSpec {
+        if rank[a] < rank[b] {
+            SessionSpec::client(name(a), name(b))
+        } else {
+            SessionSpec::client(name(b), name(a))
+        }
+    };
+    // Initial sessions per unordered pair: None, Some(false) peer, Some(true) client.
+    let mut sessions: BTreeMap<(usize, usize), bool> = BTreeMap::new();
+    let density = rng.range(3, 9);
+    for a in 0..n {
+        for b in a + 1..n {
+            if rng.below(10) < density {
+                let is_client = rng.chance(1, 2);
+                sessions.insert((a, b), is_client);
+                spec.ibgp.push(if is_client {
+                    client(a, b)
+                } else {
+                    SessionSpec::peer(name(a), name(b))
+                });
+            }
+        }
+    }
+
+    let nprefixes = rng.range(1, 3) as usize;
+    let mut externals: BTreeMap<(usize, String), ()> = BTreeMap::new();
+    let prefixes: Vec<String> = (0..nprefixes).map(|p| format!("p{p}")).collect();
+    for p in &prefixes {
+        let k = rng.range(1, 3.min(n as u64)) as usize;
+        let mut routers: Vec<usize> = (0..n).collect();
+        rng.shuffle(&mut routers);
+        for &r in &routers[..k] {
+            spec.external.push(random_external(rng, r, p));
+            externals.insert((r, p.clone()), ());
+        }
+    }
+    let mut all_prefixes = prefixes.clone();
+    if rng.chance(1, 4) {
+        let twins: Vec<ExternalSpec> = spec
+            .external
+            .iter()
+            .filter(|e| e.prefix == "p0")
+            .map(|e| {
+                let mut t = e.clone();
+                t.prefix = "twin".into();
+                t
+            })
+            .collect();
+        for t in twins {
+            externals.insert((router_index(&t, n), "twin".into()), ());
+            spec.external.push(t);
+        }
+        all_prefixes.push("twin".into());
+    }
+
+    let mut link_touched: BTreeSet<(usize, usize)> = BTreeSet::new();
+    let mut added_links: BTreeSet<(usize, usize)> = BTreeSet::new();
+    let mut session_touched: BTreeSet<(usize, usize)> = BTreeSet::new();
+    let mut ext_touched: BTreeSet<(usize, String)> = BTreeSet::new();
+    let num_updates = rng.index(cfg.max_updates + 1);
+    for u in 0..num_updates {
+        let ndeltas = if rng.chance(1, 6) { 2 } else { 1 };
+        let mut deltas = Vec::new();
+        for _ in 0..ndeltas {
+            for _attempt in 0..30 {
+                let a = rng.index(n);
+                let mut b = rng.index(n - 1);
+                if b >= a {
+                    b += 1;
+                }
+                let pair = (a.min(b), a.max(b));
+                match rng.index(9) {
+                    // add_session
+                    0 => {
+                        if sessions.contains_key(&pair) || session_touched.contains(&pair) {
+                            continue;
+                        }
+                        session_touched.insert(pair);
+                        deltas.push(if rng.chance(1, 2) {
+                            let c = client(a, b);
+                            Delta::add_session(c.a, c.b, SessionKind::Client)
+                        } else {
+                            Delta::add_session(name(a), name(b), SessionKind::Peer)
+                        });
+                    }
+                    // remove_session
+                    1 => {
+                        if !sessions.contains_key(&pair) || session_touched.contains(&pair) {
+                            continue;
+                        }
+                        session_touched.insert(pair);
+                        deltas.push(Delta::remove_session(name(a), name(b)));
+                    }
+                    // set_session: change the kind
+                    2 => {
+                        let Some(&is_client) = sessions.get(&pair) else {
+                            continue;
+                        };
+                        if session_touched.contains(&pair) {
+                            continue;
+                        }
+                        session_touched.insert(pair);
+                        deltas.push(if is_client {
+                            Delta::set_session(name(a), name(b), SessionKind::Peer)
+                        } else {
+                            let c = client(a, b);
+                            Delta::set_session(c.a, c.b, SessionKind::Client)
+                        });
+                    }
+                    // add_external (sometimes a new prefix)
+                    3 => {
+                        let p = if rng.chance(1, 5) {
+                            "q".to_string()
+                        } else {
+                            prefixes[rng.index(prefixes.len())].clone()
+                        };
+                        let key = (a, p.clone());
+                        if externals.contains_key(&key) || ext_touched.contains(&key) {
+                            continue;
+                        }
+                        ext_touched.insert(key);
+                        if p == "q" && !all_prefixes.contains(&p) {
+                            all_prefixes.push(p.clone());
+                        }
+                        deltas.push(Delta::add_external(random_external(rng, a, &p)));
+                    }
+                    // remove_external / set_external
+                    4 | 5 => {
+                        let keys: Vec<&(usize, String)> = externals
+                            .keys()
+                            .filter(|k| !ext_touched.contains(*k))
+                            .collect();
+                        if keys.is_empty() {
+                            continue;
+                        }
+                        let (r, p) = keys[rng.index(keys.len())].clone();
+                        ext_touched.insert((r, p.clone()));
+                        deltas.push(if rng.chance(1, 2) {
+                            Delta::remove_external(name(r), p)
+                        } else {
+                            Delta::set_external(random_external(rng, r, &p))
+                        });
+                    }
+                    // set_weight
+                    6 => {
+                        let (x, y) = initial[rng.index(initial.len())];
+                        if link_touched.contains(&(x, y)) {
+                            continue;
+                        }
+                        link_touched.insert((x, y));
+                        deltas.push(Delta::set_weight(name(x), name(y), w(rng)));
+                    }
+                    // add_link
+                    7 if cfg.existence_changes => {
+                        if linked.contains(&pair) || added_links.contains(&pair) {
+                            continue;
+                        }
+                        added_links.insert(pair);
+                        deltas.push(Delta::add_link(name(a), name(b), w(rng)));
+                    }
+                    // remove_link
+                    8 if cfg.existence_changes => {
+                        let (x, y) = initial[rng.index(initial.len())];
+                        if link_touched.contains(&(x, y)) {
+                            continue;
+                        }
+                        link_touched.insert((x, y));
+                        deltas.push(Delta::remove_link(name(x), name(y)));
+                    }
+                    _ => continue,
+                }
+                break;
+            }
+        }
+        if !deltas.is_empty() {
+            spec.updates.push(UpdateSpec::new(format!("u{u}"), deltas));
+        }
+    }
+
+    let nprops = rng.range(1, cfg.max_properties.max(1) as u64) as usize;
+    for _ in 0..nprops {
+        let s = rng.index(n);
+        if cfg.internal_properties && rng.chance(1, 5) {
+            let mut d = rng.index(n - 1);
+            if d >= s {
+                d += 1;
+            }
+            let dst = Dst::router(name(d));
+            spec.properties.push(match rng.index(3) {
+                0 => PropertySpec::reachability(name(s), dst),
+                1 => PropertySpec::waypoint(name(s), dst, name(rng.index(n))),
+                _ => PropertySpec::multipath(name(s), dst, rng.range(1, 2) as u32),
+            });
+            continue;
+        }
+        let p = all_prefixes[rng.index(all_prefixes.len())].clone();
+        let src = if rng.chance(1, 6) {
+            WILDCARD.to_string()
+        } else {
+            name(s)
+        };
+        let dst = Dst::prefix(p);
+        spec.properties.push(if cfg.only_reachability {
+            PropertySpec::reachability(src, dst)
+        } else {
+            match rng.index(4) {
+                0 | 1 => PropertySpec::reachability(src, dst),
+                2 => PropertySpec::waypoint(src, dst, name(rng.index(n))),
+                _ => PropertySpec::multipath(src, dst, rng.range(1, 2) as u32),
+            }
+        });
+    }
+    spec
+}
+
+/// The router index of an external spec built by this module.
+fn router_index(e: &ExternalSpec, n: usize) -> usize {
+    (0..n)
+        .find(|&i| name(i) == e.router)
+        .expect("router of a generated route")
+}
+
+/// A random lowered BGP network.
+pub fn random_bgp_network(rng: &mut Rng, cfg: &BgpGenConfig) -> Network {
+    let spec = random_bgp_spec(rng, cfg);
     Network::from_spec(&spec)
         .unwrap_or_else(|e| panic!("generated spec does not lower: {e}\n{}", spec.to_json()))
 }

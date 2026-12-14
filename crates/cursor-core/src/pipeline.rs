@@ -1,6 +1,8 @@
 //! Slicing, the parallel run, merging and synthesis (design.md, section 10).
 //!
-//! 1. **Slice** the property instances into independent [`Task`]s from the model alone.
+//! 1. **Slice** the property instances into independent [`Task`]s from the model alone. Prefix
+//!    destinations become BGP tasks (design.md, section 9); their route multiplexing graph is
+//!    built once per call and shared read-only by all of them.
 //! 2. **Run** the tasks on a rayon pool created for the call, one [`Ctx`] per worker, reset at
 //!    the start of every task. Results are collected in task order.
 //! 3. **Merge** the clauses into one database in instance order. [`synthesize`] then
@@ -22,6 +24,7 @@ use cursor_rules::{check_sequence, sequence, synthesize_levels, ClauseDb, Lit, S
 use rayon::prelude::*;
 use serde::Serialize;
 
+use crate::bgp::{self, BgpEnv, BgpScratch, BgpSlice, BgpStats, Rmg};
 use crate::fwd::{multipath_violation, waypoint_violation, FwdScratch};
 use crate::igp::{self, connectivity, Connectivity, Graph, IgpOptions, IgpScratch, LabelDag};
 use crate::sym::{Ctx, TaskStats};
@@ -103,14 +106,43 @@ pub struct Stats {
     pub clauses: usize,
     /// Levels of the result (0 for [`analyze`]).
     pub levels: usize,
+    /// BGP prefix classes propagated.
+    pub bgp_classes: u64,
+    /// Of those, in collapsed mode ("has a route" only).
+    pub bgp_collapsed_classes: u64,
+    /// Nodes of the route multiplexing graph (0 without prefix destinations).
+    pub rmg_nodes: usize,
+    /// Edges of the route multiplexing graph.
+    pub rmg_edges: usize,
+    /// RMG nodes visited, over all classes (only nodes that receive a route are visited).
+    pub rmg_nodes_visited: u64,
+    /// Route entries pushed along RMG edges, seeds included.
+    pub bgp_pushes: u64,
+    /// Candidates the BGP selection chose among, after merging equal entries.
+    pub bgp_candidates: u64,
+    /// BGP selections with at least two candidates.
+    pub bgp_sweeps: u64,
+    /// BGP tiers with several egress routers, decided by IGP cost.
+    pub bgp_cost_tiers: u64,
+    /// IGP runs triggered by the BGP executor (reachability and label DAGs); their labels and
+    /// pushes are included in `labels` and `heap_pushes`.
+    pub bgp_igp_runs: u64,
     /// Slicing.
     pub time_slice: Duration,
+    /// Building and sorting the route multiplexing graph (part of `time_slice`).
+    pub time_rmg: Duration,
     /// Running the tasks.
     pub time_run: Duration,
     /// Merging the task results.
     pub time_merge: Duration,
     /// Normalization, levels and the sequence check.
     pub time_synth: Duration,
+    /// Normalization (part of `time_synth`).
+    pub time_normalize: Duration,
+    /// Layering the stringent rules into levels (part of `time_synth`).
+    pub time_levels: Duration,
+    /// The sequence and its check against the clauses (part of `time_synth`).
+    pub time_check: Duration,
 }
 
 /// The result of [`analyze`].
@@ -171,7 +203,8 @@ pub enum Error {
         /// For each step, the instance that produced the clause.
         instances: Vec<u32>,
     },
-    /// The route multiplexing graph has a cycle (BGP; not produced by this version).
+    /// The route multiplexing graph has a cycle: the client relation of the two configurations
+    /// taken together is cyclic (design.md, section 9).
     RmgCycle {
         /// Routers on the cycle.
         routers: Vec<RouterId>,
@@ -317,6 +350,11 @@ pub enum TaskKind {
         /// The destination router.
         dest: RouterId,
     },
+    /// BGP prefix classes with the same egress routers (design.md, section 9).
+    Bgp {
+        /// Index into [`BgpSlice::tasks`].
+        task: u32,
+    },
 }
 
 /// One independent unit of symbolic execution.
@@ -332,13 +370,15 @@ pub struct Task {
 #[derive(Clone, Debug)]
 pub struct Slice {
     /// Tasks in a deterministic order: connectivity tasks by component, then IGP tasks by
-    /// destination.
+    /// destination, then BGP tasks by egress set.
     pub tasks: Vec<Task>,
     /// Instances found unsafe without a task (reachability between components that no update
     /// can join).
     pub static_unsafe: Vec<UnsafeInstance>,
-    /// The contracted graph, if some reachability instance needed it.
+    /// The contracted graph, if some reachability instance or a prefix destination needed it.
     pub connectivity: Option<Connectivity>,
+    /// Classes and tasks of the prefix destinations, if there are any.
+    pub bgp: Option<BgpSlice>,
 }
 
 /// Groups the property instances of `net` into tasks (design.md, section 10, step 1).
@@ -349,32 +389,21 @@ pub struct Slice {
 ///   component.
 /// - Waypoint and multi-path to router `d`: one weighted IGP task per `d`, the sources being
 ///   the early-exit targets.
-/// - Prefix destinations need the BGP executor: [`Error::Unsupported`].
+/// - Prefix destinations: classes of prefixes with identical external facts, grouped into one
+///   BGP task per set of egress routers ([`bgp::slice`]).
 pub fn slice(net: &Network) -> Result<Slice, Error> {
-    if let Some((i, p)) = net
-        .properties
-        .iter()
-        .enumerate()
-        .find(|(_, p)| matches!(p.dst, Target::Prefix(_)))
-    {
-        return Err(Error::Unsupported {
-            what: format!(
-                "property instance {i} ({}): prefix destinations need the BGP executor",
-                net.describe_property(p)
-            ),
-        });
-    }
     let need_conn = net
         .properties
         .iter()
-        .any(|p| p.kind == PropertyKind::Reachability);
+        .any(|p| p.kind == PropertyKind::Reachability || matches!(p.dst, Target::Prefix(_)));
     let conn = need_conn.then(|| connectivity(net));
     let mut reach: BTreeMap<u32, Vec<u32>> = BTreeMap::new();
     let mut weighted: BTreeMap<RouterId, Vec<u32>> = BTreeMap::new();
     let mut static_unsafe = Vec::new();
     for (i, p) in net.properties.iter().enumerate() {
         let Target::Router(d) = p.dst else {
-            unreachable!("prefix destinations rejected above")
+            // Prefix destinations: BGP tasks below.
+            continue;
         };
         match p.kind {
             PropertyKind::Reachability => {
@@ -410,10 +439,18 @@ pub fn slice(net: &Network) -> Result<Slice, Error> {
         kind: TaskKind::Igp { dest },
         instances,
     }));
+    let bgp = conn.as_ref().and_then(|c| bgp::slice(net, c));
+    if let Some(b) = &bgp {
+        tasks.extend(b.tasks.iter().enumerate().map(|(t, bt)| Task {
+            kind: TaskKind::Bgp { task: t as u32 },
+            instances: bt.instances.clone(),
+        }));
+    }
     Ok(Slice {
         tasks,
         static_unsafe,
         connectivity: conn,
+        bgp,
     })
 }
 
@@ -428,6 +465,8 @@ pub struct TaskOutput {
     pub unsafe_instances: Vec<UnsafeInstance>,
     /// Counters.
     pub stats: TaskStats,
+    /// Counters of the BGP executor.
+    pub bgp_stats: BgpStats,
 }
 
 /// Read-only inputs shared by all tasks of one call.
@@ -436,6 +475,8 @@ struct Env<'a> {
     opts: &'a Options,
     graph: Option<Graph>,
     conn: Option<&'a Connectivity>,
+    bgp: Option<&'a BgpSlice>,
+    rmg: Option<Rmg>,
 }
 
 /// A worker's context and buffers, reused across the tasks it runs.
@@ -445,6 +486,7 @@ struct Worker {
     dag: LabelDag,
     fwd: FwdScratch,
     targets: Vec<u32>,
+    bgp: BgpScratch,
 }
 
 impl Worker {
@@ -455,6 +497,7 @@ impl Worker {
             dag: LabelDag::new(),
             fwd: FwdScratch::new(),
             targets: Vec::new(),
+            bgp: BgpScratch::new(),
         }
     }
 }
@@ -505,6 +548,7 @@ fn run_task(w: &mut Worker, env: &Env<'_>, task: &Task) -> Result<TaskOutput, Er
         dag,
         fwd,
         targets,
+        bgp: bscratch,
     } = w;
     ctx.reset();
     let net = env.net;
@@ -573,6 +617,49 @@ fn run_task(w: &mut Worker, env: &Env<'_>, task: &Task) -> Result<TaskOutput, Er
                 finish_instance(ctx, i, viol, env.opts, &mut out)?;
             }
         }
+        TaskKind::Bgp { task: t } => {
+            let sl = env.bgp.expect("BGP slice built for BGP tasks");
+            let benv = BgpEnv {
+                rmg: env.rmg.as_ref().expect("RMG built for BGP tasks"),
+                graph: env.graph.as_ref().expect("IGP graph built for BGP tasks"),
+                conn: env.conn.expect("connectivity built for BGP tasks"),
+                reach: sl.reach,
+                igp: iopts,
+            };
+            let bt = &sl.tasks[t as usize];
+            let too_large = |e: igp::TaskTooLarge| {
+                let first = sl.classes[bt.classes[0] as usize].prefixes[0];
+                let count: usize = bt
+                    .classes
+                    .iter()
+                    .map(|&c| sl.classes[c as usize].prefixes.len())
+                    .sum();
+                Error::TaskTooLarge {
+                    what: format!(
+                        "the BGP task for prefix {}{}",
+                        net.prefix_name(first),
+                        if count > 1 {
+                            format!(" and {} more", count - 1)
+                        } else {
+                            String::new()
+                        }
+                    ),
+                    limit: e.limit,
+                }
+            };
+            bscratch.begin_task(&benv);
+            for &c in &bt.classes {
+                let class = &sl.classes[c as usize];
+                bgp::run_class(ctx, &benv, class, bscratch).map_err(too_large)?;
+                for &i in &class.instances {
+                    let p = net.properties[i as usize];
+                    let viol =
+                        bgp::violation(ctx, &benv, class, bscratch, &p).map_err(too_large)?;
+                    finish_instance(ctx, i, viol, env.opts, &mut out)?;
+                }
+            }
+            out.bgp_stats = bscratch.stats;
+        }
     }
     out.stats = ctx.stats;
     Ok(out)
@@ -587,12 +674,24 @@ pub fn analyze(net: &Network, opts: &Options) -> Result<Analysis, Error> {
     let need_graph = sl
         .tasks
         .iter()
-        .any(|t| matches!(t.kind, TaskKind::Igp { .. }));
+        .any(|t| matches!(t.kind, TaskKind::Igp { .. } | TaskKind::Bgp { .. }));
+    let tr = Instant::now();
+    let rmg = match &sl.bgp {
+        Some(_) => Some(Rmg::new(net).map_err(|c| Error::RmgCycle { routers: c.routers })?),
+        None => None,
+    };
+    stats.time_rmg = tr.elapsed();
+    if let Some(r) = &rmg {
+        stats.rmg_nodes = r.num_nodes();
+        stats.rmg_edges = r.num_edges();
+    }
     let env = Env {
         net,
         opts,
         graph: need_graph.then(|| Graph::from_network(net)),
         conn: sl.connectivity.as_ref(),
+        bgp: sl.bgp.as_ref(),
+        rmg,
     };
     stats.time_slice = t0.elapsed();
 
@@ -655,8 +754,10 @@ pub fn analyze(net: &Network, opts: &Options) -> Result<Analysis, Error> {
     let mut unsafe_instances = sl.static_unsafe;
     let mut spans: Vec<(u32, usize, u32, u32)> = Vec::new();
     let mut ts = TaskStats::default();
+    let mut bs = BgpStats::default();
     for (t, o) in outputs.iter().enumerate() {
         ts.add(&o.stats);
+        bs.add(&o.bgp_stats);
         unsafe_instances.extend_from_slice(&o.unsafe_instances);
         spans.extend(o.spans.iter().map(|&(i, s, e)| (i, t, s, e)));
     }
@@ -675,6 +776,14 @@ pub fn analyze(net: &Network, opts: &Options) -> Result<Analysis, Error> {
     stats.heap_pushes = ts.heap_pushes;
     stats.pruned_pushes = ts.pruned_pushes;
     stats.cubes = ts.cubes;
+    stats.bgp_classes = bs.classes;
+    stats.bgp_collapsed_classes = bs.collapsed_classes;
+    stats.rmg_nodes_visited = bs.nodes_visited;
+    stats.bgp_pushes = bs.pushes;
+    stats.bgp_candidates = bs.candidates;
+    stats.bgp_sweeps = bs.sweeps;
+    stats.bgp_cost_tiers = bs.cost_tiers;
+    stats.bgp_igp_runs = bs.igp_runs;
     stats.clauses_raw = clauses.len();
     stats.time_merge = t2.elapsed();
     Ok(Analysis {
@@ -697,6 +806,8 @@ pub fn synthesize(net: &Network, opts: &Options) -> Result<Output, Error> {
     let t = Instant::now();
     let mut clauses = a.clauses;
     clauses.normalize();
+    stats.time_normalize = t.elapsed();
+    let tl = Instant::now();
     let n = net.num_updates();
     let levels = match synthesize_levels(&clauses, n) {
         Ok(l) => l,
@@ -714,12 +825,15 @@ pub fn synthesize(net: &Network, opts: &Options) -> Result<Output, Error> {
         // literals come from update ids of this network.
         Err(e) => panic!("clauses passed the corner checks but synthesis rejects them: {e}"),
     };
+    stats.time_levels = tl.elapsed();
+    let tc = Instant::now();
     let seq = sequence(&levels);
     if let Err(e) = check_sequence(&clauses, &seq, n) {
         panic!("the synthesized sequence violates a clause: {e}");
     }
     stats.clauses = clauses.len();
     stats.levels = levels.levels.len();
+    stats.time_check = tc.elapsed();
     stats.time_synth = t.elapsed();
     Ok(Output {
         levels: levels.levels,

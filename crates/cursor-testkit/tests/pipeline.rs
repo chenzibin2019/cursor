@@ -195,8 +195,10 @@ fn output_does_not_depend_on_thread_count() {
     }
 }
 
+/// Prefix destinations used to be rejected; they now run through the BGP executor. R2 learns
+/// `d` over eBGP but has no iBGP session, so R1 never learns it: violated at both corners.
 #[test]
-fn prefix_destination_is_unsupported() {
+fn prefix_destination_runs_bgp() {
     let mut spec = Spec::new(["R1", "R2"]);
     spec.links.push(LinkSpec::new("R1", "R2", 1));
     spec.external.push(ExternalSpec::new("R2", "d"));
@@ -204,15 +206,26 @@ fn prefix_destination_is_unsupported() {
         .push(PropertySpec::reachability("R1", Dst::router("R2")));
     spec.properties
         .push(PropertySpec::reachability("R1", Dst::prefix("d")));
+    spec.properties
+        .push(PropertySpec::reachability("R2", Dst::prefix("d")));
     let net = Network::from_spec(&spec).unwrap();
-    assert!(matches!(
-        analyze(&net, &Options::default()),
-        Err(Error::Unsupported { .. })
-    ));
-    assert!(matches!(
+    let both = vec![
+        UnsafeInstance {
+            instance: 1,
+            corner: Corner::Initial,
+        },
+        UnsafeInstance {
+            instance: 1,
+            corner: Corner::Target,
+        },
+    ];
+    let an = analyze(&net, &Options::default()).unwrap();
+    assert_eq!(an.unsafe_instances, both);
+    assert_eq!(an.stats.bgp_classes, 1);
+    assert_eq!(
         synthesize(&net, &Options::default()),
-        Err(Error::Unsupported { .. })
-    ));
+        Err(Error::Unsafe { instances: both })
+    );
 }
 
 /// Two triangles whose waypoint properties need the two updates in opposite orders.
