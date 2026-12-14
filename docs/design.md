@@ -65,14 +65,14 @@ impl Bdd { pub const TRUE: Bdd; pub const FALSE: Bdd;
            pub fn is_true(self) -> bool; pub fn is_false(self) -> bool; pub fn is_const(self) -> bool; }
 impl std::ops::Not for Bdd      // flips bit 0, no node access
 
-pub type Var = u32;             // manager-local; a smaller index is closer to the root
+pub type Var = u32;             // manager-local, numbered in allocation order
 #[derive(Copy, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Debug)]
 pub struct Lit { pub var: Var, pub positive: bool }
 
 impl Manager {
     pub fn new() -> Self;
     pub fn reset(&mut self);                      // forget all nodes and variables, keep (bounded) allocations
-    pub fn new_var(&mut self) -> Var;             // appended at the bottom of the order
+    pub fn new_var(&mut self) -> Var;             // placed at the top of the order
     pub fn num_vars(&self) -> u32;
     pub fn num_nodes(&self) -> usize;
     pub fn lit(&mut self, var: Var, positive: bool) -> Bdd;
@@ -97,6 +97,10 @@ Requirements:
 - **Canonical form.** Equal functions have equal handles. With complement edges this needs one
   normalization rule (for example: the then-edge is never complemented); pick one, document it, and
   test canonicity directly.
+- **Variable order.** A new variable goes above all existing ones (the newest variable is the
+  root-most). Guards grow by conjunction with literals of variables they do not mention yet, very
+  often brand new ones; with the new variable on top that is a single node, with the new variable
+  at the bottom it would copy the guard. Code outside this crate must not depend on the order.
 - **Storage.** Nodes are 12 bytes (`var`, `lo`, `hi`) in a `Vec`. The unique table is open
   addressing over a flat `Vec<u32>` with a power-of-two capacity. The operation cache is
   direct-mapped and lossy. `and` is the hot path: no allocation, commutative operand normalization
@@ -107,7 +111,7 @@ Requirements:
   and `x` the top variable: `(c0, cubes with NOT x) = isop(L0 AND NOT U1, U0)`;
   `(c1, cubes with x) = isop(L1 AND NOT U0, U1)`; `Ld = (L0 AND NOT c0) OR (L1 AND NOT c1)`;
   `(cd, cubes without x) = isop(Ld, U0 AND U1)`; cover `= ite(x, c1, c0) OR cd`. Emit each cube once
-  through `emit`, literals in ascending variable order, using a literal stack rather than
+  through `emit` (literals root first; callers sort), using a literal stack rather than
   materializing intermediate cube lists. The cover must equal `f`, and every cube must be a prime
   implicant and irredundant. `f = FALSE` emits nothing; `f = TRUE` emits one empty cube.
 - **`gc`.** A safety valve for unusually large tasks, never called on the normal path. The caller
@@ -282,22 +286,33 @@ when it reports a cycle, no permutation respects all stringent rules.
 
 ```rust
 pub struct VarMap { .. }     // update id <-> manager-local variable, allocated on first use;
-                             // reset must cost O(variables used), not O(number of updates)
-pub struct Ctx { pub mgr: Manager, pub vars: VarMap, pub stats: TaskStats }
+                             // reset costs O(variables used), not O(number of updates)
+pub struct Ctx { pub mgr: Manager, pub vars: VarMap, pub stats: TaskStats, .. }   // one per worker thread
 impl Ctx {
-    pub fn reset(&mut self);
+    pub fn new(num_updates: usize) -> Ctx;
+    pub fn reset(&mut self);                                 // between tasks: manager, variables, counters
     pub fn lit(&mut self, u: UpdateId, positive: bool) -> Bdd;
     pub fn presence(&mut self, p: Presence) -> Bdd;          // Always: TRUE; Before(u): NOT v_u; After(u): v_u
     pub fn cube_to_clause(&self, cube: &[bdd::Lit], out: &mut Vec<rules::Lit>);
+    pub fn emit_clauses(&mut self, viol: Bdd, provenance: u32, limit: usize, db: &mut ClauseDb) -> Result<usize, TooManyCubes>;
 }
-pub struct Sym<V> { .. }     // SmallVec of (value, guard): values distinct, guards disjoint and non-empty
+pub struct Sym<V> { .. }     // SmallVec of (value, guard): values distinct, guards disjoint and never FALSE
+impl<V: Copy + Eq> Sym<V> {
+    pub fn new() -> Self;  pub fn clear(&mut self);  pub fn is_empty(&self) -> bool;
+    pub fn entries(&self) -> &[(V, Bdd)];
+    pub fn add(&mut self, mgr: &mut Manager, v: V, g: Bdd);   // OR `g` into the entry of `v`; the caller keeps guards disjoint
+    pub fn guard_of(&self, v: V) -> Bdd;                      // FALSE if absent
+    pub fn domain(&self, mgr: &mut Manager) -> Bdd;           // OR of all guards
+}
 pub struct Cand<K, V> { pub key: K, pub val: V, pub guard: Bdd }
-pub fn sweep<K: Ord, V: Copy + Eq>(mgr: &mut Manager, cands: &mut [Cand<K, V>], out: &mut Sym<V>);
+pub fn sweep<K: Ord, V: Copy + Eq>(mgr: &mut Manager, cands: &mut [Cand<K, V>], out: &mut Sym<V>) -> Bdd;
 ```
 
 `sweep` sorts the candidates by key (the key must be a total order, including the tie-break) and
 walks them once: `g = cand.guard AND NOT taken`; skip if empty; add `g` to the entry for `cand.val`;
-`taken = taken OR g`; stop when `taken` is TRUE. This is MergeRoute (Alg. 2) and `f_sel` (Eq. 6).
+`taken = taken OR g`; stop when `taken` is TRUE. It returns `taken`. This is MergeRoute (Alg. 2) and
+`f_sel` (Eq. 6). A single candidate, or a best candidate whose guard is TRUE, needs no BDD
+operation.
 
 ## 7. `cursor-core::igp`: symbolic Dijkstra
 
@@ -305,21 +320,53 @@ Computes, for one destination `d` and all configuration states at once, every ro
 `d` and its shortest-path next hops. It replaces the Bellman-Ford fixpoint of Alg. 3 and produces
 the same distances.
 
+### The graph it runs on
+
 ```rust
-pub struct Label { pub node: RouterId, pub cost: u64, pub guard: Bdd, pub edges: Range<u32> }
-pub struct LEdge { pub link: LinkId, pub next: u32 /* label index */, pub guard: Bdd }
+pub struct GLink { pub from: u32, pub to: u32, pub weights: SmallVec<[(u32, Presence); 2]> }
+pub struct Graph { .. }                  // nodes 0..n, directed links, CSR of incoming links per node
+impl Graph {
+    pub fn from_network(net: &Network) -> Graph;       // nodes are routers, link ids are the network's
+    pub fn num_nodes(&self) -> usize;  pub fn link(&self, l: u32) -> &GLink;  pub fn incoming(&self, node: u32) -> &[u32];
+}
+pub struct Connectivity { pub graph: Graph, pub comp_of: Vec<u32>, pub num_comps: usize }
+pub fn connectivity(net: &Network) -> Connectivity;
+```
+
+The executor never looks at a `Network`, only at a `Graph`. That makes the second constructor
+possible. `connectivity` is the graph for questions that only ask *whether* a router can reach
+another: routers joined by links that exist in every state are contracted into one node
+(union-find), and every link whose existence depends on an update becomes a link of weight 1
+between the two components (dropped if both ends are in the same component). Running the executor
+on it gives `settled[comp]`, the states in which that component can reach the destination's
+component, at a cost that depends on the number of links that are added or removed and not on the
+size of the network. Link existence is symmetric in the model (`add_link` and `remove_link` touch
+both directions), which is what makes plain union-find correct.
+
+### Output
+
+```rust
+pub struct Label { pub node: u32, pub cost: u64, pub guard: Bdd, pub edges: Range<u32> }
+pub struct LEdge { pub link: u32, pub next: u32 /* label index */, pub guard: Bdd }
 pub struct LabelDag {
-    pub dest: RouterId,
+    pub dest: u32,
     pub labels: Vec<Label>,                  // in creation order: nondecreasing cost; labels[0] is (d, 0, TRUE)
     pub edges: Vec<LEdge>,                   // next hops; `next` always refers to an earlier label
-    pub by_node: Vec<SmallVec<[u32; 2]>>,    // label indices per router, ascending cost
-    pub settled: Vec<Bdd>,                   // OR of a router's label guards = states in which it reaches d
+    pub by_node: Vec<SmallVec<[u32; 2]>>,    // label indices per node, ascending cost
+    pub settled: Vec<Bdd>,                   // OR of a node's label guards = states in which it reaches d
 }
+pub struct IgpOptions { pub ecmp: bool, pub max_nodes: usize }
+pub fn run(ctx: &mut Ctx, g: &Graph, dest: u32, targets: &[u32], opts: &IgpOptions,
+           scratch: &mut IgpScratch, out: &mut LabelDag) -> Result<(), TaskTooLarge>;
 ```
 
 A label says: in the states of `guard`, `node`'s distance to `d` is exactly `cost`. An edge says:
 in the states of its guard (a subset of the label's guard), forwarding over `link` to the label
-`next` is a shortest path. Under ECMP several edges of one label may overlap.
+`next` is a shortest path. Under ECMP several edges of one label may overlap. `targets` empty
+means every node. `scratch` and `out` are reused between tasks so that a run allocates nothing once
+warm.
+
+### Algorithm
 
 ```
 hi[x] = concrete Dijkstra distance to d using only links present in every state, each at its
@@ -328,15 +375,15 @@ push (cost 0, node d, guard TRUE, via none)
 loop:
     pop every queued item with the smallest (cost, node); call them the batch
     new = FALSE
-    for item in batch, in ascending link id:
+    for item in batch, in ascending (link id, source label):
         g = item.guard AND NOT settled[node]
-        if ECMP is off: g = g AND NOT new          // one next hop per state
+        if ECMP is off: g = g AND NOT new          // one next hop per state: the lowest link id
         if g is FALSE: continue
         record edge (item.link, item.from_label, g)
         new = new OR g
     if new is FALSE: continue
     create label (node, cost, new) owning the recorded edges; settled[node] = settled[node] OR new
-    if every requested target router has settled == TRUE: stop
+    if every requested target has settled == TRUE: stop
     for each directed link x -> node:
         if settled[x] is TRUE: continue
         for each (w, presence) in link.weights:
@@ -352,17 +399,36 @@ this is Dijkstra's algorithm. `settled[node]` at the time of the pop is exactly 
 where `node` is strictly closer, so `guard AND NOT settled` is the set where this cost is the
 minimum, and overlapping items in one batch are equal-cost next hops.
 
+Why stopping early is sound: when the last target is settled in every state, every label that a
+shortest path from a target can pass through has a smaller cost and therefore exists already.
+
+**Corridor pruning** (only when `targets` is not empty). A label of `x` with cost `c` can lie on a
+shortest path from a target `s` only if `lo_s[x] + c <= hi[s]`, where `lo_s[x]` is the distance from
+`s` to `x` when every link that exists in some state has its smallest weight (one more concrete
+Dijkstra per target). So a push to `x` with cost `c` is skipped when `c > T[x]`, with
+`T[x] = max over targets s of (hi[s] - lo_s[x])` (no limit if some `hi[s]` is infinite). The labels
+that remain are exactly the labels of the unpruned run with cost at most `T[x]`: if a label of `y`
+is within its limit, so is the label it was pushed from, because `lo_s` obeys the triangle
+inequality along the link. In a large network this confines the run to the routers that can lie
+between a source and the destination. `settled[x]` is then only meaningful for the targets and for
+labels on their shortest paths.
+
 With no dynamic link the same code runs with every guard TRUE and, thanks to the bound, pushes
 only shortest-path edges; there is no separate concrete implementation.
 
-Heap entries are ordered by `(cost, node, insertion counter)` so runs are deterministic.
+Heap entries are ordered by `(cost, node, insertion counter)` so runs are deterministic. The run
+fails with `TaskTooLarge` when the manager holds more than `max_nodes` nodes (checked once per
+label), so a pathological task ends with an error and not with the machine out of memory.
 
 ## 8. `cursor-core::fwd`: properties over a label DAG
 
 Paths are never enumerated; Eq. 7 and Eq. 8 become dynamic programs over `labels` in creation
-order (which is topological, because edges point to earlier labels).
+order (which is topological, because edges point to earlier labels). A DP only visits the labels
+that the source's labels can reach through edges.
 
-- **Reachability** of `d` from `s`: violated in `NOT settled[s]`.
+- **Reachability** of `d` from `s`: violated in `NOT settled[s]`. Internal reachability never needs
+  distances: use the `connectivity` graph, and no symbolic run at all when no update adds or
+  removes a link (one static connectivity check).
 - **Waypoint** `via` for `s -> d`: `avoid[i]` is the set of states in which some forwarding path
   from label `i` to `d` misses `via`. `avoid[i] = FALSE` if the label's node is `via`;
   `= guard` if the node is `d`; otherwise the OR over its edges of `edge.guard AND avoid[edge.next]`.
@@ -374,10 +440,16 @@ order (which is topological, because edges point to earlier labels).
   each edge by a saturating convolution with `edge.guard AND count[edge.next][..]`. The violation is
   the complement of the states in which `s` has `k` paths (unreachable states violate).
 
+```rust
+pub fn waypoint_violation(mgr: &mut Manager, dag: &LabelDag, src: u32, via: u32, scratch: &mut FwdScratch) -> Bdd;
+pub fn multipath_violation(mgr: &mut Manager, dag: &LabelDag, src: u32, min_paths: u32, scratch: &mut FwdScratch) -> Bdd;
+```
+
 Every property instance yields one violation BDD `viol`. Then:
 
-1. `eval_uniform(viol, false)` true: the initial configuration violates the property, report
-   `InitialUnsafe`. `eval_uniform(viol, true)` true: `TargetUnsafe`. In both cases no order exists.
+1. `eval_uniform(viol, false)` true: the initial configuration violates the property;
+   `eval_uniform(viol, true)` true: the target does. Either way no order exists; the instance is
+   reported as unsafe and contributes no clause.
 2. `isop(viol)`; each cube becomes one clause (through `Ctx::cube_to_clause`) with the property
    instance's index as provenance. More cubes than `Options::max_cubes_per_property` is an error.
 
@@ -452,28 +524,45 @@ endpoints; external routes are guarded inputs at egress routers.
 ## 10. `cursor-core::pipeline`
 
 ```rust
-pub struct Options { pub threads: usize, pub ecmp: bool, pub max_cubes_per_property: usize }
-pub struct Output {
-    pub levels: Vec<Vec<UpdateId>>, pub sequence: Vec<UpdateId>,
-    pub clauses: ClauseDb, pub instances: Vec<PropertyInstance>, pub stats: Stats,
+pub struct Options { pub threads: usize /* 0 = all cores */, pub ecmp: bool,
+                     pub max_cubes_per_property: usize, pub max_bdd_nodes: usize }
+pub enum Corner { Initial, Target }
+pub struct UnsafeInstance { pub instance: usize, pub corner: Corner }
+pub struct Analysis { pub clauses: ClauseDb,                 // raw: instance order, provenance = index into net.properties
+                      pub unsafe_instances: Vec<UnsafeInstance>, pub stats: Stats }
+pub struct Output { pub levels: Vec<Vec<UpdateId>>, pub sequence: Vec<UpdateId>,
+                    pub clauses: ClauseDb /* normalized */, pub stats: Stats }
+pub enum Error {
+    Unsafe { instances: Vec<UnsafeInstance> },               // the initial or target configuration is unsafe
+    TooManyCubes { instance: usize, limit: usize },
+    TaskTooLarge { what: String, limit: usize },
+    NoStringentOrder { updates: Vec<UpdateId>, clauses: Vec<Vec<Lit>>, instances: Vec<u32> },   // one cycle
+    RmgCycle { routers: Vec<RouterId> },
+    Unsupported { what: String },
 }
-pub enum Error { Model(..), RmgCycle{..}, InitialUnsafe{..}, TargetUnsafe{..}, TooManyCubes{..}, NoStringentOrder{..} }
+pub fn analyze(net: &Network, opts: &Options) -> Result<Analysis, Error>;
 pub fn synthesize(net: &Network, opts: &Options) -> Result<Output, Error>;
-pub fn analyze(net: &Network, opts: &Options) -> Result<Analysis, Error>;   // clauses per instance, before synthesis; used by tests
 ```
 
-1. **Slice** from the model alone. Group property instances by task: internal destination `d`
-   (one IGP task per `d`, with the instance sources as early-exit targets), or prefix class (BGP
-   tasks as in section 9). If no update adds or removes a link, internal reachability cannot change:
-   answer those instances with one static connectivity check and no task.
-2. **Run tasks** under rayon, each on a thread-local `Ctx` that is `reset` between tasks. Collect
-   per-task clause buffers in task order.
-3. **Merge** into one `ClauseDb`, `normalize`, `synthesize_levels`, `sequence`, `check_sequence`.
+1. **Slice** from the model alone. Group property instances into tasks:
+   - internal destination `d`, reachability: no task when no update adds or removes a link (one
+     static connectivity check, shared by all such instances); otherwise one connectivity task per
+     destination component;
+   - internal destination `d`, waypoint or multi-path: one weighted IGP task per `d`, with the
+     instance sources as early-exit targets;
+   - prefix destinations: BGP tasks as in section 9.
+2. **Run tasks** on a rayon pool of `threads` workers created for the call, each worker with its
+   own `Ctx` that is `reset` at the start of every task, and with a large stack (BDD recursion
+   depth is the number of variables on a path). Collect per-task results in task order.
+3. **Merge** into one `ClauseDb` in instance order; `synthesize` then runs `normalize`,
+   `synthesize_levels`, `sequence` and `check_sequence` (a failing check is a bug and panics).
 
-Errors report the property instance (and for `NoStringentOrder` the cycle with the instances behind
-its clauses). `Stats` has counters only (tasks, labels, heap pushes, pruned pushes, BDD nodes
-created, peak nodes, cache lookups and hits, cubes, clauses before and after normalization, levels)
-plus wall time per phase; nothing in `Output` other than `stats` may depend on timing or threads.
+`analyze` reports unsafe instances instead of failing, so that callers can show all of them;
+`synthesize` turns a non-empty list into `Error::Unsafe`. `Error` implements `Display` given a
+`Network` for names (`error.describe(&net)`). `Stats` has counters only (tasks, labels, heap
+pushes, pruned pushes, BDD nodes created, peak nodes, cache lookups and hits, cubes, clauses before
+and after normalization, levels) plus wall time per phase; nothing in `Output` or `Analysis` other
+than `stats` may depend on timing or on the number of threads.
 
 ## 11. `cursor-scenarios`
 

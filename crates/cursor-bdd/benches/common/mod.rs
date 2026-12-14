@@ -118,7 +118,9 @@ impl Engine for Cursor {
 /// OxiDD's complement-edge BDD (`oxidd::bcdd`), single-threaded.
 ///
 /// "Reset per task" maps onto one long-lived manager whose variables are created once and
-/// reused by every task (task-local variable `i` is OxiDD variable `i`). At the end of a task
+/// reused by every task. `cursor-bdd` puts each new variable on top of the order, so task-local
+/// variable `i` is OxiDD variable `vars - 1 - i` (OxiDD's variable 0 is the root level): both
+/// engines then work with the same order. At the end of a task
 /// the workload drops all its handles; every `gc_every` tasks the engine runs OxiDD's garbage
 /// collector, which frees the dead nodes and clears the apply cache. Literals are cached as
 /// functions, so `lit` is a reference-count increment.
@@ -181,6 +183,11 @@ impl Oxidd {
         self.mref.with_manager_shared(|m| m.num_inner_nodes())
     }
 
+    /// OxiDD variable of task-local variable `var` (newest on top).
+    fn oxidd_var(&self, var: u32) -> usize {
+        self.pos.len() - 1 - var as usize
+    }
+
     fn level(f: &BCDDFunction) -> u32 {
         f.with_manager_shared(|m, e| match m.get_node(e) {
             Node::Inner(n) => n.level(),
@@ -206,6 +213,7 @@ impl Oxidd {
             return self.t.clone();
         }
         let x = Self::level(l).min(Self::level(u));
+        let local = self.oxidd_var(x) as u32;
         let cof = |g: &BCDDFunction| {
             if Self::level(g) == x {
                 let (t, e) = g.cofactors().expect("inner node");
@@ -219,14 +227,14 @@ impl Oxidd {
         // `a.imp_strict(b)` is `NOT a AND b`.
         let l0n = u1.imp_strict(&l0).expect("out of nodes");
         stack.push(Lit {
-            var: x,
+            var: local,
             positive: false,
         });
         let c0 = self.isop_rec(&l0n, &u0, stack, emit, count);
         stack.pop();
         let l1n = u0.imp_strict(&l1).expect("out of nodes");
         stack.push(Lit {
-            var: x,
+            var: local,
             positive: true,
         });
         let c1 = self.isop_rec(&l1n, &u1, stack, emit, count);
@@ -253,18 +261,20 @@ impl Engine for Oxidd {
     #[inline]
     fn new_var(&mut self) -> u32 {
         let v = self.next_var;
+        // OxiDD adds variables only at the bottom, so the mapping needs all of them up front.
+        assert!(
+            (v as usize) < self.pos.len(),
+            "more task-local variables than created up front"
+        );
         self.next_var += 1;
-        if self.next_var as usize > self.pos.len() {
-            self.ensure_vars(self.next_var.max(2 * self.pos.len() as u32));
-        }
         v
     }
     #[inline]
     fn lit(&mut self, var: u32, positive: bool) -> BCDDFunction {
         if positive {
-            self.pos[var as usize].clone()
+            self.pos[self.oxidd_var(var)].clone()
         } else {
-            self.neg[var as usize].clone()
+            self.neg[self.oxidd_var(var)].clone()
         }
     }
     #[inline]
@@ -450,7 +460,7 @@ pub fn weights(seed: u64, k: usize) -> Vec<u32> {
 }
 
 /// W2, one task: the guards "sum of the selected weights = c" for every reachable `c`, by a
-/// layered DP that adds one variable (at the bottom of the order) per layer. Returns the guards
+/// layered DP that adds one variable (on top of the order) per layer. Returns the guards
 /// indexed by `c` (`None` where unreachable).
 pub fn w2_task<E: Engine>(e: &mut E, w: &[u32]) -> (Vec<Option<E::F>>, u64) {
     e.begin_task();

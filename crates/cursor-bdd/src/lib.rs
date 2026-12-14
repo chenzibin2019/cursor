@@ -12,15 +12,25 @@
 //! * Canonical form: the then-edge (`hi`) of a stored node is never complemented. Together with
 //!   the usual reduction rule (no node with `lo == hi`) and hash-consing, equal functions have
 //!   equal handles, so equivalence is an integer comparison.
-//! * The variable order is the variable index: a smaller index is closer to the root. New
-//!   variables are appended at the bottom, so existing nodes stay valid.
+//! * The variable order is the variable index, newest on top: a larger index is closer to the
+//!   root, and the terminal lies below every variable. [`Manager::new_var`] returns 0, 1, 2, ...
+//!   and places each new variable above all existing ones. Existing nodes stay valid, since none
+//!   of them refers to the new variable. This makes the dominant operation of the engine,
+//!   `guard AND lit(v)` for a variable `v` the guard does not mention yet (very often one just
+//!   allocated), a single node: with `v` on top it is `mk(v, FALSE, guard)`, whereas with `v` at
+//!   the bottom it would copy the whole guard.
+//! * Internally a node stores its *level* `var + 1`, with level 0 for the terminal, so the top
+//!   variable of two operands is a plain `max`.
 //! * Children always have smaller node indices than their parents (a node is created after its
 //!   children). [`Manager::gc`] preserves this.
 //!
 //! # Limits
 //!
 //! At most `2^31 - 2` nodes and `2^32 - 2` variables per manager. Exceeding the node limit
-//! panics. Handles from one manager must not be used with another, and handles are invalidated
+//! panics. The recursive operations (`and`, `or`, `and_not`, `xor`, `ite`, `restrict`, `isop`)
+//! recurse once per variable on a path, so their stack depth is bounded by the number of
+//! variables in the support of the operands (a few hundred bytes of stack per level); tasks
+//! with thousands of variables on one path should run on threads with a large stack. Handles from one manager must not be used with another, and handles are invalidated
 //! by [`Manager::reset`] and (unless rewritten) by [`Manager::gc`]; using a stale handle gives
 //! meaningless results or a panic, never undefined behavior.
 
@@ -129,16 +139,17 @@ pub struct Stats {
     pub gcs: u64,
 }
 
-/// An arena node: 12 bytes. `lo` and `hi` are handles; `hi` is never complemented.
+/// An arena node: 12 bytes. `level` is `var + 1` (0 for the terminal), so a larger level is
+/// closer to the root. `lo` and `hi` are handles; `hi` is never complemented.
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
 struct Node {
-    var: Var,
+    level: u32,
     lo: Bdd,
     hi: Bdd,
 }
 
 /// Level of the terminal: below every variable.
-const TERMINAL_LEVEL: Var = Var::MAX;
+const TERMINAL_LEVEL: u32 = 0;
 
 /// Largest node count (terminal included); keeps `index << 1 | 1` within `u32`.
 const MAX_NODES: usize = (1 << 31) - 1;
@@ -166,9 +177,9 @@ const K_MIX: u64 = 0xBF58_476D_1CE4_E5B9;
 
 /// Unique-table hash of a node key; the caller takes the top bits.
 #[inline(always)]
-fn node_hash(var: Var, lo: Bdd, hi: Bdd) -> u64 {
+fn node_hash(level: u32, lo: Bdd, hi: Bdd) -> u64 {
     let x = u64::from(lo.0) | (u64::from(hi.0) << 32);
-    (x ^ u64::from(var).wrapping_mul(K_VAR)).wrapping_mul(K_MIX)
+    (x ^ u64::from(level).wrapping_mul(K_VAR)).wrapping_mul(K_MIX)
 }
 
 /// Cache hash of an `and` key; the caller takes the top bits.
@@ -227,7 +238,7 @@ impl Manager {
 
     fn terminal() -> Node {
         Node {
-            var: TERMINAL_LEVEL,
+            level: TERMINAL_LEVEL,
             lo: Bdd::TRUE,
             hi: Bdd::TRUE,
         }
@@ -256,7 +267,7 @@ impl Manager {
             let mask = self.unique.len() - 1;
             for idx in 1..self.nodes.len() {
                 let n = self.nodes[idx];
-                let mut i = (node_hash(n.var, n.lo, n.hi) >> self.unique_shift) as usize;
+                let mut i = (node_hash(n.level, n.lo, n.hi) >> self.unique_shift) as usize;
                 loop {
                     i &= mask;
                     if self.unique[i] as usize == idx {
@@ -294,10 +305,11 @@ impl Manager {
         }
     }
 
-    /// A new variable, placed at the bottom of the order (below all existing variables).
+    /// A new variable, placed at the top of the order (above all existing variables).
+    /// Variables are numbered 0, 1, 2, ... in allocation order.
     pub fn new_var(&mut self) -> Var {
         let v = self.num_vars;
-        assert!(v < TERMINAL_LEVEL - 1, "too many variables");
+        assert!(v < u32::MAX - 1, "too many variables");
         self.num_vars += 1;
         v
     }
@@ -315,7 +327,7 @@ impl Manager {
     /// The literal `var` (if `positive`) or `NOT var`.
     pub fn lit(&mut self, var: Var, positive: bool) -> Bdd {
         assert!(var < self.num_vars, "variable {var} not allocated");
-        let f = self.mk(var, Bdd::FALSE, Bdd::TRUE);
+        let f = self.mk_level(var + 1, Bdd::FALSE, Bdd::TRUE);
         if positive {
             f
         } else {
@@ -328,25 +340,30 @@ impl Manager {
         self.nodes[f.index()]
     }
 
-    /// Level (variable) of the root of `f`; `u32::MAX` for constants.
+    /// Level of the root of `f`: `var + 1`, or 0 for constants.
     #[inline(always)]
-    fn level(&self, f: Bdd) -> Var {
-        self.nodes[f.index()].var
+    fn level(&self, f: Bdd) -> u32 {
+        self.nodes[f.index()].level
     }
 
-    /// The top variable of `f`, or `None` for a constant.
+    /// The top variable of `f` (the largest variable index it depends on), or `None` for a
+    /// constant.
     pub fn top_var(&self, f: Bdd) -> Option<Var> {
-        let v = self.level(f);
-        (v != TERMINAL_LEVEL).then_some(v)
+        self.level(f).checked_sub(1)
     }
 
     /// Cofactors `(f|var=0, f|var=1)` of `f` with respect to `var`, which must not lie below the
-    /// top variable of `f` (that is, `var <= top_var(f)`, or `f` constant). O(1).
+    /// top variable of `f` (that is, `var >= top_var(f)`, or `f` constant). O(1).
     #[inline(always)]
     pub fn cofactors(&self, f: Bdd, var: Var) -> (Bdd, Bdd) {
+        self.cofactors_level(f, var + 1)
+    }
+
+    #[inline(always)]
+    fn cofactors_level(&self, f: Bdd, level: u32) -> (Bdd, Bdd) {
         let n = self.node(f);
-        debug_assert!(var <= n.var);
-        if n.var == var {
+        debug_assert!(level >= n.level);
+        if n.level == level {
             let c = f.comp();
             (Bdd(n.lo.0 ^ c), Bdd(n.hi.0 ^ c))
         } else {
@@ -355,24 +372,31 @@ impl Manager {
     }
 
     /// The function `if var then hi else lo`, where `lo` and `hi` must not depend on `var` or
-    /// any variable above it. This is the reduce-and-hash-cons step, O(1) expected.
+    /// any variable above it (every variable they depend on is smaller than `var`). This is the
+    /// reduce-and-hash-cons step, O(1) expected.
     pub fn mk(&mut self, var: Var, lo: Bdd, hi: Bdd) -> Bdd {
-        debug_assert!(var < self.level(lo) && var < self.level(hi));
+        self.mk_level(var + 1, lo, hi)
+    }
+
+    /// `mk` by level (`var + 1`).
+    #[inline]
+    fn mk_level(&mut self, level: u32, lo: Bdd, hi: Bdd) -> Bdd {
+        debug_assert!(level > self.level(lo) && level > self.level(hi));
         if lo == hi {
             return lo;
         }
         // Canonical form: the then-edge is never complemented.
         let c = hi.comp();
-        let r = self.unique_lookup(var, Bdd(lo.0 ^ c), Bdd(hi.0 ^ c));
+        let r = self.unique_lookup(level, Bdd(lo.0 ^ c), Bdd(hi.0 ^ c));
         Bdd(r.0 ^ c)
     }
 
-    /// Find or insert the node `(var, lo, hi)`; `hi` is regular.
+    /// Find or insert the node `(level, lo, hi)`; `hi` is regular.
     #[inline]
-    fn unique_lookup(&mut self, var: Var, lo: Bdd, hi: Bdd) -> Bdd {
+    fn unique_lookup(&mut self, level: u32, lo: Bdd, hi: Bdd) -> Bdd {
         let mask = self.unique.len() - 1;
-        let mut i = (node_hash(var, lo, hi) >> self.unique_shift) as usize;
-        let key = Node { var, lo, hi };
+        let mut i = (node_hash(level, lo, hi) >> self.unique_shift) as usize;
+        let key = Node { level, lo, hi };
         loop {
             i &= mask;
             let slot = self.unique[i];
@@ -416,7 +440,7 @@ impl Manager {
         let shift = 64 - size.trailing_zeros();
         let mask = size - 1;
         for (idx, n) in self.nodes.iter().enumerate().skip(1) {
-            let mut i = (node_hash(n.var, n.lo, n.hi) >> shift) as usize;
+            let mut i = (node_hash(n.level, n.lo, n.hi) >> shift) as usize;
             loop {
                 i &= mask;
                 if table[i] == 0 {
@@ -464,20 +488,20 @@ impl Manager {
         let nf = self.node(f);
         let ng = self.node(g);
         let (fc, gc) = (f.comp(), g.comp());
-        let var = nf.var.min(ng.var);
-        let (f0, f1) = if nf.var == var {
+        let level = nf.level.max(ng.level);
+        let (f0, f1) = if nf.level == level {
             (Bdd(nf.lo.0 ^ fc), Bdd(nf.hi.0 ^ fc))
         } else {
             (f, f)
         };
-        let (g0, g1) = if ng.var == var {
+        let (g0, g1) = if ng.level == level {
             (Bdd(ng.lo.0 ^ gc), Bdd(ng.hi.0 ^ gc))
         } else {
             (g, g)
         };
         let lo = self.and(f0, g0);
         let hi = self.and(f1, g1);
-        let r = self.mk(var, lo, hi);
+        let r = self.mk_level(level, lo, hi);
         // The cache may have been replaced by a larger one during the recursion.
         let slot = (pair_hash(f, g) >> self.cache_shift) as usize & (self.cache.len() - 1);
         self.cache[slot] = [f.0, g.0, r.0, self.epoch];
@@ -519,16 +543,24 @@ impl Manager {
     /// The cofactor of `f` with `var` fixed to `value`.
     pub fn restrict(&mut self, f: Bdd, var: Var, value: bool) -> Bdd {
         let mut memo = HashMap::new();
-        self.restrict_rec(f, var, value, &mut memo)
+        self.restrict_rec(f, var + 1, value, &mut memo)
     }
 
-    fn restrict_rec(&mut self, f: Bdd, var: Var, value: bool, memo: &mut HashMap<u32, Bdd>) -> Bdd {
+    /// `restrict` with the variable given by its level.
+    fn restrict_rec(
+        &mut self,
+        f: Bdd,
+        level: u32,
+        value: bool,
+        memo: &mut HashMap<u32, Bdd>,
+    ) -> Bdd {
         let n = self.node(f);
-        if n.var > var {
+        if n.level < level {
+            // Everything below the variable: `f` does not depend on it.
             return f;
         }
         let c = f.comp();
-        if n.var == var {
+        if n.level == level {
             let child = if value { n.hi } else { n.lo };
             return Bdd(child.0 ^ c);
         }
@@ -536,9 +568,9 @@ impl Manager {
         let r = if let Some(&r) = memo.get(&key) {
             r
         } else {
-            let lo = self.restrict_rec(n.lo, var, value, memo);
-            let hi = self.restrict_rec(n.hi, var, value, memo);
-            let r = self.mk(n.var, lo, hi);
+            let lo = self.restrict_rec(n.lo, level, value, memo);
+            let hi = self.restrict_rec(n.hi, level, value, memo);
+            let r = self.mk_level(n.level, lo, hi);
             memo.insert(key, r);
             r
         };
@@ -550,10 +582,10 @@ impl Manager {
         let mut f = f;
         loop {
             let n = self.node(f);
-            if n.var == TERMINAL_LEVEL {
+            if n.level == TERMINAL_LEVEL {
                 return f.is_true();
             }
-            let child = if assignment(n.var) { n.hi } else { n.lo };
+            let child = if assignment(n.level - 1) { n.hi } else { n.lo };
             f = Bdd(child.0 ^ f.comp());
         }
     }
@@ -566,7 +598,7 @@ impl Manager {
     /// The variables `f` depends on, ascending.
     pub fn support(&self, f: Bdd) -> Vec<Var> {
         let mut vars = Vec::new();
-        self.visit_nodes(f, |n| vars.push(n.var));
+        self.visit_nodes(f, |n| vars.push(n.level - 1));
         vars.sort_unstable();
         vars.dedup();
         vars
@@ -597,7 +629,7 @@ impl Manager {
     /// Irredundant sum-of-products cover of `f` (Minato-Morreale on the interval `[f, f]`).
     ///
     /// Every cube of the cover is passed to `emit` exactly once, as a slice of literals in
-    /// ascending variable order. Every cube is a prime implicant of `f`, and no cube can be
+    /// descending variable index (root first, the order in which the recursion meets them). Every cube is a prime implicant of `f`, and no cube can be
     /// dropped. Returns the cover as a BDD, which equals `f`. `FALSE` emits nothing; `TRUE`
     /// emits one empty cube.
     pub fn isop(&mut self, f: Bdd, mut emit: impl FnMut(&[Lit])) -> Bdd {
@@ -620,9 +652,10 @@ impl Manager {
             emit(stack);
             return Bdd::TRUE;
         }
-        let x = self.level(l).min(self.level(u));
-        let (l0, l1) = self.cofactors(l, x);
-        let (u0, u1) = self.cofactors(u, x);
+        let level = self.level(l).max(self.level(u));
+        let x = level - 1;
+        let (l0, l1) = self.cofactors_level(l, level);
+        let (u0, u1) = self.cofactors_level(u, level);
 
         // Cubes that need NOT x: minterms of L0 not admitted when x = 1.
         let l0n = self.and_not(l0, u1);
@@ -649,7 +682,7 @@ impl Manager {
         let ud = self.and(u0, u1);
         let cd = self.isop_rec(ld, ud, stack, emit);
 
-        let cx = self.mk(x, c0, c1);
+        let cx = self.mk_level(level, c0, c1);
         self.or(cx, cd)
     }
 
@@ -684,7 +717,7 @@ impl Manager {
                 let lo = Bdd((remap[node.lo.index()] << 1) | node.lo.comp());
                 let hi = Bdd(remap[node.hi.index()] << 1);
                 self.nodes[next] = Node {
-                    var: node.var,
+                    level: node.level,
                     lo,
                     hi,
                 };
