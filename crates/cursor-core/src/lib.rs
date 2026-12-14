@@ -12,12 +12,14 @@
 //! - [`igp`]: the graph abstraction and the symbolic Dijkstra that builds a label DAG.
 //! - [`bgp`]: the route multiplexing graph, prefix classes and BGP selection (Eq. 6, Eq. 9).
 //! - [`fwd`]: waypoint and multi-path violations as dynamic programs over a label DAG.
+//! - [`blocks`]: biconnected components of the IGP graph and the reductions they allow.
 //! - [`pipeline`]: slicing into tasks, the parallel run, merging, synthesis.
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
 pub mod bgp;
+pub mod blocks;
 pub mod fwd;
 pub mod igp;
 pub mod pipeline;

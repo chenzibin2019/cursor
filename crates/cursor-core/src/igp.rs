@@ -347,8 +347,16 @@ impl LabelDag {
 pub struct IgpOptions {
     /// Keep every equal-cost next hop; otherwise one per state, the lowest link id.
     pub ecmp: bool,
-    /// Fail when the manager holds more nodes than this (checked once per label).
+    /// Node budget, checked once per label. With `collect` unset the run fails as soon as the
+    /// manager holds more nodes than this. With `collect` set it garbage-collects first and
+    /// fails only if the live nodes still take more than seven eighths of the budget (so that
+    /// it does not thrash on collections that free almost nothing).
     pub max_nodes: usize,
+    /// The run may garbage-collect the manager when it is over budget. A collection keeps only
+    /// what the run itself holds (its labels, edges, `settled` sets and queued items) and the
+    /// context's literals, so set this only when the caller holds no other handle into the
+    /// manager while the run is in progress.
+    pub collect: bool,
 }
 
 impl Default for IgpOptions {
@@ -356,6 +364,7 @@ impl Default for IgpOptions {
         IgpOptions {
             ecmp: true,
             max_nodes: usize::MAX,
+            collect: false,
         }
     }
 }
@@ -363,7 +372,7 @@ impl Default for IgpOptions {
 /// The node budget was exceeded.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct TaskTooLarge {
-    /// Nodes in the manager when the run stopped.
+    /// Nodes in the manager when the run stopped (after the last collection).
     pub nodes: usize,
     /// The limit.
     pub limit: usize,
@@ -414,6 +423,8 @@ pub struct IgpScratch {
     touched: Vec<u32>,
     plain: BinaryHeap<Reverse<(u64, u32)>>,
     is_target: Vec<bool>,
+    /// Per node: inside the node set of [`run_within`]. All false between runs.
+    mask: Vec<bool>,
 }
 
 impl IgpScratch {
@@ -428,6 +439,7 @@ impl IgpScratch {
 fn static_upper_bound(
     g: &Graph,
     dest: u32,
+    mask: Option<&[bool]>,
     out: &mut [u64],
     heap: &mut BinaryHeap<Reverse<(u64, u32)>>,
 ) {
@@ -445,6 +457,9 @@ fn static_upper_bound(
                 continue;
             }
             let x = g.links[l as usize].from;
+            if mask.is_some_and(|m| !m[x as usize]) {
+                continue;
+            }
             let nd = d + u64::from(w);
             if nd < out[x as usize] {
                 out[x as usize] = nd;
@@ -458,9 +473,11 @@ fn static_upper_bound(
 /// weight (`lo_s` of the corridor rule), stopped beyond `limit`. `dist` must be all `INF` on
 /// entry; the nodes it sets are recorded in `touched`, and `visit` sees each settled node with
 /// its distance.
+#[allow(clippy::too_many_arguments)]
 fn lower_bound_from(
     g: &Graph,
     src: u32,
+    mask: Option<&[bool]>,
     limit: u64,
     dist: &mut [u64],
     touched: &mut Vec<u32>,
@@ -478,6 +495,9 @@ fn lower_bound_from(
         visit(x, d);
         for &l in g.outgoing(x) {
             let y = g.links[l as usize].to;
+            if mask.is_some_and(|m| !m[y as usize]) {
+                continue;
+            }
             let nd = d + u64::from(g.w_min[l as usize]);
             if nd > limit {
                 continue;
@@ -496,7 +516,13 @@ fn lower_bound_from(
 /// Fills `scratch.bound` (design.md, section 7): the upper bound `hi[x]`, tightened by the
 /// corridor limit `T[x] = max over targets s of (hi[s] - lo_s[x])` when there are targets and
 /// every target has a finite `hi`.
-fn compute_bounds(g: &Graph, dest: u32, targets: &[u32], scratch: &mut IgpScratch) {
+fn compute_bounds(
+    g: &Graph,
+    dest: u32,
+    targets: &[u32],
+    mask: Option<&[bool]>,
+    scratch: &mut IgpScratch,
+) {
     let n = g.num_nodes();
     let IgpScratch {
         bound,
@@ -507,7 +533,7 @@ fn compute_bounds(g: &Graph, dest: u32, targets: &[u32], scratch: &mut IgpScratc
         ..
     } = scratch;
     bound.resize(n, INF);
-    static_upper_bound(g, dest, bound, plain);
+    static_upper_bound(g, dest, mask, bound, plain);
     if targets.is_empty() || targets.iter().any(|&s| bound[s as usize] == INF) {
         return;
     }
@@ -521,7 +547,7 @@ fn compute_bounds(g: &Graph, dest: u32, targets: &[u32], scratch: &mut IgpScratc
         touched.clear();
         // Nodes with `lo_s[x] > hi[s]` cannot lie on a shortest path from `s`: the search
         // stops there, so it stays inside the corridor of `s`.
-        lower_bound_from(g, s, hs, dist, touched, plain, |x, d| {
+        lower_bound_from(g, s, mask, hs, dist, touched, plain, |x, d| {
             let t = hs - d + 1;
             if t > corr[x as usize] {
                 corr[x as usize] = t;
@@ -540,6 +566,28 @@ fn compute_bounds(g: &Graph, dest: u32, targets: &[u32], scratch: &mut IgpScratc
     }
 }
 
+/// Garbage-collects the manager during a run. The roots are every handle the run still
+/// holds: label, edge and `settled` guards and the guards of queued items (the context keeps its
+/// own literals). Handles are rewritten in place; the heap order does not involve guards.
+fn collect(ctx: &mut Ctx, out: &mut LabelDag, heap: &mut BinaryHeap<Item>) {
+    let mut items = std::mem::take(heap).into_vec();
+    ctx.gc(&mut |visit| {
+        for l in &mut out.labels {
+            visit(&mut l.guard);
+        }
+        for e in &mut out.edges {
+            visit(&mut e.guard);
+        }
+        for s in &mut out.settled {
+            visit(s);
+        }
+        for it in &mut items {
+            visit(&mut it.guard);
+        }
+    });
+    *heap = BinaryHeap::from(items);
+}
+
 /// Symbolic Dijkstra towards `dest` (design.md, section 7, "Algorithm").
 ///
 /// `targets` empty means every node; otherwise the run stops as soon as every target is settled
@@ -555,15 +603,67 @@ pub fn run(
     scratch: &mut IgpScratch,
     out: &mut LabelDag,
 ) -> Result<(), TaskTooLarge> {
+    run_impl(ctx, g, dest, targets, None, opts, scratch, out)
+}
+
+/// [`run`] on the subgraph of `g` induced by `nodes`: links with an end outside `nodes` are
+/// ignored, and nodes outside it get no label (`settled` FALSE).
+///
+/// `nodes` must contain `dest`. Node and link ids, and therefore the order of next hops and the
+/// choice of the lowest link id without ECMP, are those of `g`. The labels are exactly those of
+/// [`run`] on the induced subgraph with the same targets; for a node all of whose simple paths
+/// to `dest` (in every state) stay inside `nodes`, they are those of [`run`] on `g` (see
+/// [`crate::blocks`] for node sets with that property).
+#[allow(clippy::too_many_arguments)]
+pub fn run_within(
+    ctx: &mut Ctx,
+    g: &Graph,
+    dest: u32,
+    targets: &[u32],
+    nodes: &[u32],
+    opts: &IgpOptions,
+    scratch: &mut IgpScratch,
+    out: &mut LabelDag,
+) -> Result<(), TaskTooLarge> {
+    let n = g.num_nodes();
+    let mut mask = std::mem::take(&mut scratch.mask);
+    mask.resize(n, false);
+    for &x in nodes {
+        mask[x as usize] = true;
+    }
+    assert!(
+        (dest as usize) < n && mask[dest as usize],
+        "destination outside the node set"
+    );
+    let r = run_impl(ctx, g, dest, targets, Some(&mask), opts, scratch, out);
+    for &x in nodes {
+        mask[x as usize] = false;
+    }
+    scratch.mask = mask;
+    r
+}
+
+/// The executor behind [`run`] and [`run_within`]; `mask` restricts it to an induced subgraph.
+#[allow(clippy::too_many_arguments)]
+fn run_impl(
+    ctx: &mut Ctx,
+    g: &Graph,
+    dest: u32,
+    targets: &[u32],
+    mask: Option<&[bool]>,
+    opts: &IgpOptions,
+    scratch: &mut IgpScratch,
+    out: &mut LabelDag,
+) -> Result<(), TaskTooLarge> {
     let n = g.num_nodes();
     assert!((dest as usize) < n, "destination outside the graph");
     out.clear(n, dest);
-    compute_bounds(g, dest, targets, scratch);
+    compute_bounds(g, dest, targets, mask, scratch);
 
     // Early exit bookkeeping: targets not yet settled in every state.
     let all = targets.is_empty();
     let mut remaining = if all {
-        n
+        mask.map_or(n, |m| m.iter().filter(|&&b| b).count())
     } else {
         scratch.is_target.clear();
         scratch.is_target.resize(n, false);
@@ -662,11 +762,28 @@ pub fn run(
         out.settled[node as usize] = settled;
         ctx.stats.labels += 1;
         if mgr.num_nodes() > opts.max_nodes {
-            return Err(TaskTooLarge {
-                nodes: mgr.num_nodes(),
-                limit: opts.max_nodes,
-            });
+            if !opts.collect {
+                // The caller may hold handles a collection would not know about.
+                return Err(TaskTooLarge {
+                    nodes: mgr.num_nodes(),
+                    limit: opts.max_nodes,
+                });
+            }
+            // Over budget: collect the dead nodes (old `settled` versions, intermediate
+            // results) and go on if enough is freed.
+            collect(ctx, out, heap);
+            // A collection that frees less than an eighth of the budget would be followed by
+            // another one a few labels later: give up instead of thrashing.
+            if ctx.mgr.num_nodes() > opts.max_nodes - opts.max_nodes / 8 {
+                return Err(TaskTooLarge {
+                    nodes: ctx.mgr.num_nodes(),
+                    limit: opts.max_nodes,
+                });
+            }
         }
+        // Handles may have been rewritten by a collection.
+        let new = out.labels[idx as usize].guard;
+        let settled = out.settled[node as usize];
         if settled.is_true() && (all || is_target[node as usize]) {
             remaining -= 1;
             if remaining == 0 {
@@ -680,8 +797,10 @@ pub fn run(
         for &l in g.incoming(node) {
             let link = &g.links[l as usize];
             let x = link.from;
-            let sx = out.settled[x as usize];
-            if sx.is_true() {
+            if mask.is_some_and(|m| !m[x as usize]) {
+                continue;
+            }
+            if out.settled[x as usize].is_true() {
                 continue;
             }
             for &(w, p) in &link.weights {
@@ -698,10 +817,9 @@ pub fn run(
                 if gp.is_false() {
                     continue;
                 }
-                let gp = mgr.and_not(gp, sx);
-                if gp.is_false() {
-                    continue;
-                }
+                // No `AND NOT settled[x]` here: the pop subtracts the then larger `settled[x]`
+                // anyway, and a push-time subtraction against a large function costs far more
+                // than the queue entries it saves (it dominated the run on grids).
                 seq += 1;
                 heap.push(Item {
                     cost: c,
@@ -795,6 +913,7 @@ mod tests {
         let opts = IgpOptions {
             ecmp: true,
             max_nodes: 1,
+            collect: false,
         };
         let r = run(
             &mut ctx,

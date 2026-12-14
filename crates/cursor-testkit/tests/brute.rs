@@ -100,6 +100,7 @@ fn check_instance(net: &Network, it: usize, rng: &mut Rng, stats: &mut [usize; 3
             let opts = IgpOptions {
                 ecmp,
                 max_nodes: usize::MAX,
+                collect: false,
             };
             run(&mut ctx, &g, dest, &[], &opts, &mut scratch, &mut full).unwrap();
             let mut targets: Vec<u32> = props.iter().map(|p| p.src).collect();

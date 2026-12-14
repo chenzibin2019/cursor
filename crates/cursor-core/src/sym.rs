@@ -8,7 +8,7 @@
 //! is closer to the root. Cubes from `isop` are sorted before they leave this module, and the
 //! clauses of one violation are sorted too, so the output depends only on the functions.
 
-use cursor_bdd::{Bdd, Manager, Var};
+use cursor_bdd::{Bdd, Manager, Var, Visit};
 use cursor_model::{Presence, UpdateId};
 use cursor_rules::{ClauseDb, Lit};
 use smallvec::SmallVec;
@@ -166,6 +166,20 @@ impl Ctx {
         self.mgr.reset();
         self.vars.reset();
         self.stats = TaskStats::default();
+    }
+
+    /// Mark-and-compact garbage collection of the manager ([`Manager::gc`]) that also keeps
+    /// the literals this context caches. `roots` must call its argument once for every handle
+    /// the caller still holds; it is called twice (mark, then rewrite in place). Every handle
+    /// not visited becomes invalid.
+    pub fn gc(&mut self, roots: &mut dyn FnMut(Visit<'_>)) {
+        let pos = &mut self.vars.pos;
+        self.mgr.gc(&mut |visit: Visit<'_>| {
+            for b in pos.iter_mut() {
+                visit(b);
+            }
+            roots(visit);
+        });
     }
 
     /// `v_u` (positive) or `NOT v_u`, allocating the variable of `u` on first use.

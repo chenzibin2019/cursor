@@ -25,6 +25,7 @@ use rayon::prelude::*;
 use serde::Serialize;
 
 use crate::bgp::{self, BgpEnv, BgpScratch, BgpSlice, BgpStats, Rmg};
+use crate::blocks::{plan_igp_task, BlockCut, IgpPlan};
 use crate::fwd::{multipath_violation, waypoint_violation, FwdScratch};
 use crate::igp::{self, connectivity, Connectivity, Graph, IgpOptions, IgpScratch, LabelDag};
 use crate::sym::{Ctx, TaskStats};
@@ -474,6 +475,8 @@ struct Env<'a> {
     net: &'a Network,
     opts: &'a Options,
     graph: Option<Graph>,
+    /// Block-cut tree of `graph`, to restrict IGP runs (`crate::blocks`).
+    blocks: Option<BlockCut>,
     conn: Option<&'a Connectivity>,
     bgp: Option<&'a BgpSlice>,
     rmg: Option<Rmg>,
@@ -487,6 +490,7 @@ struct Worker {
     fwd: FwdScratch,
     targets: Vec<u32>,
     bgp: BgpScratch,
+    plan: IgpPlan,
 }
 
 impl Worker {
@@ -498,6 +502,7 @@ impl Worker {
             fwd: FwdScratch::new(),
             targets: Vec::new(),
             bgp: BgpScratch::new(),
+            plan: IgpPlan::default(),
         }
     }
 }
@@ -549,12 +554,17 @@ fn run_task(w: &mut Worker, env: &Env<'_>, task: &Task) -> Result<TaskOutput, Er
         fwd,
         targets,
         bgp: bscratch,
+        plan,
     } = w;
     ctx.reset();
     let net = env.net;
+    // The connectivity and IGP tasks below hold no guard besides the run's own output while a
+    // run is in progress, so their runs may collect garbage. A BGP task holds route guards and
+    // cached label DAGs across its IGP runs and must not.
     let iopts = IgpOptions {
         ecmp: env.opts.ecmp,
         max_nodes: env.opts.max_bdd_nodes,
+        collect: true,
     };
     let mut out = TaskOutput::default();
     match task.kind {
@@ -589,32 +599,52 @@ fn run_task(w: &mut Worker, env: &Env<'_>, task: &Task) -> Result<TaskOutput, Er
         }
         TaskKind::Igp { dest } => {
             let graph = env.graph.as_ref().expect("IGP graph built for IGP tasks");
-            targets.clear();
-            targets.extend(
-                task.instances
-                    .iter()
-                    .map(|&i| net.properties[i as usize].src),
-            );
-            targets.sort_unstable();
-            targets.dedup();
-            igp::run(ctx, graph, dest, targets, &iopts, scratch, dag).map_err(|e| {
-                Error::TaskTooLarge {
+            let bc = env
+                .blocks
+                .as_ref()
+                .expect("block-cut tree built for IGP tasks");
+            // Restricted runs and static verdicts from the block-cut tree (`crate::blocks`).
+            let props: Vec<(u32, cursor_model::Property)> = task
+                .instances
+                .iter()
+                .map(|&i| (i, net.properties[i as usize]))
+                .collect();
+            plan_igp_task(bc, dest, &props, plan);
+            for &(i, always) in &plan.decided {
+                let viol = if always { Bdd::TRUE } else { Bdd::FALSE };
+                finish_instance(ctx, i, viol, env.opts, &mut out)?;
+            }
+            for run in &plan.runs {
+                // Every run starts from an empty manager; the task's counters add up.
+                let stats = ctx.stats;
+                ctx.reset();
+                ctx.stats = stats;
+                igp::run_within(
+                    ctx,
+                    graph,
+                    run.dest,
+                    &run.targets,
+                    &run.nodes,
+                    &iopts,
+                    scratch,
+                    dag,
+                )
+                .map_err(|e| Error::TaskTooLarge {
                     what: format!("the IGP task towards {}", net.router_name(dest)),
                     limit: e.limit,
+                })?;
+                for &(i, p) in &run.items {
+                    let viol = match p.kind {
+                        PropertyKind::Reachability => !dag.settled[p.src as usize],
+                        PropertyKind::Waypoint { via } => {
+                            waypoint_violation(&mut ctx.mgr, dag, p.src, via, fwd)
+                        }
+                        PropertyKind::MultiPath { min_paths } => {
+                            multipath_violation(&mut ctx.mgr, dag, p.src, min_paths, fwd)
+                        }
+                    };
+                    finish_instance(ctx, i, viol, env.opts, &mut out)?;
                 }
-            })?;
-            for &i in &task.instances {
-                let p = net.properties[i as usize];
-                let viol = match p.kind {
-                    PropertyKind::Reachability => !dag.settled[p.src as usize],
-                    PropertyKind::Waypoint { via } => {
-                        waypoint_violation(&mut ctx.mgr, dag, p.src, via, fwd)
-                    }
-                    PropertyKind::MultiPath { min_paths } => {
-                        multipath_violation(&mut ctx.mgr, dag, p.src, min_paths, fwd)
-                    }
-                };
-                finish_instance(ctx, i, viol, env.opts, &mut out)?;
             }
         }
         TaskKind::Bgp { task: t } => {
@@ -624,7 +654,10 @@ fn run_task(w: &mut Worker, env: &Env<'_>, task: &Task) -> Result<TaskOutput, Er
                 graph: env.graph.as_ref().expect("IGP graph built for BGP tasks"),
                 conn: env.conn.expect("connectivity built for BGP tasks"),
                 reach: sl.reach,
-                igp: iopts,
+                igp: IgpOptions {
+                    collect: false,
+                    ..iopts
+                },
             };
             let bt = &sl.tasks[t as usize];
             let too_large = |e: igp::TaskTooLarge| {
@@ -675,6 +708,11 @@ pub fn analyze(net: &Network, opts: &Options) -> Result<Analysis, Error> {
         .tasks
         .iter()
         .any(|t| matches!(t.kind, TaskKind::Igp { .. } | TaskKind::Bgp { .. }));
+    // The block-cut tree only serves the weighted IGP tasks of internal destinations.
+    let need_blocks = sl
+        .tasks
+        .iter()
+        .any(|t| matches!(t.kind, TaskKind::Igp { .. }));
     let tr = Instant::now();
     let rmg = match &sl.bgp {
         Some(_) => Some(Rmg::new(net).map_err(|c| Error::RmgCycle { routers: c.routers })?),
@@ -685,10 +723,16 @@ pub fn analyze(net: &Network, opts: &Options) -> Result<Analysis, Error> {
         stats.rmg_nodes = r.num_nodes();
         stats.rmg_edges = r.num_edges();
     }
+    let graph = need_graph.then(|| Graph::from_network(net));
     let env = Env {
         net,
         opts,
-        graph: need_graph.then(|| Graph::from_network(net)),
+        blocks: if need_blocks {
+            graph.as_ref().map(BlockCut::new)
+        } else {
+            None
+        },
+        graph,
         conn: sl.connectivity.as_ref(),
         bgp: sl.bgp.as_ref(),
         rmg,

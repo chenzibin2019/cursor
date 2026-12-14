@@ -389,7 +389,7 @@ loop:
         for each (w, presence) in link.weights:
             if cost + w > hi[x]: continue           // can never be x's minimum (upper-bound pruning)
             g = new AND presence_guard; if g is FALSE: continue      // Alg. 1 cases 1 to 3
-            g = g AND NOT settled[x];   if g is FALSE: continue
+            (no AND NOT settled[x] here: the pop subtracts the then larger settled[x])
             push (cost + w, x, g, via (link, this label))
 ```
 
@@ -416,9 +416,20 @@ labels on their shortest paths.
 With no dynamic link the same code runs with every guard TRUE and, thanks to the bound, pushes
 only shortest-path edges; there is no separate concrete implementation.
 
-Heap entries are ordered by `(cost, node, insertion counter)` so runs are deterministic. The run
-fails with `TaskTooLarge` when the manager holds more than `max_nodes` nodes (checked once per
-label), so a pathological task ends with an error and not with the machine out of memory.
+Heap entries are ordered by `(cost, node, insertion counter)` so runs are deterministic. When the
+manager holds more than `max_nodes` nodes (checked once per label) the run garbage-collects, with
+every label, edge, `settled` and queued guard as roots, and fails with `TaskTooLarge` only if the
+live nodes still take more than seven eighths of the budget, so a pathological task ends with an
+error and not with the machine out of memory (or thrashing).
+
+`run_within` is the same executor on the subgraph induced by a node set. The pipeline uses it with
+the block-cut tree of the graph of all links that exist in some state (`cursor-core::blocks`):
+every simple `s`-`d` path, in every state, stays in the blocks on the tree path from `s` to `d`, so
+a run on those blocks' nodes gives the same labels for `s` and its forwarding paths. Waypoint
+instances are further decided statically (waypoint an endpoint or an articulation point on the
+chain: never violated; outside the chain with no chain link changing existence: violated
+everywhere) or reduced to "waypoint `a -> b`" inside the one block that holds the waypoint, when no
+other chain block has a link that changes existence. The module documentation gives the proofs.
 
 ## 8. `cursor-core::fwd`: properties over a label DAG
 

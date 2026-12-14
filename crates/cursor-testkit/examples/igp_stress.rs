@@ -1,7 +1,7 @@
 //! Stress run of the IGP pipeline on larger networks.
 //!
 //! ```text
-//! cargo run -p cursor-testkit --release --example igp_stress -- <topology> <flows> <seed> [weight_max]
+//! cargo run -p cursor-testkit --release --example igp_stress -- <topology> <flows> <seed> [weight_max] [--threads N]
 //! ```
 //!
 //! `topology` is `grid:<w>x<h>` or `sparse:<n>:<extra>` (a random spanning tree on `n` routers
@@ -9,16 +9,17 @@
 //! 100) and one update that doubles it. `flows` waypoint properties: a random `(s, d)` and a
 //! `via` that lies on every shortest path from `s` to `d` under the initial weights (pairs
 //! without one are skipped). Scaling every weight by two keeps every shortest path, so both
-//! ends are safe. Prints the outcome of `synthesize` and its counters.
+//! ends are safe. Prints the outcome of the synthesis and the counters of the symbolic phase.
 
 use std::cmp::Reverse;
 use std::collections::{BTreeSet, BinaryHeap};
 use std::process::ExitCode;
 use std::time::Instant;
 
-use cursor_core::{synthesize, Options};
+use cursor_core::{analyze, Options};
 use cursor_model::spec::{Delta, Dst, LinkSpec, PropertySpec, UpdateSpec};
 use cursor_model::{Network, Spec};
+use cursor_rules::{check_sequence, sequence, synthesize_levels, SynthError};
 use cursor_testkit::Rng;
 
 fn name(i: usize) -> String {
@@ -130,9 +131,22 @@ fn dominators(adj: &[Vec<(usize, u64)>], s: usize, d: usize) -> Vec<usize> {
 }
 
 fn main() -> ExitCode {
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    let mut args: Vec<String> = std::env::args().skip(1).collect();
+    // `--threads N` anywhere on the line: worker threads of the pipeline (0, the default, means
+    // one per core). Wall times are compared on one thread, since the machine is shared.
+    let mut threads = 0usize;
+    if let Some(i) = args.iter().position(|a| a == "--threads") {
+        if i + 1 >= args.len() {
+            eprintln!("--threads needs a value");
+            return ExitCode::from(2);
+        }
+        threads = args[i + 1].parse().expect("threads");
+        args.drain(i..i + 2);
+    }
     if args.len() < 3 || args.len() > 4 {
-        eprintln!("usage: igp_stress <grid:WxH | sparse:N:EXTRA> <flows> <seed> [weight_max]");
+        eprintln!(
+            "usage: igp_stress <grid:WxH | sparse:N:EXTRA> <flows> <seed> [weight_max] [--threads N]"
+        );
         return ExitCode::from(2);
     }
     let flows: usize = args[1].parse().expect("flows");
@@ -203,67 +217,69 @@ fn main() -> ExitCode {
         println!("  property: {}", net.describe_property(p));
     }
 
+    // `analyze`, then the synthesis steps of `synthesize` on its clauses: the counters of the
+    // symbolic phase are then available whatever the outcome, without a second run.
+    let opts = Options {
+        threads,
+        ..Options::default()
+    };
     let t = Instant::now();
-    let res = synthesize(&net, &Options::default());
-    let wall = t.elapsed();
-    let code = match &res {
-        Ok(out) => {
-            let sizes: Vec<usize> = out.levels.iter().map(Vec::len).collect();
-            println!(
-                "outcome: OK, {} levels (sizes {:?}), {} normalized clauses",
-                out.levels.len(),
-                sizes,
-                out.clauses.len()
-            );
-            for (c, p) in out.clauses.iter().take(10) {
-                let text: Vec<String> = c
-                    .iter()
-                    .map(|l| {
-                        let u = net.update_name(l.update());
-                        if l.is_positive() {
-                            u.to_string()
-                        } else {
-                            format!("NOT {u}")
-                        }
-                    })
-                    .collect();
-                println!("  clause (instance {p}): {}", text.join(" AND "));
-            }
-            ExitCode::SUCCESS
-        }
-        Err(e) => {
-            println!("outcome: ERROR: {}", e.describe(&net));
-            ExitCode::from(1)
-        }
-    };
-    println!("time: synthesize total {wall:.3?}");
-    let print_stats = |s: &cursor_core::Stats| {
-        println!(
-            "stats: tasks {} threads {} labels {} heap_pushes {} pruned_pushes {} bdd_nodes_created {} peak_nodes {} cache_lookups {} cache_hits {} cubes {} clauses_raw {} clauses {} levels {}",
-            s.tasks, s.threads, s.labels, s.heap_pushes, s.pruned_pushes, s.bdd_nodes_created,
-            s.peak_nodes, s.cache_lookups, s.cache_hits, s.cubes, s.clauses_raw, s.clauses, s.levels
-        );
-        println!(
-            "time: slice {:.3?} run {:.3?} merge {:.3?} synth {:.3?}",
-            s.time_slice, s.time_run, s.time_merge, s.time_synth
-        );
-    };
-    match &res {
-        Ok(out) => print_stats(&out.stats),
-        Err(cursor_core::Error::TaskTooLarge { .. }) => {
-            println!("(no counters: a task exceeded its budget)")
-        }
-        Err(_) => {
-            // `synthesize` returns no counters on failure; `analyze` gives those of the
-            // symbolic phase when it succeeds.
-            match cursor_core::analyze(&net, &Options::default()) {
-                Ok(a) => {
-                    println!("(counters of a separate analyze run)");
-                    print_stats(&a.stats)
+    let res = analyze(&net, &opts);
+    let t_analyze = t.elapsed();
+    let (outcome, code) = match &res {
+        Err(e) => (format!("ERROR: {}", e.describe(&net)), ExitCode::from(1)),
+        Ok(a) if !a.unsafe_instances.is_empty() => (
+            format!("unsafe end configuration ({:?})", a.unsafe_instances),
+            ExitCode::from(1),
+        ),
+        Ok(a) => {
+            let mut clauses = a.clauses.clone();
+            clauses.normalize();
+            match synthesize_levels(&clauses, net.num_updates()) {
+                Ok(levels) => {
+                    let seq = sequence(&levels);
+                    check_sequence(&clauses, &seq, net.num_updates())
+                        .expect("the synthesized sequence violates a clause");
+                    let sizes: Vec<usize> = levels.levels.iter().map(Vec::len).collect();
+                    (
+                        format!(
+                            "OK, {} levels (sizes {:?}), {} normalized clauses",
+                            levels.levels.len(),
+                            sizes,
+                            clauses.len()
+                        ),
+                        ExitCode::SUCCESS,
+                    )
                 }
-                Err(_) => println!("(analyze fails too: no counters)"),
+                Err(SynthError::Cycle { updates, .. }) => (
+                    format!(
+                        "cyclic stringent rules ({} updates on the cycle), {} normalized clauses",
+                        updates.len(),
+                        clauses.len()
+                    ),
+                    ExitCode::from(1),
+                ),
+                Err(e) => (format!("synthesis error: {e}"), ExitCode::from(1)),
             }
         }
+    };
+    let wall = t.elapsed();
+    println!("outcome: {outcome}");
+    println!("time: analyze {t_analyze:.3?} total {wall:.3?}");
+    match &res {
+        Ok(a) => {
+            let s = &a.stats;
+            println!(
+                "stats: tasks {} threads {} labels {} heap_pushes {} pruned_pushes {} bdd_nodes_created {} peak_nodes {} cache_lookups {} cache_hits {} cubes {} clauses_raw {}",
+                s.tasks, s.threads, s.labels, s.heap_pushes, s.pruned_pushes, s.bdd_nodes_created,
+                s.peak_nodes, s.cache_lookups, s.cache_hits, s.cubes, s.clauses_raw
+            );
+            println!(
+                "time: slice {:.3?} run {:.3?} merge {:.3?}",
+                s.time_slice, s.time_run, s.time_merge
+            );
+        }
+        Err(_) => println!("(no counters: analyze failed)"),
     }
     // Peak resident memory, where the platform reports it (Linux).
     if let Ok(status) = std::fs::read_to_string("/proc/self/status") {

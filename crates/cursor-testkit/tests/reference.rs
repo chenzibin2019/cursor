@@ -38,6 +38,7 @@ fn executor_matches_alg3() {
                 let opts = IgpOptions {
                     ecmp,
                     max_nodes: usize::MAX,
+                    collect: false,
                 };
                 run(&mut ctx, &g, dest, &[], &opts, &mut scratch, &mut dag).unwrap();
                 let routes = bellman_ford(&mut ctx, &g, dest);

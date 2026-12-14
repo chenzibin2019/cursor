@@ -43,6 +43,7 @@ impl Setup {
             igp: IgpOptions {
                 ecmp,
                 max_nodes: usize::MAX,
+                collect: false,
             },
         }
     }
