@@ -1,0 +1,6 @@
+[package]
+name = "cursor-bdd"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]

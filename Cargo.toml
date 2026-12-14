@@ -1,0 +1,38 @@
+[workspace]
+resolver = "2"
+members = ["crates/*"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+
+[workspace.dependencies]
+cursor-bdd = { path = "crates/cursor-bdd" }
+cursor-model = { path = "crates/cursor-model" }
+cursor-rules = { path = "crates/cursor-rules" }
+cursor-core = { path = "crates/cursor-core" }
+cursor-scenarios = { path = "crates/cursor-scenarios" }
+cursor-testkit = { path = "crates/cursor-testkit" }
+smallvec = "1"
+rustc-hash = "2"
+rayon = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+clap = { version = "4", features = ["derive"] }
+proptest = "1"
+criterion = "0.8"
+oxidd = "0.13"
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+debug = 1
+
+[profile.bench]
+inherits = "release"
+
+# Tests run the symbolic engines on generated networks; unoptimized builds are too slow for that.
+[profile.dev]
+opt-level = 1

@@ -1,0 +1,13 @@
+[package]
+name = "cursor-core"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+cursor-bdd.workspace = true
+cursor-model.workspace = true
+cursor-rules.workspace = true
+smallvec.workspace = true
+rustc-hash.workspace = true
+rayon.workspace = true
+serde.workspace = true
