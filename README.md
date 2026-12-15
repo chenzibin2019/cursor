@@ -21,11 +21,12 @@ reachability of every prefix is preserved):
 
 | Routers | Updates | Engine | Whole run, reading the instance included |
 |---|---|---|---|
-| 450 | 101,653 | 23 ms | 98 ms |
-| 1,000 | 500,234 | 130 ms | 553 ms |
+| 450 | 101,653 | 23 ms | 102 ms |
+| 1,000 | 500,234 | 121 ms | 551 ms |
 
 [Results](#results) has the tables for the other scenarios and for the fallback, and
-[Limits](#limits) says where the tool stops: IGP weight changes are the hard case.
+[Limits](#limits) says where the tool stops: IGP weight changes are the hard case, and a waypoint
+flow whose rules number in the hundreds of thousands is where it ends.
 
 ## Quick start
 
@@ -148,10 +149,13 @@ All numbers were measured on one machine: 4 virtual cores (Intel Xeon, 2.1 GHz),
 Linux, rustc 1.97, 4 worker threads unless a row says otherwise. "Engine" is the time of
 `synthesize`: slicing, symbolic execution, covers, rules, levels and the final check. "Whole run" is
 the `cursor synth` process, which also reads and parses the instance and writes the order. Peak
-memory is the peak resident set size of that process. A time is the best of five runs in the scaling
-table, the table of the BGP scenarios and the thread comparison, and the best of three in the
-all-egress and shared-prefix rows; engine time and whole-run time are each the smallest seen. Runs
-that fail or take seconds, the ten seeds, the sweep and the IGP tables are single runs.
+memory is the peak resident set size of that process. A time is the best of seven runs in the
+scaling table, the all-egress rows, the phase table, the thread comparison and the table of the BGP
+scenarios, and the best of three in the shared-prefix rows; engine time and whole-run time are each
+the smallest seen. Runs that fail or take seconds, the ten seeds, the sweep and the IGP tables are
+single runs. The machine is virtual and its speed varies: the same run has taken up to 45% longer
+at another time of day. Times are comparable within a table, and every comparison of two builds or
+two settings below was measured in the same pass.
 
 ### Scaling: full mesh to route-reflector clusters with weight changes (`fm2msrr`)
 
@@ -162,14 +166,14 @@ or changed and one per weight change. Every run below returns an order in two le
 
 | Routers | Updates | Reachability | Reachability and waypoint | Waypoint only |
 |---|---|---|---|---|
-| 100 | 5,106 | 2.5 ms; 1,412 rules | 2.6 ms; 1,412 rules | 1.5 ms; 108 rules |
-| 142 | 10,243 | 4.1 ms; 3,258 rules | 6.0 ms; 3,258 rules | 2.2 ms; 644 rules |
-| 200 | 20,226 | 6.8 ms; 5,776 rules | 6.0 ms; 5,776 rules | 2.0 ms; 147 rules |
-| 320 | 51,521 | 13 ms; 16,655 rules | 15 ms; 16,655 rules | 4.1 ms; 289 rules |
-| 450 | 101,653 | 23 ms; 34,225 rules | 26 ms; 34,225 rules | 6.3 ms; 718 rules |
-| 640 | 205,236 | 49 ms; 66,112 rules | 58 ms; 66,112 rules | 13 ms; 550 rules |
-| 775 | 300,739 | 75 ms; 98,700 rules | 96 ms; 98,700 rules | 22 ms; 1,288 rules |
-| 1,000 | 500,234 | 130 ms; 155,907 rules | 150 ms; 155,907 rules | 37 ms; 750 rules |
+| 100 | 5,106 | 2.2 ms; 1,412 rules | 2.1 ms; 1,412 rules | 0.9 ms; 108 rules |
+| 142 | 10,243 | 4.1 ms; 3,258 rules | 5.5 ms; 3,258 rules | 2.0 ms; 644 rules |
+| 200 | 20,226 | 6.2 ms; 5,776 rules | 5.9 ms; 5,776 rules | 1.6 ms; 147 rules |
+| 320 | 51,521 | 12 ms; 16,655 rules | 18 ms; 16,655 rules | 4.4 ms; 289 rules |
+| 450 | 101,653 | 23 ms; 34,225 rules | 27 ms; 34,225 rules | 6.5 ms; 718 rules |
+| 640 | 205,236 | 48 ms; 66,112 rules | 56 ms; 66,112 rules | 13 ms; 550 rules |
+| 775 | 300,739 | 72 ms; 98,700 rules | 96 ms; 98,700 rules | 22 ms; 1,288 rules |
+| 1,000 | 500,234 | 121 ms; 155,907 rules | 147 ms; 155,907 rules | 38 ms; 750 rules |
 
 - **Reachability**, the property of Fig. 9(a), asks that every router keeps a route to the prefix of
   every egress router (one router in ten is an egress).
@@ -180,12 +184,12 @@ or changed and one per weight change. Every run below returns an order in two le
   always be chosen" (`--egress-waypoints`). The next section says why this column needs that
   reading.
 - **Every router an egress**: with `--egresses 450` the 450-router instance has 450 prefixes and
-  202,500 reachability instances instead of 20,250. The engine takes 153 ms (whole run 241 ms;
+  202,500 reachability instances instead of 20,250. The engine takes 146 ms (whole run 230 ms;
   100,366 rules; two levels). With 1,000 routers, all of them egresses, there are a million
-  instances and 500,234 updates: 841 ms (whole run 1.34 s; 497,325 rules; 474 MB).
+  instances and 500,234 updates: 892 ms (whole run 1.43 s; 497,325 rules; 474 MB).
 - **Other seeds.** The table has one instance per size (seed 0). With seeds 0 to 9 at 450 routers
-  (single runs) every run returns an order in two levels. The engine takes 21 ms to 30 ms for
-  reachability, 24 ms to 35 ms with the waypoints added and 6.0 ms to 13 ms for waypoint only; the
+  (single runs) every run returns an order in two levels. The engine takes 23 ms to 35 ms for
+  reachability, 29 ms to 37 ms with the waypoints added and 6.7 ms to 12 ms for waypoint only; the
   number of rules lies between 29,907 and 34,247 (334 to 1,708 for waypoint only).
 
 The paper reports for this experiment that its implementation "can derive one safe order of applying
@@ -197,21 +201,21 @@ Where the time of a whole run goes:
 
 | Phase | 101,653 updates | 500,234 updates |
 |---|---|---|
-| Read and parse the JSON instance | 44 ms | 215 ms |
-| Build the model: names to ids, validation | 22 ms | 177 ms |
-| Engine: slice, build the route multiplexing graph | 4.1 ms | 34 ms |
-| Engine: symbolic execution and covers (4 threads) | 7.3 ms | 25 ms |
-| Engine: merge and normalize the rules | 9.0 ms | 55 ms |
+| Read and parse the JSON instance | 46 ms | 227 ms |
+| Build the model: names to ids, validation | 24 ms | 165 ms |
+| Engine: slice, build the route multiplexing graph | 4.3 ms | 30 ms |
+| Engine: symbolic execution and covers (4 threads) | 6.5 ms | 24 ms |
+| Engine: merge and normalize the rules | 9.2 ms | 55 ms |
 | Engine: levels and the final check | 2.7 ms | 16 ms |
-| Write the order | 3.4 ms | 19 ms |
-| Whole process | 98 ms | 553 ms |
-| Peak memory | 94 MB | 375 MB |
+| Write the order | 3.9 ms | 21 ms |
+| Whole process | 102 ms | 551 ms |
+| Peak memory | 92 MB | 378 MB |
 | Instance file | 11.5 MB | 56.8 MB |
 
 At this size the symbolic execution is no longer the largest part: reading the instance and building
 the model from it is 68% to 71% of a run. The symbolic phase is also the only one that runs in
-parallel. In a separate set of runs at 500,234 updates it takes 85 ms, 53 ms and 26 ms on 1, 2 and 4
-threads, and the engine as a whole 185 ms, 150 ms and 123 ms.
+parallel. In a separate set of runs at 500,234 updates it takes 66 ms, 34 ms and 20 ms on 1, 2 and 4
+threads, and the engine as a whole 178 ms, 139 ms and 120 ms.
 
 ### The waypoint property, in two readings
 
@@ -228,33 +232,35 @@ With the reachability properties present, the default reading needed no IGP anal
 measured here (the eight sizes above and the ten seeds). The rules of the reachability properties
 already exclude every state in which a router selects the backup egress, a waypoint can only be
 violated in such a state, and the engine sees that from the route selection alone (see "What the
-main techniques bought"). What the waypoints add to the engine time in the scaling table (150 ms
-against 130 ms at 1,000 routers) is the route selection for that prefix and this check. That is a
+main techniques bought"). What the waypoints add to the engine time in the scaling table (147 ms
+against 121 ms at 1,000 routers) is the route selection for that prefix and this check. That is a
 property of these instances, not a guarantee: a waypoint rule that nothing covers is computed
 exactly in a second round.
 
 Without the reachability properties (`--waypoints-only`) nothing covers the waypoint rules, and on
 `fm2msrr` the stringent form of the default reading's rules is cyclic at six of the eight sizes; at
-the other two the exact analysis exceeds the node budget first. The table shows the level-based
-synthesis alone (`--no-fallback`):
+the other two the exact analysis exceeds the node budget first. Where the rules are cyclic, the
+fallback finds an order:
 
-| Routers | Updates | Default reading, `--no-fallback` | `--egress-waypoints` |
-|---|---|---|---|
-| 100 | 5,106 | cyclic rules (exit 4) after 16 ms | 1.5 ms; 108 rules |
-| 142 | 10,243 | cyclic rules after 97 ms | 2.2 ms; 644 rules |
-| 200 | 20,226 | cyclic rules after 94 ms | 2.0 ms; 147 rules |
-| 320 | 51,521 | cyclic rules after 557 ms | 4.1 ms; 289 rules |
-| 450 | 101,653 | cyclic rules after 14.2 s | 6.3 ms; 718 rules |
-| 640 | 205,236 | over the node budget (exit 1) after 15.6 s | 13 ms; 550 rules |
-| 775 | 300,739 | over the node budget after 30.1 s | 22 ms; 1,288 rules |
-| 1,000 | 500,234 | cyclic rules after 5.32 s | 37 ms; 750 rules |
+| Routers | Updates | Default reading, level-based synthesis alone (`--no-fallback`) | Default reading, with the fallback | `--egress-waypoints` |
+|---|---|---|---|---|
+| 100 | 5,106 | cyclic rules (exit 4) after 15 ms | 16 ms; 2,258 rules; 10 levels | 0.9 ms; 108 rules |
+| 142 | 10,243 | cyclic rules after 58 ms | 71 ms; 3,988 rules; 8 levels | 2.0 ms; 644 rules |
+| 200 | 20,226 | cyclic rules after 48 ms | 60 ms; 1,161 rules; 7 levels | 1.6 ms; 147 rules |
+| 320 | 51,521 | cyclic rules after 167 ms | 156 ms; 3,349 rules; 8 levels | 4.4 ms; 289 rules |
+| 450 | 101,653 | cyclic rules after 2.50 s | 2.48 s; 7,046 rules; 12 levels | 6.5 ms; 718 rules |
+| 640 | 205,236 | over the node budget (exit 1) after 16.7 s | over the node budget after 17.0 s | 13 ms; 550 rules |
+| 775 | 300,739 | over the node budget after 15.6 s | over the node budget after 15.6 s | 22 ms; 1,288 rules |
+| 1,000 | 500,234 | cyclic rules after 1.84 s | 1.99 s; 18,992 rules; 12 levels | 38 ms; 750 rules |
 
-Both columns are engine times; the default reading's are single runs. A run that ends with exit code
-4 names one cycle of the stringent rules; at 450 routers, for example, two rules for the same
-waypoint that each put a weight update of one before a weight update of the other. The failure is
-specific to weight changes: `fm2mcrr`, the same migration without them, gives an order under both
-readings (at 450 routers 15 ms and 690 rules under the default reading, 6.3 ms and 718 rules under
-the egress reading; at 1,000 routers 44 ms and 742 rules, 37 ms and 750 rules).
+All columns are engine times; the default reading's are single runs, so its two columns differ by
+noise more than by the fallback, which takes 1.3 ms to 36 ms here and settles every one of these
+inputs in its second step, without a search. A run that ends with exit code 4 names one cycle of
+the stringent rules; at 450 routers, for example, two rules for the same waypoint that each put a
+weight update of one before a weight update of the other. The cycles are specific to weight
+changes: `fm2mcrr`, the same migration without them, gives an order in two levels under both
+readings (at 450 routers 17 ms and 690 rules under the default reading, 7.4 ms and 718 rules under
+the egress reading; at 1,000 routers 53 ms and 742 rules, 42 ms and 750 rules).
 
 ### Every BGP scenario at 100,000 updates
 
@@ -262,13 +268,13 @@ the egress reading; at 1,000 routers 44 ms and 742 rules, 37 ms and 750 rules).
 
 | Scenario | Updates | Rules | Levels | Engine | Whole run | Peak memory |
 |---|---|---|---|---|---|---|
-| `fm2scrr` | 101,025 | 19,170 | 2 | 11 ms | 89 ms | 92 MB |
-| `scrr2fm` | 101,025 | 19,170 | 2 | 11 ms | 67 ms | 77 MB |
-| `fm2mcrr` | 100,794 | 34,225 | 2 | 22 ms | 96 ms | 93 MB |
-| `mcrr2fm` | 100,794 | 34,225 | 2 | 21 ms | 77 ms | 94 MB |
-| `fm2msrr` | 101,653 | 34,225 | 2 | 22 ms | 96 ms | 95 MB |
-| `acquisition` | 72,042 | 15,009 | 2 | 48 ms | 107 ms | 102 MB |
-| `split` | 72,042 | 15,009 | 2 | 46 ms | 95 ms | 98 MB |
+| `fm2scrr` | 101,025 | 19,170 | 2 | 14 ms | 106 ms | 92 MB |
+| `scrr2fm` | 101,025 | 19,170 | 2 | 13 ms | 78 ms | 84 MB |
+| `fm2mcrr` | 100,794 | 34,225 | 2 | 23 ms | 127 ms | 92 MB |
+| `mcrr2fm` | 100,794 | 34,225 | 2 | 24 ms | 86 ms | 98 MB |
+| `fm2msrr` | 101,653 | 34,225 | 2 | 23 ms | 107 ms | 92 MB |
+| `acquisition` | 72,042 | 15,009 | 2 | 47 ms | 115 ms | 98 MB |
+| `split` | 72,042 | 15,009 | 2 | 46 ms | 96 ms | 96 MB |
 
 ### Small topologies, all nine scenarios
 
@@ -276,41 +282,124 @@ the egress reading; at 1,000 routers 44 ms and 742 rules, 37 ms and 750 rules).
 
 | Scenario | `abilene` | `ring:12` | `grid:5x5` | `ba:50:2` | `ba:100:3` |
 |---|---|---|---|---|---|
-| `fm2scrr` | 55 updates; 9 rules; 1.4 ms | 66 updates; 19 rules; 1.4 ms | 300 updates; 45 rules; 1.0 ms | 1,225 updates; 230 rules; 1.3 ms | 4,950 updates; 846 rules; 1.6 ms |
-| `scrr2fm` | 55 updates; 9 rules; 1.0 ms | 66 updates; 19 rules; 1.7 ms | 300 updates; 45 rules; 1.2 ms | 1,225 updates; 230 rules; 0.9 ms | 4,950 updates; 846 rules; 2.3 ms |
-| `fm2mcrr` | 54 updates; 13 rules; 1.5 ms | 65 updates; 29 rules; 1.6 ms | 299 updates; 66 rules; 1.3 ms | 1,224 updates; 332 rules; 1.4 ms | 4,940 updates; 1,412 rules; 2.6 ms |
-| `mcrr2fm` | 54 updates; 13 rules; 0.9 ms | 65 updates; 29 rules; 1.6 ms | 299 updates; 66 rules; 1.5 ms | 1,224 updates; 332 rules; 1.7 ms | 4,940 updates; 1,412 rules; 2.8 ms |
-| `fm2msrr` | 59 updates; 13 rules; 0.9 ms | 67 updates; 29 rules; 1.7 ms | 304 updates; 66 rules; 1.2 ms | 1,254 updates; 332 rules; 1.8 ms | 5,106 updates; 1,412 rules; 2.4 ms |
-| `double-igp` | 14 updates; 0 rules; 1.1 ms | 12 updates; 142 rules; 2.8 ms | 40 updates; 201 rules; 6.4 ms | 97 updates; 3 rules; 0.9 ms | 294 updates; 9 rules; 1.9 ms |
-| `halve-igp` | 14 updates; 0 rules; 0.7 ms | 12 updates; 142 rules; 2.4 ms | 40 updates; 201 rules; 6.6 ms | 97 updates; 3 rules; 0.8 ms | 294 updates; 9 rules; 2.4 ms |
-| `acquisition` | 35 updates; 16 rules; 1.3 ms | 38 updates; 19 rules; 1.0 ms | 170 updates; 50 rules; 1.2 ms | 758 updates; 175 rules; 2.2 ms | 3,684 updates; 715 rules; 4.4 ms |
-| `split` | 35 updates; 16 rules; 1.5 ms | 38 updates; 19 rules; 1.2 ms | 170 updates; 50 rules; 1.3 ms | 758 updates; 175 rules; 1.8 ms | 3,684 updates; 715 rules; 3.4 ms |
+| `fm2scrr` | 55 updates; 9 rules; 1.8 ms | 66 updates; 19 rules; 1.2 ms | 300 updates; 45 rules; 1.2 ms | 1,225 updates; 230 rules; 1.6 ms | 4,950 updates; 846 rules; 2.6 ms |
+| `scrr2fm` | 55 updates; 9 rules; 1.7 ms | 66 updates; 19 rules; 1.4 ms | 300 updates; 45 rules; 1.4 ms | 1,225 updates; 230 rules; 1.2 ms | 4,950 updates; 846 rules; 3.8 ms |
+| `fm2mcrr` | 54 updates; 13 rules; 1.4 ms | 65 updates; 29 rules; 1.5 ms | 299 updates; 66 rules; 1.1 ms | 1,224 updates; 332 rules; 2.3 ms | 4,940 updates; 1,412 rules; 2.8 ms |
+| `mcrr2fm` | 54 updates; 13 rules; 1.2 ms | 65 updates; 29 rules; 1.8 ms | 299 updates; 66 rules; 1.8 ms | 1,224 updates; 332 rules; 2.2 ms | 4,940 updates; 1,412 rules; 2.1 ms |
+| `fm2msrr` | 59 updates; 13 rules; 1.6 ms | 67 updates; 29 rules; 1.5 ms | 304 updates; 66 rules; 1.2 ms | 1,254 updates; 332 rules; 1.8 ms | 5,106 updates; 1,412 rules; 2.5 ms |
+| `double-igp` | 14 updates; 0 rules; 0.8 ms | 12 updates; 142 rules; 3.1 ms | 40 updates; 201 rules; 9.8 ms | 97 updates; 3 rules; 2.0 ms | 294 updates; 9 rules; 1.8 ms |
+| `halve-igp` | 14 updates; 0 rules; 1.2 ms | 12 updates; 142 rules; 4.0 ms | 40 updates; 201 rules; 6.0 ms | 97 updates; 3 rules; 1.6 ms | 294 updates; 9 rules; 1.9 ms |
+| `acquisition` | 35 updates; 16 rules; 1.5 ms | 38 updates; 19 rules; 1.6 ms | 170 updates; 50 rules; 1.0 ms | 758 updates; 175 rules; 2.3 ms | 3,684 updates; 715 rules; 4.7 ms |
+| `split` | 35 updates; 16 rules; 0.8 ms | 38 updates; 19 rules; 1.3 ms | 170 updates; 50 rules; 0.9 ms | 758 updates; 175 rules; 2.1 ms | 3,684 updates; 715 rules; 3.4 ms |
 
-With seed 1 (`SEED=1 scripts/sweep.sh`) the BGP rows look the same (0.9 ms to 3.8 ms). Two IGP cells
-differ and are worth knowing: on `grid:5x5` both IGP scenarios have cyclic stringent rules (exit
-code 4 with `--no-fallback`), and on `ba:100:3` they take 12.5 s and 11.9 s (1,491 distance labels, a peak of 18.3
-million BDD nodes, 573 MB; 245 rules in 5 levels) where seed 0 takes 1.9 ms (287 labels, 3,805
-nodes, 9 rules in 2 levels). Each of these instances has a single waypoint flow.
+With seed 1 (`SEED=1 scripts/sweep.sh`) the BGP rows look the same (0.6 ms to 4.3 ms). Two IGP cells
+differ and are worth knowing. On `grid:5x5` both IGP scenarios have cyclic stringent rules, and the
+fallback finds the order (42 rules, 4 levels; exit code 4 with `--no-fallback`). On `ba:100:3` they
+take 0.39 s and 0.35 s (4,137 distance labels over all rounds, a peak of 962,341 BDD nodes, 78 MB;
+245 rules in 5 levels) where seed 0 takes 1.8 ms (490 labels, 1,185 nodes, 9 rules in 2 levels).
+Each of these instances has a single waypoint flow. With the code before the changes of the next
+section the first of the two runs on `ba:100:3` takes 14 s, with a peak of 18.3 million nodes.
 
 ### IGP scenarios
 
 Weight changes are where the symbolic execution works hardest: the guard of a distance label is a
-function of every weight on the path. `cargo run -p cursor-testkit --release --example igp_stress`
-doubles every link weight of a random sparse network (a spanning tree plus chords) or a grid and
-asks for five waypoint flows. One thread, weights drawn from 1 to 100, default budgets (the example
-is a separate binary and uses the system allocator; it stresses the analysis and runs the
-level-based synthesis only, without the fallback):
+function of every weight on the path, and the rules of one waypoint flow can number hundreds of
+thousands.
 
-| Network | Updates | Outcome | Time | Labels | Peak BDD nodes | Cubes |
-|---|---|---|---|---|---|---|
-| grid, 6 by 6 | 60 | cyclic stringent rules | 32 ms | 3,140 | 95,141 | 694 |
-| grid, 8 by 8 | 112 | over the node budget | 69 s | | | |
-| grid, 10 by 10 | 180 | over the node budget | 77 s | | | |
-| grid, 16 by 16 | 480 | over the node budget | 67 s | | | |
-| sparse, 200 routers, 20 chords | 219 | cyclic stringent rules | 0.22 s | 2,156 | 750,719 | 2,018 |
-| sparse, 1,000 routers, 100 chords | 1,099 | an order in 3 levels | 1.8 s | 15,925 | 2,594,295 | 2,105 |
-| sparse, 5,000 routers, 500 chords | 5,499 | over the node budget | 43 s | | | |
-| sparse, 5,000 routers, 50 chords | 5,049 | an order in 2 levels | 9.5 ms | 5,863 | 15,854 | 1 |
+**Generated inputs.** `scripts/igp.sh` runs `double-igp` and `halve-igp` on two power-law
+topologies with 1 to 50 waypoint flows and counts the inputs that are decided (an order, or the
+proof that no safe order exists) within 60 s and the default budgets, on 4 threads. "Before" is the
+code before the four techniques below (`CURSOR=<that binary> scripts/igp.sh`). A time is the sum
+over the inputs that both builds decide:
+
+| Topology | Scenario | Flows | Inputs | Decided before | Decided now | Time before | Time now |
+|---|---|---|---|---|---|---|---|
+| `ba:50:2` | `double-igp` | 10 | 10 | 10 | 10 | 9.6 s | 1.2 s |
+| | | 20 | 10 | 10 | 10 | 11.5 s | 1.3 s |
+| | | 50 | 10 | 10 | 10 | 36.2 s | 4.8 s |
+| | `halve-igp` | 10 | 5 | 5 | 5 | 7.4 s | 0.5 s |
+| | | 20 | 5 | 5 | 5 | 8.1 s | 0.6 s |
+| | | 50 | 5 | 5 | 5 | 21.2 s | 2.0 s |
+| `ba:100:3` | `double-igp` | 1 | 10 | 8 | 9 | 16.4 s | 1.2 s |
+| | | 5 | 10 | 4 | 6 | 79.5 s | 1.1 s |
+| | | 10 | 10 | 3 | 4 | 45.4 s | 2.8 s |
+| | | 20 | 10 | 0 | 2 | | |
+| | `halve-igp` | 5 | 5 | 3 | 4 | 70.8 s | 1.0 s |
+| | | 20 | 5 | 0 | 1 | | |
+
+On `ba:50:2` both builds decide all 45 inputs, in 10.4 s instead of 94.0 s in total. On `ba:100:3`
+26 of the 50 inputs are decided instead of 18: the 18 that both decide take 6.2 s instead of 212 s,
+and the 8 new ones take 2.2 s to 37 s each. No input that was decided before is undecided now. Six
+inputs of less than 0.1 s take longer than before, by at most 14 ms. Of the 71 decided inputs 65 get
+an order and 6 the proof that there is none. Before, 5 of the undecided inputs exceeded the node
+budget and 27 ran into the time limit.
+
+The other 24 inputs on `ba:100:3`, each run again with a limit of 300 s:
+
+| Outcome with the default budgets | Inputs |
+|---|---|
+| The violation of one flow has more than 100,000 cubes (`--max-cubes`) | 12: 8 within 49 s, 4 after 90 s to 102 s |
+| A run exceeds the node budget (`--max-nodes`) | 12, after 25 s to 117 s |
+
+With `--max-cubes 1000000` four of the first twelve complete (4.3 s to 17 s; 222,661 to 288,236
+rules in 12 to 28 levels), six have a violation with more than a million cubes, and two then exceed
+the node budget. What is left undecided is limited by the size of its answer, the rules of a single
+flow, more than by the analysis (see Limits).
+
+The four techniques, each with its switch:
+
+- **Boundary order** (`--igp-order first-use` switches it off). A run towards given sources
+  allocates the variables of the updates it can meet before it starts, in the order of a sweep
+  across the corridor from the destination.
+- **Refinement of the update set** (`--no-igp-refine`). A run first gives no update a variable:
+  every link that an update changes is fixed at its smallest weight. The updates on the links that
+  the forwarding paths of its sources use then get variables and the run is repeated, until the
+  paths of a round use no fixed link. The result of that round is exact.
+- **Weight order of the extraction** (`--cover-order same`). The cover of a violation is extracted
+  in a manager of its own. A violation of at least 1,024 nodes is first rebuilt in the order of
+  decreasing variable weight, and the rebuild is used when it stays small.
+- **Truth-table covers** (`--no-small-covers`). The cover of a violation over at most six updates
+  is computed on a 64-bit truth table. This one is for the BGP scenarios, where the violations are
+  that small ("What the main techniques bought").
+
+The whole run and the largest BDD manager of a task, with one of the first three switched off
+(`double-igp` on `ba:100:3`, single runs in one session):
+
+| Flows, seed | Default | `--igp-order first-use` | `--no-igp-refine` | `--cover-order same` |
+|---|---|---|---|---|
+| 1, seed 1 | 0.34 s; 0.96 million nodes | 15.7 s; 16.2 million | 1.00 s; 2.5 million | 0.45 s; 0.96 million |
+| 5, seed 0 | 0.31 s; 0.34 million | 12.8 s; 13.8 million | 2.73 s; 5.0 million | 0.23 s; 0.30 million |
+| 5, seed 4 | 16.5 s; 12.1 million | 88.7 s; 32.4 million | 24.5 s; 44.6 million | 25.7 s; 12.1 million |
+| 10, seed 0 | 2.36 s; 2.8 million | 12.3 s; 13.8 million | 2.36 s; 5.0 million | 4.85 s; 2.8 million |
+| 20, seed 0 | 2.91 s; 2.8 million | 48.9 s; 61.5 million | 2.06 s; 2.7 million | 5.89 s; 2.8 million |
+
+The boundary order is the largest gain on each of these inputs. The other two are not gains
+everywhere: the rounds of a refined run cost time when the final update set is most of the corridor
+anyway (20 flows, seed 0), and a rebuild that turns out not to be needed costs a little (5 flows,
+seed 0). A peak can lie above the budget of 33.5 million nodes because the budget counts live
+nodes: a manager is collected when it reaches the budget, and no manager grows past twice the
+budget.
+
+**Stress test.** `cargo run -p cursor-testkit --release --example igp_stress` doubles every link
+weight of a random sparse network (a spanning tree plus chords) or a grid and asks for five
+waypoint flows. One thread, weights drawn from 1 to 100, default budgets (the example is a separate
+binary and uses the system allocator; it runs the level-based synthesis only, without the
+fallback). The last column is the code before the four techniques, in the same session:
+
+| Network | Updates | Outcome | Time | Labels | Peak BDD nodes | Cubes | Before |
+|---|---|---|---|---|---|---|---|
+| grid, 6 by 6 | 60 | cyclic stringent rules | 31 ms | 6,465 | 58,231 | 694 | 33 ms; peak 95,141 |
+| grid, 8 by 8 | 112 | over the node budget | 60 s | | | | over the node budget after 85 s |
+| grid, 10 by 10 | 180 | one violation has more than 100,000 cubes | 7.6 s | | | | over the node budget after 98 s |
+| grid, 16 by 16 | 480 | over the node budget | 156 s | | | | over the node budget after 84 s |
+| sparse, 200 routers, 20 chords | 219 | cyclic stringent rules | 70 ms | 3,653 | 230,303 | 2,018 | 0.34 s; peak 750,719 |
+| sparse, 1,000 routers, 100 chords | 1,099 | an order in 3 levels | 0.26 s | 24,043 | 401,872 | 2,105 | 2.27 s; peak 2,594,295 |
+| sparse, 5,000 routers, 500 chords | 5,499 | over the node budget | 35 s | | | | over the node budget after 57 s |
+| sparse, 5,000 routers, 50 chords | 5,049 | an order in 2 levels | 5.9 ms | 3,642 | 2,173 | 1 | 13 ms; peak 15,854 |
+
+Labels are counted over all rounds of a refined run. A run that ends over the node budget can take
+longer to say so than before (the 16 by 16 grid: 156 s against 84 s), because the rounds before the
+failing one are run first.
 
 ### The fallback on the A-B rules
 
@@ -346,23 +435,31 @@ otherwise the code before the change.
 | IGP runs restricted by the block-cut tree | `igp_stress`, sparse, 200 routers, 20 chords | 8.3 s; 54,423 labels | 0.22 s; 2,156 labels |
 | | sparse, 1,000 routers, 100 chords | over the node budget after 85 s | 1.8 s; 15,925 labels |
 | | sparse, 5,000 routers, 50 chords | 25.8 s; 1,154,129 labels | 9.5 ms; 5,863 labels |
-| Skipping covered waypoint instances (`--no-skip-covered` switches it off) | `fm2msrr --primary-prefix`, 200 routers | 85 ms; 2,831 labels; peak 311,011 nodes | 7.8 ms; no labels; peak 3,013 nodes |
-| | 300 routers | over the node budget after 66.2 s; 80.5 s with `--max-nodes 134217728` (5,856 labels; peak 57.4 million nodes) | 16 ms; no labels; peak 7,062 nodes |
-| | 450 routers | 15.0 s; 6,483 labels; peak 15,895,806 nodes | 34 ms; no labels; peak 6,903 nodes |
-| mimalloc as the allocator of the `cursor` binary (whole run; peak memory) | `fm2msrr`, 450 routers, 101,653 updates | 166 ms; 70 MB | 97 ms; 94 MB |
-|  | `fm2msrr`, 1,000 routers, 500,234 updates | 813 ms; 349 MB | 532 ms; 376 MB |
-|  | `acquisition`, 450 routers | 177 ms; 69 MB | 107 ms; 102 MB |
-|  | `double-igp`, `ba:100:3`, seed 1 | 14.7 s; 358 MB | 12.1 s; 575 MB |
-|  | `fm2msrr --primary-prefix`, 450 routers, `--no-skip-covered` | 20.0 s; 445 MB | 16.1 s; 528 MB |
+| Skipping covered waypoint instances (`--no-skip-covered` switches it off) | `fm2msrr --primary-prefix`, 200 routers | 62 ms; 2,831 labels; peak 173,957 nodes | 9.2 ms; no labels; peak 1,894 nodes |
+| | 300 routers | 16.8 s; 5,856 labels; peak 16.5 million nodes | 21 ms; no labels; peak 4,937 nodes |
+| | 450 routers | 3.82 s; 6,483 labels; peak 5.6 million nodes | 30 ms; no labels; peak 5,043 nodes |
+| Variables of an IGP run allocated before it starts (`--igp-order first-use`) | `double-igp`, `ba:100:3`, 5 flows, seed 0 | 12.8 s; peak 13.8 million nodes | 0.31 s; peak 0.34 million nodes |
+| Update set of an IGP run refined round by round (`--no-igp-refine`) | the same input | 2.73 s; peak 5.0 million nodes | 0.31 s; peak 0.34 million nodes |
+| Cover extraction in the weight order (`--cover-order same`) | `double-igp`, `ba:100:3`, 20 flows, seed 0 | 5.89 s | 2.91 s |
+| Covers of small violations on truth tables (`--no-small-covers`): symbolic phase; engine | `fm2msrr`, 1,000 routers, one thread | 137 ms; 240 ms | 70 ms; 178 ms |
+| | the same, 4 threads | 38 ms; 142 ms | 22 ms; 119 ms |
+| | `fm2msrr --egresses 1000`, 4 threads | 360 ms; 1.03 s | 190 ms; 833 ms |
+| mimalloc as the allocator of the `cursor` binary (whole run; peak memory) | `fm2msrr`, 450 routers, 101,653 updates | 181 ms; 70 MB | 101 ms; 94 MB |
+|  | `fm2msrr`, 1,000 routers, 500,234 updates | 843 ms; 349 MB | 588 ms; 376 MB |
+|  | `acquisition`, 450 routers | 169 ms; 54 MB | 116 ms; 98 MB |
+|  | `double-igp`, `ba:100:3`, seed 1 | 459 ms; 31 MB | 344 ms; 78 MB |
+|  | `fm2msrr --primary-prefix`, 450 routers, `--no-skip-covered` | 3.61 s; 211 MB | 3.17 s; 280 MB |
 | Lookup tables with a fast hash, sized once, when the model is built | `fm2msrr`, 1,000 routers: building the model (mimalloc on both sides) | 323 ms | 160 ms |
 
-The rows on the variable order and the visiting order were measured when each change was made. The
-"without" side of the block-cut rows comes from a build of the code before that change, and that of
-the lookup-table row from a build with the standard library's tables. Everything else is the final
-code. The first three allocator rows and the lookup-table row are the best of five runs; every other
-row is a single run. The allocator rows are a set of runs of their own, so their times differ by a
-few percent from the tables above. The orders with and without skipping are both safe; the rule sets
-can differ, because a skipped instance contributes no rules of its own.
+The rows on the variable order, the visiting order, the block-cut tree and the lookup tables were
+measured when each change was made (the lookup-table row is the best of five runs, against a build
+with the standard library's tables). The block-cut rows therefore show the tool of that time on
+both sides; the stress table of "IGP scenarios" has today's numbers for the same inputs. Everything
+else is the final code, both sides of a row in the same pass: the truth-table rows and the
+allocator rows are the best of seven runs taken in turns, every other row is a single run. The
+table of "IGP scenarios" has four more inputs for the three IGP switches. The orders with and
+without skipping are both safe; the rule sets can differ, because a skipped instance contributes
+no rules of its own.
 
 ## Limits
 
@@ -385,33 +482,43 @@ can differ, because a skipped instance contributes no rules of its own.
     | `ba:30:2` | 18 | 13 | 10 | 5 |
     | `ba:50:2` | 14 | 13 | 11 | 9 |
 
-    This is why the generator draws one flow by default.
+    This is why the generator draws one flow by default. On every one of the other inputs, 408 of
+    the 960 of the two scenarios, the fallback finds an order.
   - Waypoints towards a prefix under the default reading, when link weights change and no other
     property covers them (section "The waypoint property, in two readings").
 - **Symbolic weights on grids and dense graphs.** A distance label exists for every distinct path
   cost, and its guard is a function of every weight on the paths. On sparse and hierarchical
   topologies the block-cut tree and the corridor keep this small. Inside one large biconnected
-  component they do not help: with five flows a 6 by 6 grid takes 32 ms, but 8 by 8, 10 by 10 and 16
-  by 16 grids exceed the default budget of 33.5 million BDD nodes after 67 s to 77 s, and so does a
-  sparse network of 5,000 routers with 500 chords (table "IGP scenarios"). Such a run ends with an
-  error that names the budget (`--max-nodes`), not with the machine out of memory. A single waypoint
-  flow on a 100-router power-law topology can already take more than ten seconds (seed 1 of the
-  sweep above).
+  component they do not help: with five flows a 6 by 6 grid takes 31 ms, but the 8 by 8 and the 16
+  by 16 grid exceed the default budget of 33.5 million BDD nodes after 60 s and 156 s, a sparse
+  network of 5,000 routers with 500 chords does after 35 s, and on the 10 by 10 grid one violation
+  has more than 100,000 cubes (table "IGP scenarios"). Such a run ends with an error that names the
+  budget (`--max-nodes`, `--max-cubes`), not with the machine out of memory.
+- **Waypoint flows whose rules are too many to list.** On a 100-router power-law topology 24 of 50
+  generated inputs with 1 to 20 flows are undecided with the default budgets, and each stops at a
+  single flow. For 12 the violation of that flow has more than 100,000 prime cubes, for 12 the
+  analysis exceeds the node budget (Results, "IGP scenarios"). Larger budgets settle few of them.
+  With ten times the cubes, four of the first twelve complete (222,661 to 288,236 rules). One of
+  the second twelve, run with three times the nodes, exceeds that budget as well, after 159 s, and
+  for its destination the answer is the obstacle: with four of its 155 updates fixed to one of
+  their sixteen values, the violation of that one case already has 7.19 million BDD nodes and
+  273,510 cubes (`docs/design.md`, section 7). A rule is one cube, so a method that lists the rules
+  is bound by their number.
 - **A prefix announced by many routers.** The violation of "some route to the prefix" is the
   conjunction of "no route from e" over the announcing routers e, and its cover, one A-B rule per
   cube, grows quickly with their number (`fm2msrr --shared-prefix`):
 
   | Routers | Announcing `shared` | Updates | Cubes without the prefix | Cubes with it | Rules | Engine | Peak memory |
   |---|---|---|---|---|---|---|---|
-  | 100 | 10 | 5,106 | 2,192 | 2,484 | 1,412 | 3.1 ms | 36 MB |
-  | 200 | 20 | 20,226 | 9,773 | 12,349 | 5,776 | 11 ms | 49 MB |
-  | 300 | 30 | 45,311 | 22,997 | 92,885 | 14,849 | 227 ms | 152 MB |
-  | 450 | 45 | 101,653 | 54,565 | stops: one violation has more than 100,000 cubes | | 1.68 s | 549 MB |
+  | 100 | 10 | 5,106 | 2,192 | 2,484 | 1,412 | 3.0 ms | 34 MB |
+  | 200 | 20 | 20,226 | 9,773 | 12,349 | 5,776 | 14 ms | 64 MB |
+  | 300 | 30 | 45,311 | 22,997 | 92,885 | 14,849 | 241 ms | 174 MB |
+  | 450 | 45 | 101,653 | 54,565 | stops: one violation has more than 100,000 cubes | | 2.06 s | 485 MB |
 
   At 100, 200 and 300 routers the rules, the levels and the order are identical with and without the
   prefix: every cube of `shared` is subsumed by a rule of one egress's own prefix. The extra cubes
   are pure cost. Raising the limit does not help at 450 routers: with `--max-cubes 100000000` the
-  process grew to about 13 GB and was killed by the kernel after 55.4 s. The default limit exists to
+  process grew to about 13 GB and was killed by the kernel after 76 s. The default limit exists to
   stop such a run early with a message.
 - **Hot potato under changing weights.** Choosing between equally preferred egress routers by IGP
   cost makes the selection a function of the weight variables on all candidate paths. The
@@ -420,10 +527,10 @@ can differ, because a skipped instance contributes no rules of its own.
 
   | Topology | Egress routers | Weight updates | Weights fixed (`fm2mcrr`) | Cross-cluster weights doubled (`fm2msrr`) |
   |---|---|---|---|---|
-  | `ba:30:2` | 3 | 19 | 2.4 ms; 90 labels; peak 1,239 nodes | 2.3 ms; 241 labels; peak 5,548 nodes |
-  | `ba:50:2` | 5 | 30 | 2.3 ms; 250 labels; peak 4,718 nodes | 4.3 ms; 619 labels; peak 16,566 nodes |
-  | `ba:70:2` | 7 | 55 | 4.6 ms; 490 labels; peak 15,344 nodes | 41 ms; 2,995 labels; peak 352,016 nodes |
-  | `ba:100:3` | 10 | 166 | 7.8 ms; 1,000 labels; peak 28,895 nodes | over the default budget of 33.5 million nodes after 9.34 s; with `--max-nodes 134217728`: 23.9 s, 14,093 labels, peak 83.0 million nodes |
+  | `ba:30:2` | 3 | 19 | 2.1 ms; 90 labels; peak 1,140 nodes | 2.6 ms; 241 labels; peak 5,457 nodes |
+  | `ba:50:2` | 5 | 30 | 3.9 ms; 250 labels; peak 4,489 nodes | 5.2 ms; 619 labels; peak 16,337 nodes |
+  | `ba:70:2` | 7 | 55 | 6.1 ms; 490 labels; peak 14,744 nodes | 50 ms; 2,995 labels; peak 351,410 nodes |
+  | `ba:100:3` | 10 | 166 | 6.9 ms; 1,000 labels; peak 28,078 nodes | over the default budget of 33.5 million nodes after 10.0 s; with `--max-nodes 134217728`: 28.4 s, 14,093 labels, peak 83.0 million nodes |
 
   The rules are those of the plain reachability property in every row; only the cost differs.
 
@@ -655,7 +762,7 @@ cargo run -p cursor-testkit --release --example walk -- fm2msrr ba:100:3
 |---|---|---|---|
 | all nine scenarios on `ba:100:3` (294 to 5,106 updates) | 32,851 | 30,080,070 | 0 |
 | `fm2msrr` on `ba:100:3` with `--primary-prefix`, with `--shared-prefix`, and with `--primary-prefix --waypoints-only --egress-waypoints`; `fm2mcrr` with `--primary-prefix --waypoints-only` | 20,262 | 12,372,025 | 0 |
-| `double-igp` and `halve-igp` on `ba:100:3` with seed 1 (the two slow instances of Results) | 590 | 590 | 0 |
+| `double-igp` and `halve-igp` on `ba:100:3` with seed 1 (245 rules in 5 levels) | 590 | 590 | 0 |
 | `fm2msrr` on `ba:200:3` with `--primary-prefix` (20,226 updates) | 20,227 | 88,654,941 | 0 |
 | control: `fm2msrr` on `ba:100:3` with the order walked backwards (`--reversed`) | 5,107 | 5,107,000 | 2,244,845 |
 

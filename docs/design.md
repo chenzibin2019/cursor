@@ -1017,7 +1017,8 @@ the destinations that still fail are over the node budget in a run. Three measur
 - *Splitting a run that is over the budget.* The four updates on top of the order were fixed to
   each of several of their 16 values, which gives smaller symbolic runs whose violations could be
   joined afterwards. For r52 of `--flows 5 --seed 6` (unsplit: over the budget after 106 s, in the
-  round with 155 updates) the four cases tried run in 1.2 s to 10 s with 1.3 to 6.4 million nodes,
+  round with 155 updates, and with `--max-nodes 100000000` over that budget too, after 159 s) the
+  four cases tried run in 1.2 s to 10 s with 1.3 to 6.4 million nodes,
   but the answer is the obstacle: in one case the violation has 7.19 million nodes and 273,510
   cubes, in two the dynamic program of the waypoint exceeds the budget after 45 s and 134 s, and
   only one is small (168,812 nodes, 128,693 cubes). For r78 of `--flows 5 --seed 7` two of three
