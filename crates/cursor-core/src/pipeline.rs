@@ -58,7 +58,7 @@ pub struct Options {
     /// Reads a waypoint instance towards a prefix whose waypoint announces a route of the
     /// prefix's class (in any configuration) as "the source selects the waypoint as egress":
     /// its violation is the set of states in which the source selects a route through another
-    /// egress ([`bgp::egress_waypoint`]), with no IGP analysis. That set contains the default
+    /// egress ([`bgp::egress_waypoint`]); no label DAG is read. That set contains the default
     /// violation (some shortest path to the selected egress misses the waypoint), so an order
     /// safe under this reading is safe under the default one; but an instance can be violated
     /// at a corner under this reading only, and is then reported unsafe like any other.

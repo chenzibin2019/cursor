@@ -63,7 +63,7 @@ pub struct SynthArgs {
     #[arg(long)]
     pub no_skip_covered: bool,
     /// Read a waypoint property towards a prefix that the waypoint router announces as "the
-    /// source selects the waypoint as egress", with no IGP analysis for these properties. This
+    /// source selects the waypoint as egress"; the path to the egress is then not examined. This
     /// is stronger than the default reading (the forwarding path to the selected egress
     /// traverses the waypoint): an order found with it is also safe under the default reading,
     /// but a property can be violated at an end (exit code 3) where the default reading is not.

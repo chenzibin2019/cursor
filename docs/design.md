@@ -739,7 +739,7 @@ A waypoint instance towards a prefix has the violation `OR over r of selected(r)
 (section 9). `selected(r)` depends on session and route updates and is cheap. `avoid_r` depends on
 the link weights and, when weights change, needs a label DAG under symbolic weights. In the
 scenario that showed the problem (`fm2msrr` with `primary_prefix`, 101,653 updates) computing it
-took 23 s and 15.9 million BDD nodes, and normalization then deleted every clause it had
+took 17 s and 15.9 million BDD nodes, and normalization then deleted every clause it had
 produced, because a reachability clause of another instance was a subset of each.
 
 `synthesize` therefore computes it only when it is needed (`Options::skip_covered`, on by
@@ -1032,6 +1032,12 @@ Test-only. Contains the one place where configuration states are enumerated.
   instance is read by egress, nothing is deferred, no IGP run happens and every rule mentions
   session updates only; each sequence found, under either reading, passes the concrete walk
   under both.
+- **Concrete walk of larger orders** (`examples/walk.rs`, run by hand, not by the test suite):
+  generates a scenario instance, runs `synthesize`, then builds each of the `n + 1`
+  configurations along the returned sequence concretely and checks every property instance in
+  it; `--reversed` walks the sequence backwards as a control. Each configuration is evaluated
+  from scratch, so this is for instances of some tens of thousands of updates. The README gives
+  the runs that were made.
 - **Example instances** (`cursor-cli/tests/cli.rs`): the tool is run on the three files in
   `examples/`. `fig1.json` gives three rules and the two levels above. `triangle.json` (three
   routers, each update doubles one weight, waypoint R3 to R1 via R2) gives the levels `[c]`,
