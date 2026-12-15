@@ -4,7 +4,7 @@
 //! ```text
 //! cargo run -p cursor-testkit --release --example igp_profile -- <scenario> <topology> \
 //!     [--flows F] [--seed S] [--max-nodes N] [--no-ecmp] [--order first-use|boundary] \
-//!     [--only ROUTER] [--no-refine]
+//!     [--only ROUTER] [--no-refine] [--cover-order same|weight]
 //! ```
 //!
 //! Generates the instance as `cursor gen` does and runs, for every destination router of a
@@ -23,7 +23,11 @@
 //! source, time of the property's dynamic program, nodes and support of the violation, time of
 //! the cover (`Ctx::emit_clauses` into a fresh clause database, in the context's cover manager),
 //! its cubes and literals, the cover manager's collections during the extraction, nodes in the
-//! main manager. The last line sums the times; "over the node limit" counts the destinations
+//! main manager, and what the variable order of the extraction was (`Ctx::set_cover_order`,
+//! default `weight`): `order same` (the run's order), `order weight (rebuilt N)` when the
+//! violation was rebuilt in the weight order, with N nodes, and extracted there, `order same
+//! (rebuilt N)` when the rebuild (`-` if it gave up) was not used; then the rebuild's time and
+//! the extraction's (the cover time minus the rebuild). The last line sums the times; "over the node limit" counts the destinations
 //! whose run, a property or a cover exceeded `--max-nodes`; the largest peak is over both
 //! managers.
 
@@ -34,14 +38,15 @@ use std::time::Instant;
 use cursor_core::fwd::{multipath_violation, waypoint_violation, FwdScratch};
 use cursor_core::igp::{self, Graph, IgpOptions, IgpScratch, LabelDag, VarOrder};
 use cursor_core::rules::ClauseDb;
-use cursor_core::sym::{CoverError, Ctx};
+use cursor_core::sym::{CoverError, CoverOrder, CoverReport, Ctx};
 use cursor_model::{Network, Property, PropertyKind, Target};
 use cursor_scenarios::{generate, topology, Params, Scenario};
 
 fn usage() -> ExitCode {
     eprintln!(
         "usage: igp_profile <scenario> <topology> [--flows F] [--seed S] [--max-nodes N] \
-         [--no-ecmp] [--order first-use|boundary] [--only ROUTER] [--no-refine]"
+         [--no-ecmp] [--order first-use|boundary] [--only ROUTER] [--no-refine] \
+         [--cover-order same|weight]"
     );
     ExitCode::from(2)
 }
@@ -56,6 +61,7 @@ struct Args {
     order: VarOrder,
     only: Option<String>,
     refine: bool,
+    cover_order: CoverOrder,
 }
 
 fn parse(args: &[String]) -> Option<Args> {
@@ -71,6 +77,7 @@ fn parse(args: &[String]) -> Option<Args> {
         order: VarOrder::default(),
         only: None,
         refine: true,
+        cover_order: CoverOrder::default(),
     };
     let mut it = rest.iter();
     while let Some(flag) = it.next() {
@@ -81,6 +88,13 @@ fn parse(args: &[String]) -> Option<Args> {
             "--seed" => a.params.seed = it.next()?.parse().ok()?,
             "--max-nodes" => a.max_nodes = it.next()?.parse().ok()?,
             "--only" => a.only = Some(it.next()?.clone()),
+            "--cover-order" => {
+                a.cover_order = match it.next()?.as_str() {
+                    "same" => CoverOrder::Same,
+                    "weight" => CoverOrder::Weight,
+                    _ => return None,
+                }
+            }
             "--order" => {
                 a.order = match it.next()?.as_str() {
                     "first-use" => VarOrder::FirstUse,
@@ -92,6 +106,16 @@ fn parse(args: &[String]) -> Option<Args> {
         }
     }
     Some(a)
+}
+
+fn order_used(r: &CoverReport) -> String {
+    match (r.used, r.rebuilt, r.rebuilt_nodes) {
+        (true, _, Some(n)) => format!("order weight (rebuilt {n})"),
+        (true, _, None) => "order weight".to_string(),
+        (false, true, Some(n)) => format!("order same (rebuilt {n})"),
+        (false, true, None) => "order same (rebuilt -)".to_string(),
+        (false, false, _) => "order same".to_string(),
+    }
 }
 
 fn describe(net: &Network, p: &Property) -> String {
@@ -164,6 +188,7 @@ fn main() -> ExitCode {
         dests += 1;
         let mut ctx = Ctx::new(nu);
         ctx.set_node_budget(args.max_nodes);
+        ctx.set_cover_order(args.cover_order);
         let mut targets: Vec<u32> = props.iter().map(|&(_, p)| p.src).collect();
         targets.sort_unstable();
         targets.dedup();
@@ -254,7 +279,14 @@ fn main() -> ExitCode {
             let cover_s = t.elapsed().as_secs_f64();
             sum_cover += cover_s;
             peak_all = peak_all.max(ctx.cover_stats().peak_nodes);
-            print!(", violation {nodes} nodes over {support} variables, cover {cover_s:.3} s");
+            let rep = ctx.last_cover();
+            let rebuild_s = rep.rebuild_time.as_secs_f64();
+            print!(
+                ", violation {nodes} nodes over {support} variables, cover {cover_s:.3} s, {}, \
+                 rebuild {rebuild_s:.3} s, extraction {:.3} s",
+                order_used(&rep),
+                cover_s - rebuild_s
+            );
             match r {
                 Ok(cubes) => println!(
                     ", {} cubes, {} literals, {} collections, manager {} nodes",

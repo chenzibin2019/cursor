@@ -241,6 +241,152 @@ impl Default for CoverGc {
     }
 }
 
+/// Reusable buffers of [`Manager::var_weights`] and [`Manager::import_ordered`]. Their sizes
+/// follow the functions passed, not the managers: a few words per node of the function.
+#[derive(Clone, Debug, Default)]
+pub struct OrderScratch {
+    /// Open-addressing set of node indices (0: empty slot), a power-of-two length.
+    keys: Vec<u32>,
+    /// Per slot of `keys`: the position of that node in `order`.
+    vals: Vec<u32>,
+    /// The inner nodes of the function, ascending by index (children first).
+    order: Vec<u32>,
+    /// Depth-first stack of the collection.
+    stack: Vec<u32>,
+    /// Per position: fractions of ones and of zeros of the regular node.
+    dens: Vec<(f64, f64)>,
+    /// Per position: probability that a random path from the root passes the node.
+    reach: Vec<f64>,
+    /// Per variable up to the top one: the weight being summed.
+    acc: Vec<f64>,
+    /// Per position: the image of the regular node in the destination manager.
+    images: Vec<Bdd>,
+    /// Lossy direct-mapped memo of the rebuild: `[level, then, else, result]`, level 0 empty.
+    memo: Vec<[u32; 4]>,
+}
+
+/// Smallest and largest number of entries of the rebuild memo of [`Manager::import_ordered`].
+const MEMO_MIN: usize = 1 << 10;
+const MEMO_MAX: usize = 1 << 22;
+
+impl OrderScratch {
+    /// Empty buffers.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Position of node `idx` (an inner node of the collected function).
+    #[inline]
+    fn pos(&self, idx: u32) -> usize {
+        let mask = self.keys.len() - 1;
+        let mut i = (u64::from(idx).wrapping_mul(K_MIX) >> 32) as usize;
+        loop {
+            i &= mask;
+            if self.keys[i] == idx {
+                return self.vals[i] as usize;
+            }
+            debug_assert!(self.keys[i] != 0, "node not collected");
+            i += 1;
+        }
+    }
+
+    /// Inserts `idx`; true if it was absent. Keeps the load at most one half.
+    #[inline]
+    fn insert(&mut self, idx: u32) -> bool {
+        if 2 * (self.order.len() + 1) > self.keys.len() {
+            self.grow();
+        }
+        let mask = self.keys.len() - 1;
+        let mut i = (u64::from(idx).wrapping_mul(K_MIX) >> 32) as usize;
+        loop {
+            i &= mask;
+            match self.keys[i] {
+                0 => {
+                    self.keys[i] = idx;
+                    return true;
+                }
+                k if k == idx => return false,
+                _ => i += 1,
+            }
+        }
+    }
+
+    #[cold]
+    fn grow(&mut self) {
+        let size = (self.keys.len() * 2).max(1 << 10);
+        self.keys.clear();
+        self.keys.resize(size, 0);
+        let mask = size - 1;
+        for &idx in &self.order {
+            let mut i = (u64::from(idx).wrapping_mul(K_MIX) >> 32) as usize;
+            loop {
+                i &= mask;
+                if self.keys[i] == 0 {
+                    self.keys[i] = idx;
+                    break;
+                }
+                i += 1;
+            }
+        }
+    }
+
+    /// Collects the inner nodes of `f` in `src` into `order`, ascending, and sets their
+    /// positions. Deterministic: the result does not depend on the traversal.
+    fn collect(&mut self, src: &Manager, f: Bdd) {
+        self.order.clear();
+        self.stack.clear();
+        let size = self.keys.len().clamp(1 << 10, 1 << 12);
+        self.keys.clear();
+        self.keys.resize(size, 0);
+        if f.index() != 0 {
+            self.stack.push(f.index() as u32);
+        }
+        while let Some(i) = self.stack.pop() {
+            if !self.insert(i) {
+                continue;
+            }
+            self.order.push(i);
+            let n = src.nodes[i as usize];
+            for c in [n.lo.index(), n.hi.index()] {
+                if c != 0 {
+                    self.stack.push(c as u32);
+                }
+            }
+        }
+        // Children have smaller indices than their parents.
+        self.order.sort_unstable();
+        self.vals.clear();
+        self.vals.resize(self.keys.len(), 0);
+        let mask = self.keys.len() - 1;
+        for (p, &idx) in self.order.iter().enumerate() {
+            let mut i = (u64::from(idx).wrapping_mul(K_MIX) >> 32) as usize;
+            loop {
+                i &= mask;
+                if self.keys[i] == idx {
+                    self.vals[i] = p as u32;
+                    break;
+                }
+                i += 1;
+            }
+        }
+    }
+
+    /// Fractions `(ones, zeros)` of the child handle `c` of a collected node.
+    #[inline]
+    fn child_dens(&self, c: Bdd) -> (f64, f64) {
+        let (o, z) = if c.index() == 0 {
+            (1.0, 0.0)
+        } else {
+            self.dens[self.pos(c.index() as u32)]
+        };
+        if c.comp() == 1 {
+            (z, o)
+        } else {
+            (o, z)
+        }
+    }
+}
+
 /// Multipliers for the multiplicative hashes (odd 64-bit constants with well-mixed bits).
 const K_VAR: u64 = 0x9E37_79B9_7F4A_7C15;
 const K_MIX: u64 = 0xBF58_476D_1CE4_E5B9;
@@ -1018,6 +1164,205 @@ impl Manager {
             map.insert(i, r);
         }
         translate(&map, f)
+    }
+
+    /// For every variable `x` in the support of `f`, its *weight*
+    ///
+    /// ```text
+    /// weight_f(x) = sum over the nodes v of f labelled x of reach(v) * |dens(hi(v)) - dens(lo(v))|
+    /// ```
+    ///
+    /// where `dens(g)` is the fraction of all assignments that satisfy `g` and `reach(v)` the
+    /// probability that the path of a uniformly random assignment, followed from the root of
+    /// `f`, passes `v` (1 at the root; every node passes half of its value to each child). The
+    /// weight is a lower bound of the influence of `x` on `f` (the probability that flipping
+    /// `x` changes `f`), equal to it when at every node labelled `x` one cofactor implies the
+    /// other (for example when `f` is monotone in `x`). Writes `(x, weight)` to `out`, ascending
+    /// by `x`, one entry per variable of the support (nothing for a constant), and returns
+    /// the number of nodes of `f`, terminal included (as [`Manager::node_count`]).
+    ///
+    /// One pass over the nodes of `f`: time O(nodes of `f` · log), memory in `scratch`
+    /// proportional to the nodes of `f` plus one word per variable up to the top one, not to
+    /// the size of the manager.
+    ///
+    /// Numerics: every node keeps both its fraction of ones and its fraction of zeros (a
+    /// complemented edge swaps them, never `1 - x`), and the difference of the two cofactors is
+    /// taken on the side whose values are smaller, so that sparse and dense functions keep
+    /// their relative precision. The traversal and the summation order are fixed, so the
+    /// result is deterministic. `reach` halves at every level, so below about 1,070 levels
+    /// under the root (and densities on paths that long) it underflows to 0: the weights of
+    /// variables that only occur that deep are 0, and a caller that breaks ties by position
+    /// keeps them in their relative order at the bottom.
+    pub fn var_weights(
+        &self,
+        f: Bdd,
+        scratch: &mut OrderScratch,
+        out: &mut Vec<(Var, f64)>,
+    ) -> usize {
+        out.clear();
+        if f.is_const() {
+            return 1;
+        }
+        scratch.collect(self, f);
+        let m = scratch.order.len();
+        scratch.dens.clear();
+        for p in 0..m {
+            let n = self.nodes[scratch.order[p] as usize];
+            let (l1, l0) = scratch.child_dens(n.lo);
+            let (h1, h0) = scratch.child_dens(n.hi);
+            scratch
+                .dens
+                .push((0.5 * l1 + 0.5 * h1, 0.5 * l0 + 0.5 * h0));
+        }
+        let top = self.level(f) as usize;
+        scratch.acc.clear();
+        scratch.acc.resize(top, 0.0);
+        scratch.reach.clear();
+        scratch.reach.resize(m, 0.0);
+        scratch.reach[m - 1] = 1.0;
+        // Parents before children: a node's reach is complete when it is visited.
+        for p in (0..m).rev() {
+            let r = scratch.reach[p];
+            let n = self.nodes[scratch.order[p] as usize];
+            let (l1, l0) = scratch.child_dens(n.lo);
+            let (h1, h0) = scratch.child_dens(n.hi);
+            let diff = if l1 + h1 <= l0 + h0 {
+                (h1 - l1).abs()
+            } else {
+                (h0 - l0).abs()
+            };
+            scratch.acc[(n.level - 1) as usize] += r * diff;
+            let half = 0.5 * r;
+            for c in [n.lo, n.hi] {
+                if c.index() != 0 {
+                    let q = scratch.pos(c.index() as u32);
+                    scratch.reach[q] += half;
+                }
+            }
+        }
+        // The support: the variables that label a node.
+        let mut seen = std::mem::take(&mut scratch.reach);
+        seen.clear();
+        seen.resize(top, 0.0);
+        for &i in &scratch.order {
+            seen[(self.nodes[i as usize].level - 1) as usize] = 1.0;
+        }
+        for (x, (&s, &w)) in seen.iter().zip(&scratch.acc).enumerate() {
+            if s != 0.0 {
+                out.push((x as Var, w));
+            }
+        }
+        scratch.reach = seen;
+        m + 1
+    }
+
+    /// Builds in this manager the function `f` of `src` with every source variable `v` of its
+    /// support renamed to `var_map[v]`, and returns its handle, or `None` as soon as this
+    /// manager holds more than `max_nodes` nodes (terminal included) or overflows its node
+    /// limit ([`Manager::set_node_limit`]). After `None` the manager holds an unspecified set
+    /// of nodes, possibly in the overflow state: the caller resets it.
+    ///
+    /// `var_map` must be defined on the support of `f` and injective there; the order of the
+    /// renamed variables may differ arbitrarily from that of the source (with the identity
+    /// map the result is the function [`Manager::import`] gives). Variables up to the largest
+    /// image are allocated here.
+    ///
+    /// Bottom-up over the nodes of `f`, children first: the image of a node labelled `v` is
+    /// `if x then image(hi) else image(lo)` for `x = var_map[v]`, which can lie anywhere
+    /// relative to the variables of the two images. One recursion over the pair of images
+    /// computes it: while the top of the pair lies above `x` it descends on both cofactors,
+    /// once both lie below `x` it makes the node of `x`. The pair is normalized so that the
+    /// then-image is regular (complementing both complements the result), and the results are
+    /// memoized in a lossy direct-mapped table in `scratch`, keyed by `(x, then, else)`, sized
+    /// for the nodes of `f`. A lost entry only costs time.
+    pub fn import_ordered(
+        &mut self,
+        src: &Manager,
+        f: Bdd,
+        var_map: &[Var],
+        max_nodes: usize,
+        scratch: &mut OrderScratch,
+    ) -> Option<Bdd> {
+        if self.overflow || self.nodes.len() > max_nodes {
+            return None;
+        }
+        if f.is_const() {
+            return Some(f);
+        }
+        scratch.collect(src, f);
+        let m = scratch.order.len();
+        let mut top = 0;
+        for &i in &scratch.order {
+            let x = var_map[(src.nodes[i as usize].level - 1) as usize];
+            assert!(x < u32::MAX - 1, "too many variables");
+            top = top.max(x + 1);
+        }
+        self.num_vars = self.num_vars.max(top);
+        let size = (2 * m).next_power_of_two().clamp(MEMO_MIN, MEMO_MAX);
+        scratch.memo.clear();
+        scratch.memo.resize(size, [0; 4]);
+        scratch.images.clear();
+        for p in 0..m {
+            let n = src.nodes[scratch.order[p] as usize];
+            let image = |c: Bdd| {
+                if c.index() == 0 {
+                    c
+                } else {
+                    Bdd(scratch.images[scratch.pos(c.index() as u32)].0 ^ c.comp())
+                }
+            };
+            let (lo, hi) = (image(n.lo), image(n.hi));
+            let level = var_map[(n.level - 1) as usize] + 1;
+            let r = self.ite_level(level, hi, lo, max_nodes, &mut scratch.memo);
+            if self.overflow || self.nodes.len() > max_nodes {
+                return None;
+            }
+            scratch.images.push(r);
+        }
+        Some(Bdd(scratch.images[m - 1].0 ^ f.comp()))
+    }
+
+    /// `if x then g1 else g0` for the variable at `level`, on which neither `g1` nor `g0`
+    /// depends; `x` may lie anywhere relative to their variables. See
+    /// [`Manager::import_ordered`].
+    fn ite_level(
+        &mut self,
+        level: u32,
+        g1: Bdd,
+        g0: Bdd,
+        max_nodes: usize,
+        memo: &mut [[u32; 4]],
+    ) -> Bdd {
+        if g1 == g0 {
+            return g1;
+        }
+        let top = self.level(g1).max(self.level(g0));
+        if top < level {
+            return self.mk_level(level, g0, g1);
+        }
+        debug_assert!(top > level, "the images depend on the variable placed");
+        // One key per pair and polarity: the then-image regular.
+        let c = g1.comp();
+        let (a, b) = (Bdd(g1.0 ^ c), Bdd(g0.0 ^ c));
+        let h = ((u64::from(a.0) << 32) | u64::from(b.0))
+            .wrapping_mul(K_MIX)
+            .wrapping_add(u64::from(level).wrapping_mul(K_VAR));
+        let slot = (h >> (64 - memo.len().trailing_zeros())) as usize;
+        let e = memo[slot];
+        if e[0] == level && e[1] == a.0 && e[2] == b.0 {
+            return Bdd(e[3] ^ c);
+        }
+        if self.overflow || self.nodes.len() > max_nodes {
+            // The caller gives up: unwind without recursing or memoizing.
+            return Bdd::FALSE;
+        }
+        let (a0, a1) = self.cofactors_level(a, top);
+        let (b0, b1) = self.cofactors_level(b, top);
+        let r0 = self.ite_level(level, a0, b0, max_nodes, memo);
+        let r1 = self.ite_level(level, a1, b1, max_nodes, memo);
+        let r = self.mk_level(top, r0, r1);
+        memo[slot] = [level, a.0, b.0, r.0];
+        Bdd(r.0 ^ c)
     }
 
     /// Mark-and-compact garbage collection. A safety valve for unusually large tasks, never

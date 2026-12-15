@@ -10,12 +10,66 @@
 //! A variable goes on top of the order when it is allocated, so the sequence of first `lit`
 //! calls fixes the order. Nothing here depends on which variable is closer to the root. Cubes
 //! from `isop` are sorted before they leave this module, and the clauses of one violation are
-//! sorted too, so the output depends only on the cover.
+//! sorted too, so the output depends only on the cover. With [`CoverOrder::Weight`] the cover
+//! of a large violation is extracted in another variable order (design.md, section 8,
+//! "Variable order of the extraction"); it is then another irredundant prime cover of the
+//! same function.
 
-use cursor_bdd::{Bdd, CoverStop, Manager, Var, Visit};
+use std::time::{Duration, Instant};
+
+use cursor_bdd::{Bdd, CoverStop, Manager, OrderScratch, Var, Visit};
 use cursor_model::{Presence, UpdateId};
 use cursor_rules::{ClauseDb, Lit};
+use serde::Serialize;
 use smallvec::SmallVec;
+
+/// Violations with fewer nodes than this (terminal included) are extracted in the run's
+/// variable order without computing another. On generated inputs (design.md, section 8) the
+/// extraction of such violations takes milliseconds in any order, and a rebuild would cost
+/// about as much as it can save.
+pub const COVER_REORDER_MIN_NODES: usize = 1024;
+/// The rebuild in the weight order gives up when the cover manager holds more than this many
+/// times the nodes of the violation (or reaches its hard node limit). The rebuild is used only
+/// if the result is at most [`COVER_REORDER_RATIO`] times the violation, so a rebuild this far
+/// past that bound is wasted work; the factor leaves room for the intermediate nodes the
+/// rebuild creates and collects afterwards.
+pub const COVER_REORDER_FACTOR: usize = 64;
+/// The function rebuilt in the weight order is used for the extraction only if it has at most
+/// this many times the nodes of the violation. Measured on generated IGP inputs: wherever the
+/// weight order made the extraction faster the rebuilt function had at most 1.15 times the
+/// nodes of the violation, wherever it made it slower more than twice as many (design.md,
+/// section 8, has the numbers).
+pub const COVER_REORDER_RATIO: f64 = 1.5;
+
+/// Variable order in which [`Ctx::emit_clauses`] extracts a cover.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum CoverOrder {
+    /// The order of the task's manager, always: the cubes are those `isop` gives there.
+    Same,
+    /// For a violation of at least [`COVER_REORDER_MIN_NODES`] nodes, the order of decreasing
+    /// variable weight ([`Manager::var_weights`]), when the violation rebuilt in it is small
+    /// enough ([`COVER_REORDER_RATIO`]); otherwise as `Same`. The cover is then another
+    /// irredundant prime cover of the same function.
+    #[default]
+    Weight,
+}
+
+/// What the last [`Ctx::emit_clauses`] did about the variable order.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct CoverReport {
+    /// Nodes of the violation, terminal included (0 with [`CoverOrder::Same`]: not counted).
+    pub nodes: usize,
+    /// The violation was rebuilt in the weight order (it was large enough and not in that
+    /// order already).
+    pub rebuilt: bool,
+    /// Nodes of the rebuilt function, terminal included; `None` if the rebuild gave up.
+    pub rebuilt_nodes: Option<usize>,
+    /// The reported result is that of the extraction in the weight order.
+    pub used: bool,
+    /// Time spent on the weights, the rebuild and its collection (not on extractions).
+    pub rebuild_time: Duration,
+}
 
 /// Marker for "no variable allocated" in [`VarMap`].
 const NONE: u32 = u32::MAX;
@@ -125,6 +179,12 @@ pub struct TaskStats {
     pub cover_collections: u64,
     /// Runs of the IGP executor made by IGP tasks, rounds of the refinement included.
     pub igp_rounds: u64,
+    /// Violations rebuilt in the weight order for their extraction ([`CoverOrder::Weight`]).
+    pub cover_rebuilds: u64,
+    /// Of those, the ones whose result came from the extraction in the weight order (the
+    /// others were too large, or their extraction ran out of nodes and the run's order was
+    /// used).
+    pub cover_rebuilds_used: u64,
 }
 
 impl TaskStats {
@@ -138,6 +198,8 @@ impl TaskStats {
         self.budget_collections += other.budget_collections;
         self.cover_collections += other.cover_collections;
         self.igp_rounds += other.igp_rounds;
+        self.cover_rebuilds += other.cover_rebuilds;
+        self.cover_rebuilds_used += other.cover_rebuilds_used;
     }
 }
 
@@ -178,6 +240,20 @@ pub struct Ctx {
     cube_lits: Vec<Lit>,
     /// `(start, end)` of each cube in `cube_lits`.
     cube_spans: Vec<(u32, u32)>,
+    /// The variable order of cover extraction ([`Ctx::set_cover_order`]).
+    cover_order: CoverOrder,
+    /// Buffers of the weights and of the rebuild.
+    order_scratch: OrderScratch,
+    /// `(variable, weight)` of the support of the violation, ascending by variable.
+    weights: Vec<(Var, f64)>,
+    /// Indices into `weights`, sorted lightest first.
+    ranked: Vec<u32>,
+    /// Per variable of `mgr`: its variable in the cover manager.
+    var_map: Vec<Var>,
+    /// Per variable of the cover manager after a rebuild: its update.
+    cover_update: Vec<UpdateId>,
+    /// What the last extraction did about the order.
+    last_cover: CoverReport,
 }
 
 impl Ctx {
@@ -191,7 +267,30 @@ impl Ctx {
             max_nodes: usize::MAX,
             cube_lits: Vec::new(),
             cube_spans: Vec::new(),
+            cover_order: CoverOrder::default(),
+            order_scratch: OrderScratch::new(),
+            weights: Vec::new(),
+            ranked: Vec::new(),
+            var_map: Vec::new(),
+            cover_update: Vec::new(),
+            last_cover: CoverReport::default(),
         }
+    }
+
+    /// Sets the variable order of cover extraction ([`CoverOrder`], default `Weight`). Kept
+    /// by [`Ctx::reset`].
+    pub fn set_cover_order(&mut self, order: CoverOrder) {
+        self.cover_order = order;
+    }
+
+    /// The variable order of cover extraction.
+    pub fn cover_order(&self) -> CoverOrder {
+        self.cover_order
+    }
+
+    /// What the last [`Ctx::emit_clauses`] did about the variable order.
+    pub fn last_cover(&self) -> CoverReport {
+        self.last_cover
     }
 
     /// Sets the node budget: live nodes of a task at most `max_nodes` (checked by the callers
@@ -273,19 +372,28 @@ impl Ctx {
         out[..].sort_unstable();
     }
 
-    /// Extracts the prime cover of `viol` (Minato-Morreale `isop`) and appends one clause per
-    /// cube to `db` with the given provenance (design.md, section 8, step 2). The clauses of
-    /// this call are sorted, so their order does not depend on the kernel. Returns the number
-    /// of cubes.
+    /// Extracts an irredundant prime cover of `viol` (Minato-Morreale `isop`) and appends one
+    /// clause per cube to `db` with the given provenance (design.md, section 8, step 2). The
+    /// clauses of this call are sorted, so their order does not depend on the kernel. Returns
+    /// the number of cubes.
     ///
     /// The extraction runs in the context's cover manager, not in `mgr`: `viol` is imported into
     /// it after [`Manager::reset_to_new`], and [`Manager::isop_bounded`] collects garbage there
-    /// as it goes, with the node budget as its bound. The cubes are those `mgr.isop(viol)` would
-    /// emit. `mgr` is not modified, and no handle of it is invalidated.
+    /// as it goes, with the node budget as its bound. With [`CoverOrder::Same`] the cubes are
+    /// those `mgr.isop(viol)` would emit. With [`CoverOrder::Weight`] (the default) a violation
+    /// of at least [`COVER_REORDER_MIN_NODES`] nodes is rebuilt in the cover manager in the
+    /// order of decreasing variable weight ([`Manager::var_weights`], ties in the run's order)
+    /// with [`Manager::import_ordered`], unless it is in that order already; if the rebuild
+    /// stays within [`COVER_REORDER_FACTOR`] times the violation while it runs and ends with
+    /// at most [`COVER_REORDER_RATIO`] times its nodes, the cover is extracted there. Otherwise,
+    /// and when that extraction runs out of nodes, the cover is extracted in the run's order as
+    /// with `Same`, so nothing fails for nodes that succeeds with `Same`. `mgr` is not
+    /// modified, and no handle of it is invalidated.
     ///
     /// Fails without touching `db` when the cover has more than `limit` cubes (stopping at the
     /// first cube over the limit), when the extraction needs more nodes than the budget, or when
-    /// `mgr` has overflowed its node limit.
+    /// `mgr` has overflowed its node limit. `stats.cubes` counts the cubes of the extraction
+    /// whose result is reported.
     pub fn emit_clauses(
         &mut self,
         viol: Bdd,
@@ -298,28 +406,16 @@ impl Ctx {
                 limit: self.max_nodes,
             });
         }
-        let Ctx {
-            mgr,
-            vars,
-            cover,
-            cube_lits,
-            cube_spans,
-            max_nodes,
-            ..
-        } = self;
-        cube_lits.clear();
-        cube_spans.clear();
-        // A fresh state, so that the extraction does not depend on earlier ones.
-        cover.reset_to_new();
-        let f = cover.import(mgr, viol);
-        let gcs = cover.stats().gcs;
-        let r = cover.isop_bounded(f, limit, *max_nodes, |cube| {
-            let start = cube_lits.len();
-            cube_into(vars, cube, cube_lits);
-            cube_lits[start..].sort_unstable();
-            cube_spans.push((start as u32, cube_lits.len() as u32));
-        });
-        self.stats.cover_collections += self.cover.stats().gcs - gcs;
+        self.last_cover = CoverReport::default();
+        let r = match self.extract_reordered(viol, limit) {
+            Some(r) => r,
+            None => {
+                // A fresh state, so that the extraction does not depend on earlier ones.
+                self.cover.reset_to_new();
+                let f = self.cover.import(&self.mgr, viol);
+                self.extract(f, limit, false)
+            }
+        };
         let count = match r {
             Ok(count) => count,
             Err(CoverStop::TooManyCubes) => {
@@ -347,6 +443,111 @@ impl Ctx {
             db.push(&self.cube_lits[s as usize..e as usize], provenance);
         }
         Ok(count)
+    }
+
+    /// The extraction in the weight order, if [`Ctx::emit_clauses`] uses it for `viol`: `None`
+    /// when the run's order is to be used (with the cover manager in any state).
+    fn extract_reordered(&mut self, viol: Bdd, limit: usize) -> Option<Result<usize, CoverStop>> {
+        if self.cover_order != CoverOrder::Weight {
+            return None;
+        }
+        let start = Instant::now();
+        let n = self
+            .mgr
+            .var_weights(viol, &mut self.order_scratch, &mut self.weights);
+        self.last_cover.nodes = n;
+        if n < COVER_REORDER_MIN_NODES {
+            return None;
+        }
+        // Lightest at the bottom, heaviest on top; equal weights keep their relative order.
+        let w = &self.weights;
+        self.ranked.clear();
+        self.ranked.extend(0..w.len() as u32);
+        self.ranked.sort_unstable_by(|&a, &b| {
+            let (a, b) = (w[a as usize], w[b as usize]);
+            a.1.total_cmp(&b.1).then(a.0.cmp(&b.0))
+        });
+        if self
+            .ranked
+            .iter()
+            .enumerate()
+            .all(|(k, &i)| k == i as usize)
+        {
+            // The run's order already.
+            return None;
+        }
+        self.last_cover.rebuilt = true;
+        self.stats.cover_rebuilds += 1;
+        let top = w.last().map_or(0, |&(x, _)| x as usize + 1);
+        self.var_map.clear();
+        self.var_map.resize(top, Var::MAX);
+        self.cover_update.clear();
+        for (k, &i) in self.ranked.iter().enumerate() {
+            let x = w[i as usize].0;
+            self.var_map[x as usize] = k as Var;
+            self.cover_update.push(
+                self.vars
+                    .update_of(x)
+                    .expect("violation variable not allocated through the variable map"),
+            );
+        }
+        self.cover.reset_to_new();
+        let hard = self.cover.node_limit().unwrap_or(usize::MAX);
+        let max = COVER_REORDER_FACTOR.saturating_mul(n).min(hard);
+        let rebuilt =
+            self.cover
+                .import_ordered(&self.mgr, viol, &self.var_map, max, &mut self.order_scratch);
+        let Some(mut f) = rebuilt else {
+            self.last_cover.rebuild_time = start.elapsed();
+            return None;
+        };
+        self.cover.gc(&mut |visit: Visit<'_>| visit(&mut f));
+        let size = self.cover.num_nodes();
+        self.last_cover.rebuilt_nodes = Some(size);
+        self.last_cover.rebuild_time = start.elapsed();
+        if size as f64 > COVER_REORDER_RATIO * n as f64 {
+            return None;
+        }
+        let r = self.extract(f, limit, true);
+        if r == Err(CoverStop::TooManyNodes) {
+            return None;
+        }
+        self.last_cover.used = true;
+        self.stats.cover_rebuilds_used += 1;
+        Some(r)
+    }
+
+    /// Bounded extraction of `f`, a function of the cover manager, into `cube_lits` and
+    /// `cube_spans` (cleared first); `reordered`: the cover manager's variables are those of a
+    /// rebuild (`cover_update`), otherwise those of `mgr` (`vars`).
+    fn extract(&mut self, f: Bdd, limit: usize, reordered: bool) -> Result<usize, CoverStop> {
+        let Ctx {
+            vars,
+            cover,
+            cube_lits,
+            cube_spans,
+            cover_update,
+            max_nodes,
+            ..
+        } = self;
+        cube_lits.clear();
+        cube_spans.clear();
+        let gcs = cover.stats().gcs;
+        let r = cover.isop_bounded(f, limit, *max_nodes, |cube| {
+            let start = cube_lits.len();
+            if reordered {
+                cube_lits.extend(
+                    cube.iter()
+                        .map(|l| Lit::new(cover_update[l.var as usize], l.positive)),
+                );
+            } else {
+                cube_into(vars, cube, cube_lits);
+            }
+            cube_lits[start..].sort_unstable();
+            cube_spans.push((start as u32, cube_lits.len() as u32));
+        });
+        self.stats.cover_collections += self.cover.stats().gcs - gcs;
+        r
     }
 }
 

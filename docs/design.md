@@ -92,6 +92,10 @@ impl Manager {
     pub fn isop_bounded_with(&mut self, f: Bdd, max_cubes: usize, max_nodes: usize, gc: CoverGc,
                              emit: impl FnMut(&[Lit])) -> Result<usize, CoverStop>;
     pub fn import(&mut self, src: &Manager, f: Bdd) -> Bdd;     // same variable numbering
+    pub fn var_weights(&self, f: Bdd, scratch: &mut OrderScratch,
+                       out: &mut Vec<(Var, f64)>) -> usize;     // weights of the support; nodes of f
+    pub fn import_ordered(&mut self, src: &Manager, f: Bdd, var_map: &[Var], max_nodes: usize,
+                          scratch: &mut OrderScratch) -> Option<Bdd>;   // renamed, any order
     pub fn set_node_limit(&mut self, limit: Option<usize>);    // default None
     pub fn node_limit(&self) -> Option<usize>;
     pub fn overflowed(&self) -> bool;
@@ -101,6 +105,7 @@ impl Manager {
 }
 pub enum CoverStop { TooManyCubes, TooManyNodes }
 pub struct CoverGc { pub min: usize, pub grow: usize }    // default: COVER_GC_MIN, COVER_GC_GROW
+pub struct OrderScratch;                                  // buffers of the two functions above
 ```
 
 Requirements:
@@ -166,6 +171,41 @@ Requirements:
   `COVER_GC_GROW`) were chosen by measurement on generated inputs whose run is dominated by
   cover extraction. The recursion has no memo table: measured, only about 10% of its
   sub-problems repeat.
+- **`var_weights`.** For every variable `x` in the support of `f`, its weight
+  `sum over the nodes v of f labelled x of reach(v) * |dens(hi(v)) - dens(lo(v))|`, where
+  `dens(g)` is the fraction of all assignments that satisfy `g` and `reach(v)` the probability
+  that the path of a uniformly random assignment, followed from the root, passes `v` (1 at the
+  root; each node passes half of its value to each child, summed over the parents). The weight
+  is a lower bound of the influence of `x` on `f` (the probability that flipping `x` changes
+  `f`), equal to it when at every node labelled `x` one cofactor implies the other, so on
+  monotone functions; on parity it is 0 for every variable but the lowest. Complementing a node
+  does not change `|dens(hi) - dens(lo)|`, so the pass works on regular nodes. One pass: the
+  nodes of `f` are collected into an open-addressing set in the scratch buffers and sorted by
+  index (children first, a fixed order whatever the traversal), the densities are computed
+  bottom-up and `reach` top-down; time O(nodes · log), memory proportional to the nodes of `f`
+  plus one word per variable up to its top one, never to the manager. Every node keeps its
+  fraction of ones and its fraction of zeros (a complemented edge swaps them; `1 - x` is never
+  computed), and the difference is taken on the side whose two values are smaller, so that a
+  cube of 80 literals and its complement both get their weights `2^-79` exactly. `reach`
+  halves per level and underflows to 0 about 1,070 levels below the root; the variables that
+  occur only that deep get weight 0, and a caller that breaks ties by position keeps them in
+  their relative order at the bottom. Returns the number of nodes of `f`.
+- **`import_ordered`.** Builds the function `f` of another manager with each source variable
+  `v` renamed to `var_map[v]` (injective on the support; the order may change arbitrarily),
+  bottom-up over the nodes of `f`. The image of a node labelled `v` is
+  `if x then image(hi) else image(lo)` with `x = var_map[v]`, which can lie anywhere relative
+  to the variables of the two images; one recursion over the pair of images computes it: while
+  the pair's top level is above `x` it descends into both cofactors and rebuilds the node of
+  that level, once both lie below `x` it makes the node of `x` (`mk_level`). It never needs a
+  general Boolean operation, because neither image depends on `x`. The pair is normalized so
+  that the then-image is regular (complementing both complements the result), and results are
+  memoized in a lossy direct-mapped table in the scratch buffers keyed by
+  `(level of x, then-image, else-image)`, with at least twice as many entries as `f` has nodes
+  (1 Ki to 4 Mi, cleared per call); a lost entry costs time only. With the identity map every
+  node is made directly and the result is that of `import`. Returns `None` as soon as the
+  manager holds more than `max_nodes` nodes or overflows its node limit (checked on every memo
+  miss), leaving it in an unspecified state that the caller resets. Variables up to the
+  largest image are allocated.
 - **`reset_to_new`.** `reset`, and the unique table and the cache back to their default sizes,
   so that the manager behaves like a new one with the same limit (its counters excepted). The
   cover manager uses it, so that the node counts of an extraction, and with them where it
@@ -188,6 +228,20 @@ Tests (a truth-table reference lives in the test code, not in the library):
   has more than `max_cubes` cubes, after emitting the first `max_cubes`; `TooManyNodes` for a
   function too large for `max_nodes` and on overflow; `import` preserves the function and its
   node count.
+- `var_weights`: on random functions of up to 10 variables (tables, expressions, monotone
+  expressions and their complements), equal to the definition evaluated by brute force (the
+  path of every assignment followed through the public cofactors, densities counted over the
+  truth tables), at most the exact influence, equal to it on monotone functions, one entry per
+  variable of the support and none outside; parity; cubes of 80 literals of either polarity
+  and their complements, to full precision.
+- `import_ordered`: the renamed function point by point and as the handle that Shannon
+  expansion gives in the destination, for all permutations of up to 5 variables (all functions
+  of up to 3 variables, random ones above) and random permutations up to 12 variables, some
+  spread over twice as many destination variables; into a manager that already holds functions;
+  two nodes with the same children under different variables; the identity map gives the
+  handle and the node count of `import`; `None` under a small `max_nodes` (on a function that
+  is linear in one order and exponential in the other), at once for a manager already over it,
+  and under a node limit, with the overflow flag; a reset recovers.
 
 Benchmarks (criterion, `benches/`), and the same workloads through OxiDD in a second bench target
 so the two can be compared:
@@ -558,8 +612,13 @@ impl Ctx {
     pub fn set_node_budget(&mut self, max_nodes: usize);    // hard limit 2 * max_nodes on both managers
     pub fn node_budget(&self) -> usize;                     // usize::MAX until set
     pub fn emit_clauses(&mut self, viol: Bdd, provenance: u32, limit: usize, db: &mut ClauseDb) -> Result<usize, CoverError>;
+    pub fn set_cover_order(&mut self, order: CoverOrder);   // default Weight; kept by reset (section 8)
+    pub fn last_cover(&self) -> CoverReport;                 // what the last emit_clauses did about the order
 }
 pub enum CoverError { TooManyCubes { cubes: usize, limit: usize }, TooManyNodes { limit: usize } }
+pub enum CoverOrder { Same, Weight }
+pub struct CoverReport { pub nodes: usize, pub rebuilt: bool, pub rebuilt_nodes: Option<usize>,
+                         pub used: bool, pub rebuild_time: Duration }
 pub struct Sym<V> { .. }     // SmallVec of (value, guard): values distinct, guards disjoint and never FALSE
 impl<V: Copy + Eq> Sym<V> {
     pub fn new() -> Self;  pub fn clear(&mut self);  pub fn is_empty(&self) -> bool;
@@ -581,7 +640,8 @@ first use, on top. Nothing in this module depends on the order; the clauses leav
 
 Besides `mgr`, a context owns a second manager used only by `emit_clauses` (section 8). Its
 variables are numbered like those of `mgr`, so the cubes it emits translate through the same
-`VarMap`. `set_node_budget` gives both managers the hard limit `2 * max_nodes` (saturating) and
+`VarMap`, except after a rebuild in the weight order, whose cubes translate through the
+inverse of the rebuild's map (one update per variable of the cover manager). `set_node_budget` gives both managers the hard limit `2 * max_nodes` (saturating) and
 `emit_clauses` the bound `max_nodes` for the extraction; a context that is never given a budget
 (tests, examples) has no limit.
 
@@ -851,7 +911,11 @@ functions, can have larger covers to extract under it: r97 of `--flows 20 --seed
 refined against 30 s, almost all of it in one cover, and r67 of `--flows 5 --seed 3` more than
 30 s against 2 s. Allocating the kept updates in the unrefined run's boundary order instead
 fixes these two and loses r41 and r97 of `--flows 5 --seed 4` (both over 300 s), so the view's
-order stays. `stats.igp_rounds` counts the runs.
+order stays. `stats.igp_rounds` counts the runs. These cover times are those of the run's
+order (`CoverOrder::Same`). With the weight order of the extraction (section 8, "Variable
+order of the extraction"), the default, the cover of r97 of `--flows 20 --seed 1` takes 0.8 s
+instead of 129 s and the destination 14 s instead of 141 s, and r97 of `--flows 5 --seed 4`
+takes 20 s instead of 34 s (one destination at a time, the view's order in both).
 
 ## 8. `cursor-core::fwd`: properties over a label DAG
 
@@ -888,8 +952,9 @@ Every property instance yields one violation BDD `viol`. Then:
 
 The cover is extracted in the context's cover manager, not in the task's manager:
 `Ctx::emit_clauses` resets it to its initial state (`reset_to_new`), imports `viol` and runs
-`isop_bounded` with the cube limit and the node budget. The cubes are exactly those of `isop`
-in the task's manager, so the clauses do not change. The extraction stops at the first cube over
+`isop_bounded` with the cube limit and the node budget. In the run's order (always with
+`CoverOrder::Same`, and for most violations with `Weight`, below) the cubes are exactly those
+of `isop` in the task's manager. The extraction stops at the first cube over
 the limit (the error is the cube error, as before, without computing the rest of the cover), and
 with a node error when it needs more than the budget (the pipeline reports it as
 `TaskTooLarge`). The garbage of the extraction, often millions of nodes for a violation of a few
@@ -898,6 +963,94 @@ holds what the task computes, and the extraction works in a manager that holds t
 the live intermediate results rather than everything the task has built.
 
 Never OR violation BDDs of different instances together.
+
+### Variable order of the extraction
+
+The time of `isop` depends strongly on the variable order, and the order of the run that
+produced a violation is often a bad one for its cover. The recursion of Minato-Morreale walks
+chains of "this variable is in no cube here" steps (the third call, on `Ld` and `U0 AND U1`),
+each of which traverses the whole remaining lower bound; when variables that occur in few cubes
+sit on top, these chains are long and the sets large. Measured on `double-igp ba:100:3`, the
+violation of destination r97 of `--flows 20 --seed 1` (93,217 nodes, about 4,450 cubes) takes
+97 to 129 s in the run's order and 0.7 s in the order below.
+
+**The weight.** `Manager::var_weights` (section 3) gives every variable of the support a
+weight, a lower bound of its influence on the function computed in one pass over the BDD. A
+heavy variable is one on which the function depends often; it splits the function into
+cofactors that differ much, so on top it makes the first splits of the recursion productive,
+while the light variables, which occur in few cubes, end at the bottom, where the chains of
+"not in a cube" steps run over small sub-functions. This is a heuristic: nothing bounds the
+size of the function in the new order or the time of the extraction there.
+
+**The decision rule** (`CoverOrder::Weight`, the default; `Ctx::set_cover_order`,
+`Options::cover_order`), in `Ctx::emit_clauses`:
+
+1. A violation of fewer than `COVER_REORDER_MIN_NODES` = 1,024 nodes is extracted in the run's
+   order. Their extraction takes milliseconds in any order.
+2. Otherwise the weights are computed and the support ordered ascending by
+   `(weight, position in the run's order)` from the bottom (`f64::total_cmp`): the heaviest
+   variable on top, equal weights in their relative order. If that is the run's order, the
+   violation is extracted as it is.
+3. The cover manager is reset (`reset_to_new`) and the violation rebuilt there with
+   `import_ordered`, bounded by `min(COVER_REORDER_FACTOR * n, hard limit)` nodes,
+   `COVER_REORDER_FACTOR` = 64, `n` the nodes of the violation. If it gives up, the run's
+   order is used.
+4. If the rebuilt function has more than `COVER_REORDER_RATIO * n` nodes, ratio 1.5, the run's
+   order is used.
+5. Otherwise the cover manager is collected down to the rebuilt function and `isop_bounded`
+   runs there; each cube is translated through the inverse of the rebuild's map (a
+   `Vec<UpdateId>` per variable of the cover manager). The clauses are sorted as before.
+6. If that extraction ends with `TooManyNodes`, the cover is extracted once more in the run's
+   order before a node error is reported, so nothing that succeeds with `Same` fails for
+   nodes. `TooManyCubes` is reported as it is: the limit applies to the cover extracted.
+
+The cubes of an abandoned attempt never reach the clause database, and `stats.cubes` counts
+those of the attempt reported. `stats.cover_rebuilds` counts the violations rebuilt (step 3),
+`stats.cover_rebuilds_used` those extracted in the weight order (step 5).
+
+**Where the constants come from.** Measured with a prototype on generated `double-igp
+ba:100:3` inputs, one destination at a time (time of the extraction in the run's order; nodes
+of the rebuilt violation, rebuild and extraction time in the weight order):
+
+| flows/seed/destination | nodes | run's order | nodes in weight order | rebuild | extraction |
+|---|---|---|---|---|---|
+| 20/1/r97 | 93,217 | 97 s | 28,463 | 0.30 s | 0.62 s |
+| 20/1/r41 | 184,382 | 8.0 s | 82,481 | 1.4 s | 2.3 s |
+| 5/4/r97 | 412,094 | 15.7 s | 79,242 | 1.5 s | 1.2 s |
+| 20/0/r92 | 115,918 | 4.1 s | 27,072 | 0.33 s | 0.14 s |
+| 10/1/r18 | 45,006 | 0.97 s | 8,636 | 0.13 s | 0.04 s |
+| 20/0/r94 | 30,251 | 0.09 s | 63,175 | 0.13 s | 0.65 s |
+| 20/0/r97 | 23,791 | 0.12 s | 67,608 | 0.16 s | 0.68 s |
+| 5/3/r21 | 18,339 | 0.38 s | 45,071 | 0.35 s | 1.36 s |
+
+The last three are the cases where the weight order is slower; in all of them the rebuilt
+violation has more than twice the nodes of the original, while wherever it is faster it has at
+most 1.15 times as many. The ratio 1.5 lies between. In the weight order the extraction cost
+16 to 265 microseconds per cube over all cases measured, in the run's order 18 to 20,000.
+
+With the implementation (`examples/igp_profile`, `--cover-order same` against `weight`, the
+cover time of the violation including weights and rebuild; machine load about 1):
+
+| flows/seed/destination | nodes | same | weight (rebuild + extraction) | cubes same / weight |
+|---|---|---|---|---|
+| 20/1/r97 | 93,217 | 128.7 s | 0.15 + 0.66 s | 4,474 / 4,444 |
+| 20/1/r41 | 184,382 | 7.7 s | 0.57 + 2.24 s | 91,661 / 91,699 |
+| 20/1/r79 | 180,811 | 13.1 s | 1.12 + 6.76 s | 28,745 / 28,745 |
+| 20/1/r17 | 1,473,679 | over the node limit after 112.9 s | 6.26 + 29.2 s | - / 125,517 |
+| 5/4/r97 | 412,094 | 16.2 s | 0.70 + 1.02 s | 63,924 / 63,928 |
+| 20/0/r92 | 115,918 | 3.7 s | 0.19 + 0.15 s | 4,009 / 4,019 |
+| 10/1/r18 | 45,006 | 1.0 s | 0.06 + 0.03 s | 1,771 / 1,771 |
+| 20/0/r94 | 30,251 | 0.13 s | rejected (63,175 nodes): 0.12 + 0.14 s | 4,505 |
+| 20/0/r97 | 23,791 | 0.18 s | rejected (67,608 nodes): 0.08 + 0.17 s | 56,721 |
+| 5/3/r21 | 18,339 | 0.52 s | rejected (45,071 nodes): 0.19 + 0.54 s | 284,884 |
+
+**What it does not guarantee.** The cover in the weight order is an irredundant prime cover
+of the same function, not the same cubes: its size differs by a few cubes either way, and the
+number of rules after normalization can differ (four rule counts of `tests/fallback.rs` did,
+section 13). A rejected rebuild is pure overhead, at most about the time of the rebuild
+(0.1 to 0.2 s above). Nothing guarantees that an accepted rebuild makes the extraction
+faster. BGP violations are far below the size threshold (at most 34 nodes in the BGP tests
+and 9 in `fm2msrr ba:200:3 --primary-prefix`), so BGP covers are unchanged.
 
 ## 9. `cursor-core::bgp`
 
@@ -1088,7 +1241,8 @@ pub struct Options { pub threads: usize /* 0 = all cores */, pub ecmp: bool,
                      pub fallback: bool /* default true; only synthesize reads it */,
                      pub max_conflicts: u64 /* default 1,000,000; 0 = no limit */,
                      pub igp_order: igp::VarOrder /* default Boundary; every IGP run, section 7 */,
-                     pub igp_refine: bool /* default true; runs of IGP tasks, section 7 */ }
+                     pub igp_refine: bool /* default true; runs of IGP tasks, section 7 */,
+                     pub cover_order: CoverOrder /* default Weight; every cover, section 8 */ }
 pub enum Corner { Initial, Target }
 pub struct UnsafeInstance { pub instance: usize, pub corner: Corner }
 pub struct Analysis { pub clauses: ClauseDb,                 // raw: instance order, provenance = index into net.properties
@@ -1151,7 +1305,8 @@ lookups and hits, collections during cover extraction, cubes, clauses before
 and after normalization, levels, and for BGP: classes, collapsed classes, RMG nodes and edges,
 nodes visited, pushes, candidates, sweeps, cost tiers, IGP runs and how many of them were run
 towards property sources; `igp_rounds`, the runs of the executor made by IGP tasks, rounds of the
-refinement included; for the lazy pipeline below: deferred and covered instances, relaxed
+refinement included; `cover_rebuilds` and `cover_rebuilds_used`, the violations rebuilt in the
+weight order for their cover and those whose cover was extracted there (section 8); for the lazy pipeline below: deferred and covered instances, relaxed
 cubes, second-round tasks; instances read by egress; collections made to stay within the budget)
 plus wall time per phase. `time_levels` is the level-based attempt (also when it finds a cycle),
 `time_synth` everything after merging, the fallback included. `Stats::fallback` is `Some` iff the
@@ -1396,7 +1551,7 @@ cursor gen <scenario> --topology <spec> [--seed N] [--weight-max W] [--egresses 
 cursor synth <FILE | -> [--threads N] [--no-ecmp] [--max-cubes N] [--max-nodes N]
                         [--no-skip-covered] [--egress-waypoints]
                         [--no-fallback] [--max-conflicts N] [--igp-order first-use|boundary]
-                        [--no-igp-refine] [--smt2 FILE]
+                        [--no-igp-refine] [--cover-order same|weight] [--smt2 FILE]
                         [--stats] [--rules] [--summary] [-o FILE]
 ```
 
@@ -1450,7 +1605,11 @@ configuration is unsafe. An I/O error on it is a failure with exit code 1.
 either way; their number after normalization can differ. `--no-igp-refine` turns
 `Options::igp_refine` off (section 7, "Refinement of the update set"): every run of an IGP task
 then has a variable for every update of its corridor. Again the functions are the same and the
-covers can differ; `stats.igp_rounds` counts the runs made.
+covers can differ; `stats.igp_rounds` counts the runs made. `--cover-order` selects the
+variable order of cover extraction (`Options::cover_order`, section 8, "Variable order of the
+extraction"): `weight` (the default) or `same`, the order of the task's run. The rules describe
+the same functions either way; `stats.cover_rebuilds` and `stats.cover_rebuilds_used` count the
+violations rebuilt and those extracted in the weight order.
 
 `--max-cubes` and `--max-nodes` are the two budgets of section 10 (`max_cubes_per_property`,
 `max_bdd_nodes`); a run that exceeds one says which option raises it. `--no-skip-covered` turns
@@ -1593,6 +1752,24 @@ Test-only. Contains the one place where configuration states are enumerated.
   variables are kept updates, and the kept updates all have a variable in the unrefined run.
   Six rule counts of `tests/fallback.rs` changed with refinement (other covers of the same
   functions, which the test above compares).
+- **Variable order of the extraction** (`tests/cover_budget.rs`, `tests/cover_order.rs`; the
+  kernel functions are in section 3). With `CoverOrder::Same`, `emit_clauses` gives cube for
+  cube the clauses of the plain `isop` in the task's manager, as before. With `Weight`, on the
+  same generated inputs under both orders of the run and on three larger ones (`double-igp`,
+  `ba:40:2` and `ba:50:2`, 50 flows) under the default order: for every violation (153), the
+  OR of the emitted clauses rebuilt in the task's manager is the violation (handle equality),
+  every cube is prime (checked by a walk of the violation with the cube's literals fixed and
+  one of them flipped), and every cover of at most 2,000 cubes is irredundant (no cube lies
+  inside the points that at least two cubes cover); at least 25 of the violations (28 in the
+  run) must have been extracted in the weight order. On eleven generated IGP inputs (Abilene to
+  `ba:100:3`), `synthesize` succeeds or fails the same way under both orders, each order found
+  passes `check_sequence` and the concrete walk, and at least 15 violations (20) are extracted
+  in the weight order; on the four inputs of `tests/fallback.rs` whose rule counts changed,
+  `analyze` gives the same unsafe instances and, per instance, the same violation under both
+  orders (as BDD handles after rebuilding the clauses in one fresh manager). Four rule counts
+  of `tests/fallback.rs` changed with the weight order: `double-igp ba:50:2` with 20 flows,
+  seed 3, and `halve-igp ba:50:2` with 20 flows, seed 3, from 4,010 to 4,013; `double-igp
+  ba:50:2` with 50 flows, seed 0, from 40,401 to 40,403, and seed 2 from 2,541 to 2,569.
 - **Concrete walk of larger orders** (`examples/walk.rs`, run by hand, not by the test suite):
   generates a scenario instance, runs `synthesize`, then builds each of the `n + 1`
   configurations along the returned sequence concretely and checks every property instance in

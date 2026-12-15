@@ -4,7 +4,7 @@
 //! gives variable `i` the value `(p >> i) & 1`, so the top variable of a table over `n` variables,
 //! `n - 1`, is the most significant bit and its cofactors are the two halves of the table.
 
-use cursor_bdd::{Bdd, CoverGc, CoverStop, Lit, Manager, Var};
+use cursor_bdd::{Bdd, CoverGc, CoverStop, Lit, Manager, OrderScratch, Var};
 
 /// A small deterministic PRNG (SplitMix64), enough for test inputs.
 struct Rng(u64);
@@ -738,4 +738,445 @@ fn import_constants_and_shared_nodes() {
     let a2 = d.lit(0, true);
     let b2 = d.lit(4, false);
     assert_eq!(d.xor(a2, b2), f2);
+}
+
+/// The weights of `Manager::var_weights` from their definition, by brute force: the path of
+/// every assignment is followed from the root through the public cofactors, counting how many
+/// paths pass each node (`reach`), and the densities of the cofactors are counted over all
+/// points of their truth tables. Indexed by variable; `None` for a variable labelling no node.
+fn weights_by_definition(m: &Manager, n: u32, f: Bdd) -> Vec<Option<f64>> {
+    let points = 1usize << n;
+    // Node (as the smaller of its two handles) -> paths through it.
+    let mut reach: std::collections::BTreeMap<u32, usize> = std::collections::BTreeMap::new();
+    for p in 0..points {
+        let mut g = f;
+        while let Some(x) = m.top_var(g) {
+            *reach.entry(g.raw() & !1).or_default() += 1;
+            let (g0, g1) = m.cofactors(g, x);
+            g = if var_value(n, p, x) { g1 } else { g0 };
+        }
+    }
+    let density = |g: Bdd| to_table(m, n, g).iter().filter(|&&b| b).count() as f64 / points as f64;
+    let mut w: Vec<Option<f64>> = vec![None; n as usize];
+    for (&raw, &count) in &reach {
+        // Rebuild a handle of the node: f's sub-handles share the node index; find one.
+        let mut g = None;
+        for p in 0..points {
+            let mut h = f;
+            while let Some(x) = m.top_var(h) {
+                if h.raw() & !1 == raw {
+                    g = Some(h);
+                    break;
+                }
+                let (h0, h1) = m.cofactors(h, x);
+                h = if var_value(n, p, x) { h1 } else { h0 };
+            }
+            if g.is_some() {
+                break;
+            }
+        }
+        let g = g.unwrap();
+        let x = m.top_var(g).unwrap();
+        let (g0, g1) = m.cofactors(g, x);
+        let term = count as f64 / points as f64 * (density(g1) - density(g0)).abs();
+        let e = w[x as usize].get_or_insert(0.0);
+        *e += term;
+    }
+    w
+}
+
+/// Exact influence of every variable: the fraction of points at which flipping it changes `t`.
+fn influences(n: u32, t: &[bool]) -> Vec<f64> {
+    (0..n)
+        .map(|v| {
+            let bit = 1 << v;
+            (0..t.len()).filter(|&p| t[p] != t[p ^ bit]).count() as f64 / t.len() as f64
+        })
+        .collect()
+}
+
+/// A random monotone function: AND and OR of positive literals.
+fn random_monotone(m: &mut Manager, rng: &mut Rng, n: u32, depth: u32) -> Bdd {
+    if depth == 0 || rng.below(4) == 0 {
+        return m.lit(rng.below(u64::from(n)) as Var, true);
+    }
+    let f = random_monotone(m, rng, n, depth - 1);
+    let g = random_monotone(m, rng, n, depth - 1);
+    if rng.bool() {
+        m.and(f, g)
+    } else {
+        m.or(f, g)
+    }
+}
+
+/// `var_weights` against the definition, below the influence, equal to it on monotone functions.
+fn check_weights(m: &Manager, n: u32, f: Bdd, monotone: bool, scratch: &mut OrderScratch) {
+    let mut got = Vec::new();
+    assert_eq!(m.var_weights(f, scratch, &mut got), m.node_count(f));
+    let expected = weights_by_definition(m, n, f);
+    let support = m.support(f);
+    assert_eq!(
+        got.iter().map(|&(x, _)| x).collect::<Vec<_>>(),
+        support,
+        "one entry per variable of the support, ascending"
+    );
+    let t = to_table(m, n, f);
+    let infl = influences(n, &t);
+    for &(x, w) in &got {
+        let e = expected[x as usize].expect("a variable of the support labels a node");
+        assert!((w - e).abs() <= 1e-12, "x{x}: {w} against {e}");
+        assert!(
+            w <= infl[x as usize] + 1e-12,
+            "x{x}: {w} above {}",
+            infl[x as usize]
+        );
+        if monotone {
+            assert!(
+                (w - infl[x as usize]).abs() <= 1e-12,
+                "x{x}: {w} against {}",
+                infl[x as usize]
+            );
+        }
+    }
+    for v in 0..n {
+        if !support.contains(&v) {
+            assert!(expected[v as usize].is_none());
+            assert_eq!(infl[v as usize], 0.0);
+        }
+    }
+}
+
+#[test]
+fn var_weights_against_the_definition() {
+    let mut rng = Rng(31);
+    let mut m = Manager::new();
+    let mut scratch = OrderScratch::new();
+    let mut out = vec![(7, 1.0)];
+    assert_eq!(m.var_weights(Bdd::TRUE, &mut scratch, &mut out), 1);
+    assert!(out.is_empty());
+    let mut strict = 0usize;
+    for round in 0..120 {
+        let n = 1 + (round % 10) as u32;
+        m.reset();
+        for _ in 0..n {
+            m.new_var();
+        }
+        let density = 1 + rng.below(7);
+        let t: Table = (0..1usize << n).map(|_| rng.below(8) < density).collect();
+        let f = from_table(&mut m, &t);
+        check_weights(&m, n, f, false, &mut scratch);
+        check_weights(&m, n, !f, false, &mut scratch);
+        let (g, _) = random_expr(&mut m, &mut rng, n, 6);
+        check_weights(&m, n, g, false, &mut scratch);
+        let h = random_monotone(&mut m, &mut rng, n, 6);
+        check_weights(&m, n, h, true, &mut scratch);
+        check_weights(&m, n, !h, true, &mut scratch);
+        // Count the cases where the bound is strict, so that the test is not vacuous.
+        let mut w = Vec::new();
+        m.var_weights(f, &mut scratch, &mut w);
+        let infl = influences(n, &t);
+        strict += w
+            .iter()
+            .filter(|&&(x, w)| w + 1e-9 < infl[x as usize])
+            .count();
+    }
+    assert!(strict > 50, "{strict}");
+    // Parity: every variable has influence 1; the weight is 0 except for the bottom variable,
+    // whose cofactors are constants (above it, both cofactors have density 1/2).
+    m.reset();
+    let mut p = Bdd::FALSE;
+    for _ in 0..6 {
+        let v = m.new_var();
+        let l = m.lit(v, true);
+        p = m.xor(p, l);
+    }
+    m.var_weights(p, &mut scratch, &mut out);
+    let parity: Vec<(Var, f64)> = (0..6)
+        .map(|x| (x, if x == 0 { 1.0 } else { 0.0 }))
+        .collect();
+    assert_eq!(out, parity);
+    // Sparse and dense: a cube of 80 literals and its complement have the same weights,
+    // 2^-79 each, to full relative precision. Deep in the cube the cofactors of the complement
+    // have densities 1 and 1 - 2^-k for k up to 79, which only the fractions of zeros resolve.
+    // A cube of positive literals is stored as the sparse function, one of negative literals as
+    // the dense one (the then-edge is never complemented), so both sides are exercised.
+    for polarity in [0u32, 1, 3] {
+        m.reset();
+        let mut c = Bdd::TRUE;
+        for _ in 0..80 {
+            let v = m.new_var();
+            let l = m.lit(v, polarity == 0 || (polarity == 3 && !v.is_multiple_of(3)));
+            c = m.and(c, l);
+        }
+        for f in [c, !c] {
+            m.var_weights(f, &mut scratch, &mut out);
+            assert_eq!(out.len(), 80);
+            for &(_, w) in &out {
+                assert_eq!(w, 2f64.powi(-79));
+            }
+        }
+    }
+}
+
+/// `import_ordered` of `f` (over `n` variables of `src`) under `map` into the reset `dst`:
+/// checks the function point by point and the handle against the same function built in
+/// `dst` by Shannon expansion; returns the handle.
+fn import_ordered_checked(
+    src: &Manager,
+    dst: &mut Manager,
+    n: u32,
+    f: Bdd,
+    map: &[Var],
+    scratch: &mut OrderScratch,
+) -> Bdd {
+    dst.reset();
+    let g = dst
+        .import_ordered(src, f, map, usize::MAX, scratch)
+        .expect("no bound");
+    let top = map.iter().max().map_or(0, |&x| x + 1);
+    let support = src.support(f);
+    assert!(support.iter().all(|&v| map[v as usize] < dst.num_vars()));
+    let t = to_table(src, n, f);
+    // The table in the destination's variables, over `top` of them.
+    let mut t2 = vec![false; 1 << top];
+    for (q, slot) in t2.iter_mut().enumerate() {
+        let p = (0..n).fold(0usize, |p, v| p | (((q >> map[v as usize]) & 1) << v));
+        *slot = t[p];
+        assert_eq!(
+            dst.eval(g, |y| (q >> y) & 1 == 1),
+            t[p],
+            "point {q} of the renamed function"
+        );
+    }
+    let nodes = dst.num_nodes();
+    while dst.num_vars() < top {
+        dst.new_var();
+    }
+    assert_eq!(from_table(dst, &t2), g, "canonical");
+    assert!(dst.node_count(g) <= nodes);
+    g
+}
+
+fn permutations(n: usize) -> Vec<Vec<Var>> {
+    if n == 0 {
+        return vec![Vec::new()];
+    }
+    let mut out = Vec::new();
+    for p in permutations(n - 1) {
+        for i in 0..n {
+            let mut q = p.clone();
+            q.insert(i, (n - 1) as Var);
+            out.push(q);
+        }
+    }
+    out
+}
+
+#[test]
+fn import_ordered_all_permutations_up_to_five_variables() {
+    let mut rng = Rng(37);
+    let mut m = Manager::new();
+    let mut d = Manager::new();
+    let mut scratch = OrderScratch::new();
+    for n in 1..=5u32 {
+        m.reset();
+        for _ in 0..n {
+            m.new_var();
+        }
+        let perms = permutations(n as usize);
+        assert_eq!(perms.len(), (1..=n as usize).product::<usize>());
+        let funcs: Vec<Bdd> = if n <= 3 {
+            (0..1u64 << (1 << n))
+                .map(|bits| from_table(&mut m, &table_of_index(n, bits)))
+                .collect()
+        } else {
+            (0..12)
+                .map(|_| {
+                    let t: Table = (0..1usize << n).map(|_| rng.bool()).collect();
+                    from_table(&mut m, &t)
+                })
+                .collect()
+        };
+        for perm in &perms {
+            for &f in &funcs {
+                import_ordered_checked(&m, &mut d, n, f, perm, &mut scratch);
+                import_ordered_checked(&m, &mut d, n, !f, perm, &mut scratch);
+            }
+        }
+    }
+}
+
+#[test]
+fn import_ordered_random_permutations_up_to_twelve_variables() {
+    let mut rng = Rng(41);
+    let mut m = Manager::new();
+    let mut d = Manager::new();
+    let mut scratch = OrderScratch::new();
+    for round in 0..60 {
+        let n = 5 + (round % 8) as u32;
+        m.reset();
+        for _ in 0..n {
+            m.new_var();
+        }
+        // A random permutation, every third round spread over twice the variables.
+        let mut perm: Vec<Var> = (0..n).collect();
+        for i in (1..n as usize).rev() {
+            perm.swap(i, rng.below(i as u64 + 1) as usize);
+        }
+        if round % 3 == 0 {
+            for x in &mut perm {
+                *x = 2 * *x + 1;
+            }
+        }
+        let density = 1 + rng.below(7);
+        let t: Table = (0..1usize << n).map(|_| rng.below(8) < density).collect();
+        let f = from_table(&mut m, &t);
+        import_ordered_checked(&m, &mut d, n, f, &perm, &mut scratch);
+        let (g, _) = random_expr(&mut m, &mut rng, n, 7);
+        import_ordered_checked(&m, &mut d, n, g, &perm, &mut scratch);
+        // Into a manager that already holds other functions: the same handle as there.
+        let h = d
+            .import_ordered(&m, g, &perm, usize::MAX, &mut scratch)
+            .unwrap();
+        let k = d
+            .import_ordered(&m, f, &perm, usize::MAX, &mut scratch)
+            .unwrap();
+        assert_eq!(
+            d.import_ordered(&m, g, &perm, usize::MAX, &mut scratch),
+            Some(h)
+        );
+        assert_eq!(
+            d.import_ordered(&m, !f, &perm, usize::MAX, &mut scratch),
+            Some(!k)
+        );
+    }
+}
+
+#[test]
+fn import_ordered_memo_distinguishes_variables() {
+    // Two nodes with the same pair of children under different variables, both of which go
+    // below the children's variables: their images share the pair and differ only in `x`.
+    let mut m = new_manager(5);
+    let x: Vec<Bdd> = (0..5).map(|v| m.lit(v, true)).collect();
+    let a = m.and(x[0], x[1]);
+    let b = m.xor(x[0], x[1]);
+    let g1 = m.ite(x[2], a, b);
+    let g2 = m.ite(x[3], a, b);
+    let f = m.ite(x[4], g1, g2);
+    let map = [4, 3, 0, 1, 2];
+    let mut d = Manager::new();
+    let mut scratch = OrderScratch::new();
+    import_ordered_checked(&m, &mut d, 5, f, &map, &mut scratch);
+}
+
+#[test]
+fn import_ordered_identity_is_import() {
+    let mut rng = Rng(43);
+    let mut m = Manager::new();
+    let mut scratch = OrderScratch::new();
+    for round in 0..40 {
+        let n = 2 + (round % 11) as u32;
+        m.reset();
+        for _ in 0..n {
+            m.new_var();
+        }
+        let (f, _) = random_expr(&mut m, &mut rng, n, 7);
+        let id: Vec<Var> = (0..n).collect();
+        let mut a = Manager::new();
+        let mut b = Manager::new();
+        let fa = a.import(&m, f);
+        let fb = b
+            .import_ordered(&m, f, &id, usize::MAX, &mut scratch)
+            .unwrap();
+        assert_eq!(fa, fb);
+        assert_eq!(a.num_nodes(), b.num_nodes(), "exactly the nodes of f");
+        assert_eq!(b.num_nodes(), m.node_count(f));
+    }
+    // Constants.
+    let mut b = Manager::new();
+    assert_eq!(
+        b.import_ordered(&m, Bdd::TRUE, &[], 1, &mut scratch),
+        Some(Bdd::TRUE)
+    );
+    assert_eq!(
+        b.import_ordered(&m, Bdd::FALSE, &[], 1, &mut scratch),
+        Some(Bdd::FALSE)
+    );
+}
+
+#[test]
+fn import_ordered_bounded() {
+    // The hidden-weighted-bit-like function x0 x1 OR x2 x3 OR ... with the pairs interleaved
+    // in the source and separated in the destination: linear one way, exponential the other.
+    const PAIRS: u32 = 8;
+    let mut m = new_manager(2 * PAIRS);
+    let mut f = Bdd::FALSE;
+    for i in 0..PAIRS {
+        let a = m.lit(2 * i, true);
+        let b = m.lit(2 * i + 1, true);
+        let ab = m.and(a, b);
+        f = m.or(f, ab);
+    }
+    let size = m.node_count(f);
+    assert!(size <= 2 * PAIRS as usize + 1, "{size}");
+    // x(2i) -> i, x(2i+1) -> PAIRS + i.
+    let map: Vec<Var> = (0..2 * PAIRS)
+        .map(|v| if v % 2 == 0 { v / 2 } else { PAIRS + v / 2 })
+        .collect();
+    let mut scratch = OrderScratch::new();
+    let mut d = Manager::new();
+    let g = d
+        .import_ordered(&m, f, &map, usize::MAX, &mut scratch)
+        .unwrap();
+    let big = d.node_count(g);
+    assert!(big > 1 << PAIRS, "{big}");
+    // Bounded by `max_nodes`: gives up as soon as the manager holds more.
+    for max in [size, 4 * size, big / 2] {
+        d.reset();
+        assert_eq!(d.import_ordered(&m, f, &map, max, &mut scratch), None);
+        assert!(
+            d.num_nodes() <= max + 2 * PAIRS as usize + 2,
+            "{}",
+            d.num_nodes()
+        );
+        assert!(!d.overflowed());
+    }
+    d.reset();
+    let g2 = d.import_ordered(&m, f, &map, big + 2 * PAIRS as usize, &mut scratch);
+    assert!(g2.is_some());
+    // A manager already over `max_nodes` refuses at once.
+    assert_eq!(d.import_ordered(&m, f, &map, 2, &mut scratch), None);
+    // Bounded by the node limit: overflow, and a reset recovers.
+    d.reset();
+    d.set_node_limit(Some(100));
+    assert_eq!(
+        d.import_ordered(&m, f, &map, usize::MAX, &mut scratch),
+        None
+    );
+    assert!(d.overflowed());
+    assert!(d.num_nodes() <= 100);
+    // An overflowed manager refuses at once.
+    assert_eq!(
+        d.import_ordered(&m, Bdd::TRUE, &map, usize::MAX, &mut scratch),
+        None
+    );
+    d.reset();
+    assert!(!d.overflowed());
+    d.set_node_limit(Some(big + 64));
+    let g3 = d
+        .import_ordered(&m, f, &map, usize::MAX, &mut scratch)
+        .unwrap();
+    assert_eq!(d.node_count(g3), big);
+    assert!(!d.overflowed());
+    // The reverse map gives back the small function.
+    let mut back = vec![0; 2 * PAIRS as usize];
+    for (v, &x) in map.iter().enumerate() {
+        back[x as usize] = v as Var;
+    }
+    let mut e = Manager::new();
+    let f2 = e
+        .import_ordered(&d, g3, &back, usize::MAX, &mut scratch)
+        .unwrap();
+    assert_eq!(e.node_count(f2), size);
+    assert_eq!(to_table(&e, 2 * PAIRS, f2), to_table(&m, 2 * PAIRS, f));
 }

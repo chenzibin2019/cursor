@@ -91,13 +91,13 @@ const INPUTS: [Input; 24] = [
     igp("double-igp", "ba:50:2", 20, 1, 467, D),
     igp("double-igp", "ba:50:2", 20, 2, 728, D),
     igp("double-igp", "ba:50:2", 20, 4, 594, D),
-    igp("double-igp", "ba:50:2", 20, 3, 4_010, G),
+    igp("double-igp", "ba:50:2", 20, 3, 4_013, G),
     igp("double-igp", "ba:50:2", 50, 1, 1_038, S),
-    igp("double-igp", "ba:50:2", 50, 0, 40_401, X),
-    igp("double-igp", "ba:50:2", 50, 2, 2_541, G),
+    igp("double-igp", "ba:50:2", 50, 0, 40_403, X),
+    igp("double-igp", "ba:50:2", 50, 2, 2_569, G),
     igp("double-igp", "ba:50:2", 50, 4, 893, G),
     igp("halve-igp", "ba:50:2", 50, 1, 1_038, S),
-    igp("halve-igp", "ba:50:2", 20, 3, 4_010, G),
+    igp("halve-igp", "ba:50:2", 20, 3, 4_013, G),
     Input {
         scenario: "fm2msrr",
         topo: "ba:100:3",
@@ -406,7 +406,7 @@ fn abilene_verdicts_match_the_exhaustive_search() {
 
 /// Each step switched off in turn, and all three: the same verdicts, valid orders, and
 /// conflicting rules that have no order. With the decomposition off, the solver runs on whole
-/// rule sets. With all three off it needs seconds on the two largest (32,010 and 40,401
+/// rule sets. With all three off it needs seconds on the two largest (32,010 and 40,403
 /// rules; up to 6 s measured), so they are left out of that setting only.
 ///
 /// With the default solver parameters the generated inputs never reach a restart late enough or

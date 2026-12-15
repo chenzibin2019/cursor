@@ -13,6 +13,7 @@ use cursor_core::pipeline::{
     synthesize_with, Corner, Error, FallbackStats, Options, Output, UnsafeInstance,
 };
 use cursor_core::rules::{write_smt2, ClauseDb, Lit};
+use cursor_core::sym::CoverOrder;
 use cursor_model::{Network, Spec};
 use serde::Serialize;
 use serde_json::{Map, Value};
@@ -104,6 +105,11 @@ pub struct SynthArgs {
     /// either way.
     #[arg(long)]
     pub no_igp_refine: bool,
+    /// Variable order in which the cover of a violation is extracted: `weight` rebuilds a large
+    /// violation with its most influential variables on top when that keeps it small; the
+    /// rules describe the same states either way, their number can differ.
+    #[arg(long, value_name = "ORDER", value_enum, default_value_t = CoverOrderArg::Weight)]
+    pub cover_order: CoverOrderArg,
     /// Write the order rules as an SMT-LIB 2 script (QF_IDL, satisfiable iff a safe order
     /// exists) to FILE, whenever the rules were derived, whatever the ordering then gives.
     #[arg(long, value_name = "FILE")]
@@ -141,6 +147,24 @@ impl From<IgpOrder> for VarOrder {
         match o {
             IgpOrder::FirstUse => VarOrder::FirstUse,
             IgpOrder::Boundary => VarOrder::Boundary,
+        }
+    }
+}
+
+/// `--cover-order`: the values of [`CoverOrder`].
+#[derive(Copy, Clone, Debug, PartialEq, Eq, ValueEnum)]
+pub enum CoverOrderArg {
+    /// The variable order of the task's run
+    Same,
+    /// Decreasing variable weight, for large violations
+    Weight,
+}
+
+impl From<CoverOrderArg> for CoverOrder {
+    fn from(o: CoverOrderArg) -> CoverOrder {
+        match o {
+            CoverOrderArg::Same => CoverOrder::Same,
+            CoverOrderArg::Weight => CoverOrder::Weight,
         }
     }
 }
@@ -237,6 +261,7 @@ fn run_inner(args: &SynthArgs, summary: &mut Summary) -> Result<(), Failure> {
         max_conflicts: args.max_conflicts,
         igp_order: args.igp_order.into(),
         igp_refine: !args.no_igp_refine,
+        cover_order: args.cover_order.into(),
     };
     let mut rules = None;
     let mut smt2_result = Ok(());

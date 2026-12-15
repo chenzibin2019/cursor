@@ -38,7 +38,7 @@ use crate::bgp::{self, BgpEnv, BgpScratch, BgpSlice, BgpStats, Rmg};
 use crate::blocks::{plan_igp_task, BlockCut, IgpPlan};
 use crate::fwd::{multipath_violation, waypoint_violation, FwdScratch};
 use crate::igp::{self, connectivity, Connectivity, Graph, IgpOptions, IgpScratch, LabelDag};
-use crate::sym::{CoverError, Ctx, TaskStats};
+use crate::sym::{CoverError, CoverOrder, Ctx, TaskStats};
 
 /// Stack size of the pool's workers. BDD recursion depth is the number of variables on a path;
 /// the stack is only reserved address space until it is touched.
@@ -87,6 +87,11 @@ pub struct Options {
     /// either way; time, node counts and the covers are not. Connectivity and BGP tasks
     /// ignore it.
     pub igp_refine: bool,
+    /// Variable order of cover extraction in every task ([`CoverOrder`], design.md, section
+    /// 8, "Variable order of the extraction"). The rules describe the same states either way;
+    /// with `Weight` a large violation can get another irredundant prime cover, so the number
+    /// of rules can differ.
+    pub cover_order: CoverOrder,
 }
 
 impl Default for Options {
@@ -102,6 +107,7 @@ impl Default for Options {
             max_conflicts: 1_000_000,
             igp_order: igp::VarOrder::Boundary,
             igp_refine: true,
+            cover_order: CoverOrder::Weight,
         }
     }
 }
@@ -202,6 +208,11 @@ pub struct Stats {
     /// Runs of the IGP executor made by IGP tasks: one per planned run, plus the extra rounds
     /// of [`Options::igp_refine`].
     pub igp_rounds: u64,
+    /// Violations rebuilt in the weight order for their cover extraction
+    /// ([`Options::cover_order`]).
+    pub cover_rebuilds: u64,
+    /// Of those, the ones whose cover was extracted in the weight order.
+    pub cover_rebuilds_used: u64,
     /// Slicing.
     pub time_slice: Duration,
     /// Building and sorting the route multiplexing graph (part of `time_slice`).
@@ -860,6 +871,7 @@ fn run_task(
     } = w;
     ctx.reset();
     ctx.set_node_budget(env.opts.max_bdd_nodes);
+    ctx.set_cover_order(env.opts.cover_order);
     let net = env.net;
     // The connectivity and IGP tasks below hold no guard besides the run's own output while a
     // run is in progress, so their runs may collect garbage. A BGP task holds route guards and
@@ -1368,6 +1380,8 @@ fn run_pipeline(net: &Network, opts: &Options, lazy: bool) -> Result<Analysis, E
     stats.bgp_igp_runs = bs.igp_runs;
     stats.bgp_targeted_runs = bs.targeted_runs;
     stats.igp_rounds = ts.igp_rounds;
+    stats.cover_rebuilds = ts.cover_rebuilds;
+    stats.cover_rebuilds_used = ts.cover_rebuilds_used;
     stats.clauses_raw = clauses.len();
     Ok(Analysis {
         clauses,
