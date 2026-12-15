@@ -1,1 +1,6 @@
 /target
+# Evaluation (eval/): the Topology Zoo files are fetched, not redistributed (eval/fetch-zoo.sh);
+# raw results are committed gzipped (eval/results/*.jsonl.gz).
+/eval/data/
+/eval/results/*.jsonl
+/eval/__pycache__/

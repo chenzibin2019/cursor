@@ -21,10 +21,12 @@
 //! `clos-refresh`: undoing every cable move gives the same path counts (a pod ahead becomes a pod
 //! behind, `m` moved cables become `m` unmoved ones), so a safe order reversed is safe too; use
 //! `--order` with a hand-written order instead.
-//! `--order FILE` walks the update order in FILE instead of synthesizing one: either the JSON
-//! output of `cursor synth` (its `sequence`) or update names separated by white space. It is how
-//! a hand-written order, such as an operator's pod-by-pod plan, is checked; the first violation
-//! is reported with the number of paths a multi-path instance had there.
+//! `--order FILE` walks the update order in FILE instead of synthesizing one: the JSON output of
+//! `cursor synth` (its `sequence`), update names separated by white space, or update indices of
+//! the instance separated by white space (a file of numbers only). It checks orders found outside
+//! the tool: a hand-written one, such as an operator's pod-by-pod plan, or one read from an SMT
+//! solver's model of the paper's formula (`--smt2`, `eval/eval.py`). The first violation is
+//! reported with the number of paths a multi-path instance had there.
 //!
 //! This is test code (design.md, ground rule 1): it walks one sequence, it does not search, and
 //! the tool does not link it. Every configuration is evaluated from scratch, so the cost is
@@ -54,8 +56,9 @@ fn usage() -> ExitCode {
     ExitCode::from(2)
 }
 
-/// The update order in `path`: the `sequence` of a `cursor synth` output, or update names
-/// separated by white space; as update ids of `net`, which must be a permutation.
+/// The update order in `path`: the `sequence` of a `cursor synth` output, update names separated
+/// by white space, or update indices separated by white space; as update ids of `net`, which must
+/// be a permutation.
 fn read_order(net: &Network, path: &str) -> Result<Vec<u32>, String> {
     let text = std::fs::read_to_string(path).map_err(|e| format!("{path}: {e}"))?;
     let names: Vec<String> = if text.trim_start().starts_with('{') {
@@ -80,14 +83,19 @@ fn read_order(net: &Network, path: &str) -> Result<Vec<u32>, String> {
         .enumerate()
         .map(|(i, n)| (n.as_str(), i as u32))
         .collect();
-    let seq: Vec<u32> = names
-        .iter()
-        .map(|n| {
-            id.get(n.as_str())
-                .copied()
-                .ok_or(format!("unknown update {n}"))
-        })
-        .collect::<Result<_, _>>()?;
+    // A file of numbers only holds update indices (no generated update name is a number).
+    let indices: Option<Vec<u32>> = names.iter().map(|n| n.parse::<u32>().ok()).collect();
+    let seq: Vec<u32> = match indices {
+        Some(seq) if !seq.is_empty() => seq,
+        _ => names
+            .iter()
+            .map(|n| {
+                id.get(n.as_str())
+                    .copied()
+                    .ok_or(format!("unknown update {n}"))
+            })
+            .collect::<Result<_, _>>()?,
+    };
     let mut sorted = seq.clone();
     sorted.sort_unstable();
     if sorted != (0..net.num_updates() as u32).collect::<Vec<_>>() {

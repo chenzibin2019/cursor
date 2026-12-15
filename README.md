@@ -1236,7 +1236,8 @@ cargo run -p cursor-testkit --release --example walk -- clos-refresh clos:64
 cargo run -p cursor-testkit --release --example walk -- clos-refresh clos:64 --order my-order.txt
 ```
 
-`my-order.txt` holds update names separated by white space (or a `cursor synth` output).
+`my-order.txt` holds update names or update indices separated by white space (or a `cursor synth`
+output).
 
 The other tables:
 
@@ -1278,6 +1279,8 @@ crates/
 ci.sh                formatting, lints and the test suite
 docs/plan.md         the plan
 docs/design.md       implementation notes: interfaces, algorithms, why each pruning rule is exact
+eval/                the evaluation harness (eval.py: corpus, fallback, scaling and SMT baseline runs;
+                     report.py and plot.py: tables and figures; fetch-zoo.sh: the Topology Zoo)
 examples/            small instances
 scripts/scale.sh     the scaling table
 scripts/sweep.sh     every scenario on a list of topologies, one table
