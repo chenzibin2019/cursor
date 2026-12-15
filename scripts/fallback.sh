@@ -11,6 +11,7 @@
 #        --waypoints-only (waypoint); acquisition and split take no primary prefix and run with
 #        the reachability properties only.
 # Environment:
+#   SCENARIOS  scenario names that replace the group's list, separated by spaces
 #   TOPOLOGIES topology specs that replace the list above, separated by spaces
 #   SEEDS      seeds per cell, counted from 0 (default 20)
 #   BIG_SEEDS  the same for ba:450:3 and ba:1000:3 (default 5)
@@ -109,6 +110,9 @@ case "$group" in
         exit 2
         ;;
 esac
+if [ -n "${SCENARIOS:-}" ]; then
+    read -r -a scenarios <<<"$SCENARIOS"
+fi
 if [ -n "${TOPOLOGIES:-}" ]; then
     read -r -a topologies <<<"$TOPOLOGIES"
 fi

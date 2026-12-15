@@ -572,9 +572,10 @@ added rule mentions it, so that it keeps its place in the candidate: the dynamic
 what an inserted edge forces to move. Each round adds at least one rule, so the loop ends. Both
 exits are exact: an answer is checked against every rule of the component, and when the added
 rules admit no order, neither does the component. The solver is rebuilt each round; learnt
-clauses are not kept. On the generated Abilene and `ba:50:2` instances the solver was given at
-most 25 rules of components with up to 35,363 rules. With `lazy` off the solver gets every rule
-of the component at once.
+clauses are not kept. In the evaluation of the README (`scripts/fallback.sh`, 363 generated
+inputs with cyclic stringent rules) the solver was given at most 316 rules of one input, and
+3,386 of the 582,538 rules that lie in cyclic components in total. With `lazy` off the solver
+gets every rule of the component at once.
 
 **Levels.** A valid order fixes levels by `levels_from_order`: with `pos` from the order, each
 rule keeps these edges of its stringent rule:

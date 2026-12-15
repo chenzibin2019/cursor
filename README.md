@@ -423,6 +423,97 @@ wrong one.
 | 5. Compact constraints | One Boolean per distinct pair "u before w", shared by every rule that has the pair; the theory is that the chosen pairs form no cycle. A rule with many pairs gets a hub node instead (`|N| + |P|` Booleans in place of `|N| * |P|`). |
 | 6. One sequence | The components in their topological order, each cyclic one replaced by the order found for it. Levels are derived from that order, and the complete sequence is checked against every rule, always. |
 
+**Measured.** `scripts/fallback.sh` generates inputs, runs `cursor synth` on each (4 threads,
+default budgets, at most 60 s) and counts them by what settled them. As a reference it gives the
+plain formula of every rule set that reached the fallback (`--smt2`) to Z3 5.5.0, with the same time
+limit, and fails if a verdict differs.
+
+IGP scenarios: `double-igp` with 1 to 50 waypoint flows, 20 seeds per cell on Abilene and `ba:50:2`
+and 10 on `ba:100:3`. An input with cyclic stringent rules is counted under the step that settled
+it:
+
+| Topology | Flows | Inputs | Stringent rules acyclic | Decomposition | Greedy order | Solver | No safe order | Not analysed |
+|---|---|---|---|---|---|---|---|---|
+| Abilene | 1 | 20 | 20 | 0 | 0 | 0 | 0 | 0 |
+|  | 5 | 20 | 6 | 13 | 1 | 0 | 0 | 0 |
+|  | 10 | 20 | 1 | 13 | 4 | 0 | 2 | 0 |
+|  | 20 | 20 | 0 | 10 | 6 | 0 | 4 | 0 |
+|  | 50 | 20 | 0 | 2 | 3 | 0 | 15 | 0 |
+| `ba:50:2` | 1 | 20 | 14 | 6 | 0 | 0 | 0 | 0 |
+|  | 5 | 20 | 9 | 11 | 0 | 0 | 0 | 0 |
+|  | 10 | 20 | 0 | 19 | 1 | 0 | 0 | 0 |
+|  | 20 | 20 | 0 | 12 | 7 | 1 | 0 | 0 |
+|  | 50 | 20 | 0 | 0 | 5 | 8 | 7 | 0 |
+| `ba:100:3` | 1 | 10 | 5 | 4 | 0 | 0 | 0 | 1 |
+|  | 5 | 10 | 0 | 6 | 0 | 0 | 0 | 4 |
+|  | 10 | 10 | 0 | 3 | 1 | 0 | 0 | 6 |
+|  | 20 | 10 | 0 | 1 | 1 | 0 | 0 | 8 |
+|  | 50 | 10 | 0 | 0 | 1 | 0 | 1 | 8 |
+
+"Not analysed" means that the analysis stopped before there was a rule set, over a budget or over
+the time limit (see "IGP scenarios" above). It says nothing about the fallback, whose own conflict
+budget was never reached.
+
+What each step leaves, summed over the inputs of a cell on which the fallback ran:
+
+| Topology | Flows | Fallback ran on | Updates; rules | In cyclic components | Handed to the solver | Conflicts | Longest fallback | Median synthesis | Z3, longest |
+|---|---|---|---|---|---|---|---|---|---|
+| Abilene | 5 | 14 | 176; 769 | 14; 244 | 0; 0 | 0 | 0.4 ms | 3.6 ms | 34 ms |
+|  | 10 | 19 | 251; 1,249 | 55; 599 | 22; 79 | 153 | 11 ms | 4.0 ms | 39 ms |
+|  | 20 | 20 | 267; 1,617 | 104; 972 | 47; 124 | 33 | 3.2 ms | 4.4 ms | 30 ms |
+|  | 50 | 20 | 273; 1,748 | 188; 1,464 | 136; 278 | 56 | 1.1 ms | 6.6 ms | 39 ms |
+| `ba:50:2` | 1 | 6 | 184; 6,138 | 0; 0 | 0; 0 | 0 | 4.0 ms | 2.0 ms | 342 ms |
+|  | 5 | 11 | 606; 23,081 | 0; 0 | 0; 0 | 0 | 6.7 ms | 23 ms | 988 ms |
+|  | 10 | 20 | 1,267; 74,441 | 48; 2,408 | 0; 0 | 0 | 19 ms | 109 ms | 3.26 s |
+|  | 20 | 20 | 1,521; 126,945 | 310; 32,711 | 19; 33 | 1 | 51 ms | 162 ms | 3.35 s |
+|  | 50 | 20 | 1,786; 298,158 | 1,117; 230,145 | 518; 1,154 | 331 | 224 ms | 503 ms | 5.62 s |
+| `ba:100:3` | 1 | 4 | 202; 8,250 | 0; 0 | 0; 0 | 0 | 5.9 ms | 46 ms | 623 ms |
+|  | 5 | 6 | 590; 84,493 | 0; 0 | 0; 0 | 0 | 58 ms | 393 ms | 6.72 s |
+|  | 10 | 4 | 502; 33,894 | 25; 624 | 0; 0 | 0 | 17 ms | 1.24 s | 1.34 s |
+|  | 20 | 2 | 342; 85,702 | 70; 5,480 | 0; 0 | 0 | 59 ms | 15.6 s | 9.19 s |
+|  | 50 | 2 | 417; 98,344 | 197; 16,629 | 40; 42 | 85 | 84 ms | 17.7 s | 8.65 s |
+
+"Updates; rules" are the updates that occur in a rule and the rules, "in cyclic components" is what
+step 2 leaves, and "handed to the solver" is what steps 3 and 4 let through. The median synthesis
+time is the whole engine call of an input, analysis included, and "Z3, longest" is its longest run
+on a plain formula of the cell, reading the formula included. On `ba:50:2` with 50 flows the 20
+rule sets hold 298,158 rules. 230,145 of them lie in cyclic components. The solver is given 1,154
+and needs 331 conflicts in total, for 8 orders and 7 proofs that there is none.
+
+`halve-igp` starts from the doubled weights, so each of its inputs is the mirror image of the
+`double-igp` input with the same seed: the same rules with their two sides exchanged (compared
+rule by rule on four pairs of inputs), and the reverse of a safe order of one is a safe order of
+the other. Its table has the same counts of acyclic inputs, decompositions, proofs and inputs not
+analysed in every cell. The greedy order and the solver exchange an input or two in four cells
+(Abilene with 20 flows: 4 and 2 in place of 6 and 0; Abilene with 50: 2 and 1 in place of 3 and 0;
+`ba:50:2` with 20: 8 and 0 in place of 7 and 1; `ba:100:3` with 20: 0 and 1 in place of 1 and 0):
+the greedy order is built front to back, so the mirror image is a different problem for it.
+
+BGP scenarios: the seven scenarios with their reachability properties, with `--primary-prefix`, and
+with `--primary-prefix --waypoints-only` (`acquisition` and `split` take no primary prefix), on
+Abilene, `ba:100:3` and `ba:200:3` with 20 seeds and on `ba:450:3` and `ba:1000:3` with 5: 1,190
+inputs. The stringent rules are acyclic on 1,159 of them. The fallback runs on 27, all of them
+`fm2msrr --primary-prefix --waypoints-only`, and the decomposition settles every one, so the solver
+is not called:
+
+| Topology | Inputs | Stringent rules acyclic | Decomposition | Not analysed | Updates; rules | Longest fallback | Median synthesis | Z3, longest |
+|---|---|---|---|---|---|---|---|---|
+| `ba:100:3` | 20 | 13 | 7 | 0 | 1,806; 6,304 | 1.6 ms | 7.5 ms | 180 ms |
+| `ba:200:3` | 20 | 5 | 15 | 0 | 10,982; 119,938 | 23 ms | 77 ms | 3.19 s |
+| `ba:450:3` | 5 | 1 | 4 | 0 | 6,730; 64,060 | 29 ms | 1.73 s | 4.44 s |
+| `ba:1000:3` | 5 | 0 | 1 | 4 | 2,599; 18,992 | 30 ms | 1.76 s | 1.60 s |
+
+The four inputs that are not analysed exceed the node budget in the BGP task of the primary prefix,
+after 14 s to 21 s.
+
+Over the 1,690 inputs of both groups, `halve-igp` included, the fallback ran on 363. It found an
+order for 305 (227 by the decomposition alone, 57 by the greedy order, 21 by the solver) and proved
+for 58 that there is none. Of the 1,898,952 rules of these inputs 582,538 lie in cyclic components and 3,386 were handed
+to the solver, at most 316 for one input; the solver needed 1,179 conflicts in total and at most
+248 for one input. The fallback took 2.4 s in total and at most 0.22 s on one input. Z3 took 174 s
+in total on the plain formulas and at most 11.3 s on one, and agrees with the fallback on every
+one of the 363 inputs.
+
 ### What the main techniques bought
 
 Each row compares the tool with one technique missing: switched off where there is a switch,
@@ -844,10 +935,16 @@ scripts/igp.sh --max-cubes 1000000
 
 The fallback's tables (`Z3` names an SMT solver binary for the reference columns and can be left
 out; `RAW` keeps one line per input; a run that exceeds `LIMIT` seconds, 60 by default, is stopped
-and counted as such):
+and counted as such). The IGP rows of Abilene and `ba:50:2` take about 8 minutes with Z3, the rows
+of `ba:100:3` with ten seeds about 50 minutes, most of it on inputs that run into the limit, and
+the BGP scenarios about 5 minutes:
 
 ```bash
-Z3=/path/to/z3 RAW=igp.tsv scripts/fallback.sh igp
+Z3=/path/to/z3 RAW=igp.tsv TOPOLOGIES="abilene ba:50:2" scripts/fallback.sh igp
+```
+
+```bash
+Z3=/path/to/z3 RAW=igp100.tsv TOPOLOGIES=ba:100:3 SEEDS=10 scripts/fallback.sh igp
 ```
 
 ```bash
