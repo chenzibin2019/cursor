@@ -2,11 +2,13 @@
 //!
 //! A [`Ctx`] owns the BDD manager of one worker thread and the map between update ids and the
 //! manager's local variables. It is reset between tasks, so every task starts with an empty
-//! manager and allocates variables only for the updates it actually meets.
+//! manager and allocates variables only for the updates it meets (or, in an IGP run with the
+//! boundary order, for the updates the run predicts it will meet; see [`crate::igp::VarOrder`]).
 //!
-//! The BDD variable order is the kernel's private matter: nothing here depends on which variable
-//! is closer to the root. Cubes from `isop` are sorted before they leave this module, and the
-//! clauses of one violation are sorted too, so the output depends only on the functions.
+//! A variable goes on top of the order when it is allocated, so the sequence of first `lit`
+//! calls fixes the order. Nothing here depends on which variable is closer to the root. Cubes
+//! from `isop` are sorted before they leave this module, and the clauses of one violation are
+//! sorted too, so the output depends only on the cover.
 
 use cursor_bdd::{Bdd, Manager, Var, Visit};
 use cursor_model::{Presence, UpdateId};

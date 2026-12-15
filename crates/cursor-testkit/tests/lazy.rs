@@ -318,6 +318,7 @@ fn targeted_label_dags_give_the_same_violations() {
                 ecmp: it % 3 != 2,
                 max_nodes: usize::MAX,
                 collect: false,
+                ..IgpOptions::default()
             },
         };
         let mut ctx = Ctx::new(net.num_updates());
@@ -410,6 +411,7 @@ fn node_budget_holds_after_the_run_bgp() {
                 ecmp,
                 max_nodes: usize::MAX,
                 collect: false,
+                ..IgpOptions::default()
             },
         };
         // The task as the pipeline runs it, measured: nodes after the propagation, IGP runs,

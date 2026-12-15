@@ -76,6 +76,10 @@ pub struct Options {
     /// Conflict budget of the exact search; 0 means no limit. A count, not a time, so that the
     /// outcome does not depend on the machine ([`Error::SearchBudget`]).
     pub max_conflicts: u64,
+    /// Order of the BDD variables in every IGP run (connectivity, IGP and BGP tasks alike;
+    /// [`igp::VarOrder`]). The violations are the same functions under either order; time and
+    /// node counts are not.
+    pub igp_order: igp::VarOrder,
 }
 
 impl Default for Options {
@@ -89,6 +93,7 @@ impl Default for Options {
             egress_waypoints: false,
             fallback: true,
             max_conflicts: 1_000_000,
+            igp_order: igp::VarOrder::Boundary,
         }
     }
 }
@@ -823,6 +828,7 @@ fn run_task(
         ecmp: env.opts.ecmp,
         max_nodes: env.opts.max_bdd_nodes,
         collect: true,
+        order: env.opts.igp_order,
     };
     let mut out = TaskOutput::default();
     match task.kind {

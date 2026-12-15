@@ -100,7 +100,10 @@ Requirements:
 - **Variable order.** A new variable goes above all existing ones (the newest variable is the
   root-most). Guards grow by conjunction with literals of variables they do not mention yet, very
   often brand new ones; with the new variable on top that is a single node, with the new variable
-  at the bottom it would copy the guard. Code outside this crate must not depend on the order.
+  at the bottom it would copy the guard. The correctness of code outside this crate must not
+  depend on the order. Its size does: the IGP executor fixes a static order by allocating the
+  variables it expects in a chosen sequence before a run, first allocated at the bottom, last
+  allocated on top (section 7, "Variable order").
 - **Storage.** Nodes are 12 bytes (`var`, `lo`, `hi`) in a `Vec`. The unique table is open
   addressing over a flat `Vec<u32>` with a power-of-two capacity. The operation cache is
   direct-mapped and lossy. `and` is the hot path: no allocation, commutative operand normalization
@@ -485,8 +488,8 @@ conflicting rules with the property instances they come from, and writes the rul
 ## 6. `cursor-core::sym`
 
 ```rust
-pub struct VarMap { .. }     // update id <-> manager-local variable, allocated on first use;
-                             // reset costs O(variables used), not O(number of updates)
+pub struct VarMap { .. }     // update id <-> manager-local variable, allocated on first use
+                             // (or ahead of use, to fix an order); reset costs O(variables used)
 pub struct Ctx { pub mgr: Manager, pub vars: VarMap, pub stats: TaskStats, .. }   // one per worker thread
 impl Ctx {
     pub fn new(num_updates: usize) -> Ctx;
@@ -507,6 +510,13 @@ impl<V: Copy + Eq> Sym<V> {
 pub struct Cand<K, V> { pub key: K, pub val: V, pub guard: Bdd }
 pub fn sweep<K: Ord, V: Copy + Eq>(mgr: &mut Manager, cands: &mut [Cand<K, V>], out: &mut Sym<V>) -> Bdd;
 ```
+
+A variable is allocated by the first `lit` or `presence` call for its update and goes on top of
+the order (section 3). Whoever calls `lit` first therefore decides the order: without anything
+else it is the order of first use, the newest update on top. The IGP executor calls `lit` for
+the updates it predicts before it starts, in the boundary order of section 7, so that the order
+is static for the run; updates it meets without having predicted them are still allocated on
+first use, on top. Nothing in this module depends on the order; the clauses leave it sorted.
 
 `sweep` sorts the candidates by key (the key must be a total order, including the tie-break) and
 walks them once: `g = cand.guard AND NOT taken`; skip if empty; add `g` to the entry for `cand.val`;
@@ -555,7 +565,8 @@ pub struct LabelDag {
     pub by_node: Vec<SmallVec<[u32; 2]>>,    // label indices per node, ascending cost
     pub settled: Vec<Bdd>,                   // OR of a node's label guards = states in which it reaches d
 }
-pub struct IgpOptions { pub ecmp: bool, pub max_nodes: usize }
+pub enum VarOrder { FirstUse, #[default] Boundary }
+pub struct IgpOptions { pub ecmp: bool, pub max_nodes: usize, pub collect: bool, pub order: VarOrder }
 pub fn run(ctx: &mut Ctx, g: &Graph, dest: u32, targets: &[u32], opts: &IgpOptions,
            scratch: &mut IgpScratch, out: &mut LabelDag) -> Result<(), TaskTooLarge>;
 ```
@@ -626,6 +637,59 @@ collection only knows the handles of the run itself, so the option is for caller
 other handle into the manager during the run: the pipeline's own connectivity and IGP tasks set
 it, BGP tasks do not. Measured, the live share at the first collection is 65 to 94 percent on the
 instances that exceed the budget, so collecting buys little there.
+
+### Variable order
+
+The guards of a run are the same Boolean functions under every variable order, but their size is
+not, and on IGP inputs the order decides most of the time and memory of a run (and of the
+properties and covers that read its guards). With first-use allocation (section 6) the variables
+come in the order the run meets them, which on a large graph interleaves updates of distant parts
+of the network. `IgpOptions::order` selects between that order (`FirstUse`) and a static order
+computed before the run (`Boundary`, the default). Right after the cost bounds (`hi`, corridor)
+are known, and only if some link of the graph is dynamic:
+
+1. **Prediction.** `lo[y]` is the concrete distance from `y` to `d` with every link at its
+   smallest weight, over the same graph (in `run_within`, links with an end outside the node set
+   are ignored). A weight entry `(w, p)` of a link `x -> y` with `p` not `Always` is predicted iff
+   `y` can get a label (`y = d`, or `lo[y]` finite and `lo[y] <= bound[y]`) and
+   `lo[y] + w <= bound[x]`, where `bound` is the bound the run prunes with. This is the push rule
+   of the run with every cost replaced by its lower bound, so every update the run meets is
+   predicted. The converse need not hold, but on the generated inputs of the tests the two sets
+   were equal.
+2. **Corridor graph.** Vertices are the graph's nodes. Going through the links in ascending link
+   id and their weight entries in order, the first predicted entry of an update that has no
+   variable yet adds the edge `{x, y}` labelled with that update; later entries of the same update
+   are ignored. An update on several links is thus represented by its first link only, a
+   heuristic. Variables that already exist (in a BGP task, from earlier runs) keep their place.
+3. **Vertex sequence** (`order::BoundaryOrder`). The destination first, if it has an edge; then
+   repeatedly the unprocessed vertex with at least one edge and the smallest key
+   `(delta, rest, id)`. The boundary is the set of vertices with at least one processed and at
+   least one unprocessed edge; `rest` is the vertex's number of unprocessed edges and `delta` the
+   change of the boundary size if it were processed now: +1 per unprocessed edge to a vertex
+   without a processed edge and with more than one edge, -1 per unprocessed edge that is the last
+   unprocessed edge of a boundary vertex, and -1 if the vertex itself is on the boundary.
+   Processing a vertex makes all its edges processed. Each selection step looks at every
+   remaining vertex and its edges, so the sequence costs O(V * E) on the corridor graph.
+4. **Emission.** When a vertex is processed, its edges that are not processed yet are emitted
+   ordered by: other end already has a processed edge first, then other end id, then edge index.
+5. **Allocation.** `ctx.lit(u, true)` for the emitted updates in reverse emission order, so that
+   the destination's updates are allocated last and are on top of the order. Nothing is allocated
+   when fewer than two updates are predicted.
+
+Why a small boundary helps: the run grows its labels outward from `d`, and a label guard of a node
+far from `d` depends on the updates near `d` only through the distances they produce at the edge of
+the explored region. Read from the top of the order, the guard first branches on the updates near
+`d`; once those are fixed, what matters for the rest of the order is only the state they leave at
+the boundary between the processed and the unprocessed part of the corridor. A BDD has at most as
+many nodes per level as there are distinct such states, so keeping the boundary small at every
+step of the sequence keeps the guards small. The order is a heuristic: it can be worse than first
+use on some runs, and `FirstUse` remains available as the alternative
+(`Options::igp_order`, `cursor synth --igp-order`). Both orders are deterministic (no hash-map
+iteration, no timing), and the clauses derived from either describe the same functions; the
+covers, and with them the normalized rule lists, may differ, because a function has several
+irredundant prime covers. Measured on generated `double-igp` inputs on `ba:100:3` with five
+flows, the peak of a task went from 46.1 to 6.1 million nodes (seed 0) and from 33.2 to 3.0
+million (seed 1).
 
 The run is not the only place where nodes are created: the dynamic programs of section 8, the
 conjunctions with route guards and the cover extraction follow it. The pipeline therefore checks
@@ -864,7 +928,8 @@ pub struct Options { pub threads: usize /* 0 = all cores */, pub ecmp: bool,
                      pub skip_covered: bool /* default true; only synthesize reads it */,
                      pub egress_waypoints: bool /* default false; section 9, "Egress reading" */,
                      pub fallback: bool /* default true; only synthesize reads it */,
-                     pub max_conflicts: u64 /* default 1,000,000; 0 = no limit */ }
+                     pub max_conflicts: u64 /* default 1,000,000; 0 = no limit */,
+                     pub igp_order: igp::VarOrder /* default Boundary; every IGP run, section 7 */ }
 pub enum Corner { Initial, Target }
 pub struct UnsafeInstance { pub instance: usize, pub corner: Corner }
 pub struct Analysis { pub clauses: ClauseDb,                 // raw: instance order, provenance = index into net.properties
@@ -1146,7 +1211,8 @@ cursor gen <scenario> --topology <spec> [--seed N] [--weight-max W] [--egresses 
                       [--directed-updates] [--pretty] [-o FILE]
 cursor synth <FILE | -> [--threads N] [--no-ecmp] [--max-cubes N] [--max-nodes N]
                         [--no-skip-covered] [--egress-waypoints]
-                        [--no-fallback] [--max-conflicts N] [--smt2 FILE]
+                        [--no-fallback] [--max-conflicts N] [--igp-order first-use|boundary]
+                        [--smt2 FILE]
                         [--stats] [--rules] [--summary] [-o FILE]
 ```
 
@@ -1194,6 +1260,10 @@ fails. `scripts/sweep.sh` and `scripts/scale.sh` read the first seven fields int
 (`write_smt2`, section 5, update names in the comments) through the hook of `synthesize_with`:
 whenever the rules were derived, whatever the ordering then gives, and not when an end
 configuration is unsafe. An I/O error on it is a failure with exit code 1.
+
+`--igp-order` selects the variable order of every IGP run (`Options::igp_order`, section 7,
+"Variable order"): `boundary` (the default) or `first-use`. The rules describe the same functions
+either way; their number after normalization can differ.
 
 `--max-cubes` and `--max-nodes` are the two budgets of section 10 (`max_cubes_per_property`,
 `max_bdd_nodes`); a run that exceeds one says which option raises it. `--no-skip-covered` turns
@@ -1307,6 +1377,17 @@ Test-only. Contains the one place where configuration states are enumerated.
   instance is read by egress, nothing is deferred, no IGP run happens and every rule mentions
   session updates only; each sequence found, under either reading, passes the concrete walk
   under both.
+- **Variable order** (`cursor-core` unit tests of `order`, and `tests/order.rs`): the vertex
+  sequence and emission order on written-out graphs (path, star, cycle, two components, a start
+  without an edge, parallel edges): every edge once, the start's edges first, the tie-breaks,
+  the same result on reused buffers. On generated `double-igp` and `halve-igp` inputs (Abilene,
+  `ba:30:2`, `ba:50:2`): `analyze` under both orders reports the same unsafe instances and, per
+  instance, the same violation, compared as BDD handles after rebuilding each instance's
+  clauses as an OR of cubes in one fresh manager; `synthesize` succeeds or fails the same way and
+  each order found passes `check_sequence` and the concrete walk; and the updates predicted for a
+  run contain every update a first-use run meets (equal on all 54 runs of the test).
+  `examples/igp_profile.rs` (run by hand) prints, per destination and per instance, the run's,
+  the property's and the cover's time and node counts under either order.
 - **Concrete walk of larger orders** (`examples/walk.rs`, run by hand, not by the test suite):
   generates a scenario instance, runs `synthesize`, then builds each of the `n + 1`
   configurations along the returned sequence concretely and checks every property instance in

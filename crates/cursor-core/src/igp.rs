@@ -9,15 +9,22 @@
 //! The executor only ever sees a [`Graph`]. [`Graph::from_network`] is the weighted IGP graph;
 //! [`connectivity`] is a contracted graph for questions that only ask whether a node can reach
 //! another.
+//!
+//! Before a run on a dynamic graph, [`VarOrder::Boundary`] (the default) allocates the variables
+//! of the updates the run is predicted to meet in the boundary order of [`crate::order`], so
+//! that the guards are built under a static order chosen for the destination; with
+//! [`VarOrder::FirstUse`] variables are allocated as the run meets them.
 
 use std::cmp::{Ordering, Reverse};
 use std::collections::BinaryHeap;
 use std::ops::Range;
 
 use cursor_bdd::{Bdd, Visit};
-use cursor_model::{Network, Presence};
+use cursor_model::{Network, Presence, UpdateId};
+use serde::Serialize;
 use smallvec::SmallVec;
 
+use crate::order::BoundaryOrder;
 use crate::sym::Ctx;
 
 /// "No link" / "no label" marker in heap items.
@@ -356,6 +363,23 @@ impl LabelDag {
     }
 }
 
+/// How [`run`] orders the BDD variables of the updates it meets (design.md, section 7,
+/// "Variable order"). The guards are the same Boolean functions either way; only their size, and
+/// with it the time and the node budget, depends on the order.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum VarOrder {
+    /// A variable is allocated when the run first meets its update, and goes on top of the
+    /// order (the kernel puts the newest variable on top).
+    FirstUse,
+    /// Before the run, the updates it can meet are predicted from the cost bounds and their
+    /// variables allocated in the boundary order of [`crate::order`], so that the destination's
+    /// updates end up on top. Updates the prediction misses are allocated on first use. Only
+    /// for graphs with a dynamic link and at least two predicted updates without a variable.
+    #[default]
+    Boundary,
+}
+
 /// Options of the IGP executor.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct IgpOptions {
@@ -371,6 +395,8 @@ pub struct IgpOptions {
     /// context's literals, so set this only when the caller holds no other handle into the
     /// manager while the run is in progress.
     pub collect: bool,
+    /// Order of the BDD variables the run allocates.
+    pub order: VarOrder,
 }
 
 impl Default for IgpOptions {
@@ -379,6 +405,7 @@ impl Default for IgpOptions {
             ecmp: true,
             max_nodes: usize::MAX,
             collect: false,
+            order: VarOrder::default(),
         }
     }
 }
@@ -439,6 +466,18 @@ pub struct IgpScratch {
     is_target: Vec<bool>,
     /// Per node: inside the node set of [`run_within`]. All false between runs.
     mask: Vec<bool>,
+    /// Concrete distance to the destination with every link at its smallest weight, for the
+    /// prediction of the boundary order.
+    lo: Vec<u64>,
+    /// Per update: already an edge of the corridor graph. All false between runs.
+    seen: Vec<bool>,
+    /// Corridor graph of the boundary order: edges and the update of each.
+    corridor_edges: Vec<(u32, u32)>,
+    corridor_updates: Vec<UpdateId>,
+    /// Vertex sequence and emission order of the boundary order.
+    order: BoundaryOrder,
+    /// The updates of the boundary order in allocation order (the last one ends on top).
+    alloc: Vec<UpdateId>,
 }
 
 impl IgpScratch {
@@ -525,6 +564,132 @@ fn lower_bound_from(
             }
         }
     }
+}
+
+/// Concrete Dijkstra towards `dest` over every link that exists in some state, each at its
+/// smallest weight: `lo[y]`, a lower bound on `y`'s distance in every state. Writes into `out`.
+fn lower_bound_to(
+    g: &Graph,
+    dest: u32,
+    mask: Option<&[bool]>,
+    out: &mut [u64],
+    heap: &mut BinaryHeap<Reverse<(u64, u32)>>,
+) {
+    out.fill(INF);
+    heap.clear();
+    out[dest as usize] = 0;
+    heap.push(Reverse((0, dest)));
+    while let Some(Reverse((d, y))) = heap.pop() {
+        if d > out[y as usize] {
+            continue;
+        }
+        for &l in g.incoming(y) {
+            let x = g.links[l as usize].from;
+            if mask.is_some_and(|m| !m[x as usize]) {
+                continue;
+            }
+            let nd = d + u64::from(g.w_min[l as usize]);
+            if nd < out[x as usize] {
+                out[x as usize] = nd;
+                heap.push(Reverse((nd, x)));
+            }
+        }
+    }
+}
+
+/// Fills `scratch.alloc` with the boundary order of the variables (design.md, section 7,
+/// "Variable order"), in allocation order: the first update ends up at the bottom of the BDD
+/// order, the last on top. Needs `scratch.bound` from [`compute_bounds`] with the same
+/// arguments. Only updates without a variable in `ctx` are included.
+///
+/// 1. Prediction: a weight entry `(w, p)` of a link `x -> y` (both ends in the node set) with
+///    `p` not `Always` is predicted if `y` can get a label (`y` is `dest`, or
+///    `lo[y] <= bound[y]`) and `lo[y] + w <= bound[x]`. This is the push rule of the run with
+///    every cost replaced by its lower bound (a label of `y` has a cost of at least `lo[y]` and
+///    at most `bound[y]`), so every update the run meets is predicted.
+/// 2. Corridor graph: per predicted update, one edge between the ends of the first link (in
+///    ascending link id, then weight entry) whose entry predicts it. An update on several links
+///    is represented by its first link only; this is a heuristic, as is the whole order.
+/// 3. [`BoundaryOrder::compute`] from `dest` gives the emission order, the destination's
+///    updates first; it is reversed for allocation so that those end up on top.
+fn plan_boundary_order(
+    ctx: &Ctx,
+    g: &Graph,
+    dest: u32,
+    mask: Option<&[bool]>,
+    scratch: &mut IgpScratch,
+) {
+    let n = g.num_nodes();
+    let IgpScratch {
+        bound,
+        plain,
+        lo,
+        seen,
+        corridor_edges,
+        corridor_updates,
+        order,
+        alloc,
+        ..
+    } = scratch;
+    alloc.clear();
+    corridor_edges.clear();
+    corridor_updates.clear();
+    lo.resize(n, INF);
+    lower_bound_to(g, dest, mask, lo, plain);
+    seen.resize(ctx.vars.num_updates(), false);
+    let inside = |x: u32| mask.is_none_or(|m| m[x as usize]);
+    for link in &g.links {
+        let (x, y) = (link.from, link.to);
+        // A self-loop never lies on a shortest path and has no place in the corridor graph.
+        if x == y || !inside(x) || !inside(y) {
+            continue;
+        }
+        let ly = lo[y as usize];
+        if y != dest && (ly == INF || ly > bound[y as usize]) {
+            // `y` gets no label, so nothing is pushed over this link.
+            continue;
+        }
+        for &(w, p) in &link.weights {
+            let u = match p {
+                Presence::Always => continue,
+                Presence::Before(u) | Presence::After(u) => u,
+            };
+            if ly + u64::from(w) > bound[x as usize] {
+                continue;
+            }
+            if seen[u as usize] || ctx.vars.var_of(u).is_some() {
+                continue;
+            }
+            seen[u as usize] = true;
+            corridor_edges.push((x, y));
+            corridor_updates.push(u);
+        }
+    }
+    for &u in corridor_updates.iter() {
+        seen[u as usize] = false;
+    }
+    let emitted = order.compute(n, corridor_edges, dest);
+    alloc.extend(emitted.iter().rev().map(|&e| corridor_updates[e as usize]));
+}
+
+/// The updates a [`run`] towards `dest` with these targets and [`VarOrder::Boundary`] predicts
+/// and allocates before it starts, in allocation order (the last one ends up on top of the BDD
+/// order); updates that already have a variable in `ctx` are left out. The run skips the
+/// allocation when this has fewer than two updates. For tests and measurements.
+pub fn boundary_order<'a>(
+    ctx: &Ctx,
+    g: &Graph,
+    dest: u32,
+    targets: &[u32],
+    scratch: &'a mut IgpScratch,
+) -> &'a [UpdateId] {
+    assert!(
+        (dest as usize) < g.num_nodes(),
+        "destination outside the graph"
+    );
+    compute_bounds(g, dest, targets, None, scratch);
+    plan_boundary_order(ctx, g, dest, None, scratch);
+    &scratch.alloc
 }
 
 /// Fills `scratch.bound` (design.md, section 7): the upper bound `hi[x]`, tightened by the
@@ -672,6 +837,14 @@ fn run_impl(
     assert!((dest as usize) < n, "destination outside the graph");
     out.clear(n, dest);
     compute_bounds(g, dest, targets, mask, scratch);
+    if opts.order == VarOrder::Boundary && g.is_dynamic() {
+        plan_boundary_order(ctx, g, dest, mask, scratch);
+        if scratch.alloc.len() >= 2 {
+            for &u in &scratch.alloc {
+                ctx.lit(u, true);
+            }
+        }
+    }
 
     // Early exit bookkeeping: targets not yet settled in every state.
     let all = targets.is_empty();
@@ -927,6 +1100,7 @@ mod tests {
             ecmp: true,
             max_nodes: 1,
             collect: false,
+            order: VarOrder::Boundary,
         };
         let r = run(
             &mut ctx,

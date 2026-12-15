@@ -207,6 +207,7 @@ fn check_instance(net: &Network, it: usize, seen: &mut Seen) {
                 ecmp,
                 max_nodes: usize::MAX,
                 collect: false,
+                ..IgpOptions::default()
             };
             run(&mut ctx, &g, d, &[], &opts, &mut scratch, &mut full).unwrap();
             let mut reduced: Vec<(u32, Property, Bdd)> = Vec::new();

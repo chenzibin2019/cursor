@@ -1,0 +1,247 @@
+//! Where the IGP analysis spends its time and its BDD nodes, one line per destination and per
+//! property instance.
+//!
+//! ```text
+//! cargo run -p cursor-testkit --release --example igp_profile -- <scenario> <topology> \
+//!     [--flows F] [--seed S] [--max-nodes N] [--no-ecmp] [--order first-use|boundary] \
+//!     [--only ROUTER]
+//! ```
+//!
+//! Generates the instance as `cursor gen` does and runs, for every destination router of a
+//! property instance (or only `ROUTER`), the symbolic Dijkstra towards it with the sources as
+//! targets on the whole graph (no restriction by the block-cut tree), then each instance's
+//! violation and its cover. The work is the pipeline's, one destination after the other on one
+//! thread, with a fresh context per destination so that the counters are per destination. The
+//! run may garbage-collect (`collect` set); after the run and after every instance the manager is
+//! collected down to the label DAG.
+//!
+//! Per destination: targets, variables, labels, next hops, queue pushes and pruned pushes, time
+//! of the run, nodes in the manager after the run, the manager's peak, collections during the
+//! run, live nodes after a collection that keeps the label DAG. Per instance: labels of the
+//! source, time of the property's dynamic program, nodes and support of the violation, time of
+//! the cover (`Ctx::emit_clauses` into a fresh clause database), its cubes and literals, nodes in
+//! the manager. The last line sums the times; "over the node limit" counts the destinations
+//! whose run exceeded `--max-nodes`.
+
+use std::collections::BTreeMap;
+use std::process::ExitCode;
+use std::time::Instant;
+
+use cursor_core::fwd::{multipath_violation, waypoint_violation, FwdScratch};
+use cursor_core::igp::{self, Graph, IgpOptions, IgpScratch, LabelDag, VarOrder};
+use cursor_core::rules::ClauseDb;
+use cursor_core::sym::Ctx;
+use cursor_model::{Network, Property, PropertyKind, Target};
+use cursor_scenarios::{generate, topology, Params, Scenario};
+
+fn usage() -> ExitCode {
+    eprintln!(
+        "usage: igp_profile <scenario> <topology> [--flows F] [--seed S] [--max-nodes N] \
+         [--no-ecmp] [--order first-use|boundary] [--only ROUTER]"
+    );
+    ExitCode::from(2)
+}
+
+/// Command line.
+struct Args {
+    scenario: Scenario,
+    topology: String,
+    params: Params,
+    max_nodes: usize,
+    ecmp: bool,
+    order: VarOrder,
+    only: Option<String>,
+}
+
+fn parse(args: &[String]) -> Option<Args> {
+    let [scenario, topology, rest @ ..] = args else {
+        return None;
+    };
+    let mut a = Args {
+        scenario: scenario.parse().ok()?,
+        topology: topology.clone(),
+        params: Params::default(),
+        max_nodes: cursor_core::Options::default().max_bdd_nodes,
+        ecmp: true,
+        order: VarOrder::default(),
+        only: None,
+    };
+    let mut it = rest.iter();
+    while let Some(flag) = it.next() {
+        match flag.as_str() {
+            "--no-ecmp" => a.ecmp = false,
+            "--flows" => a.params.flows = it.next()?.parse().ok()?,
+            "--seed" => a.params.seed = it.next()?.parse().ok()?,
+            "--max-nodes" => a.max_nodes = it.next()?.parse().ok()?,
+            "--only" => a.only = Some(it.next()?.clone()),
+            "--order" => {
+                a.order = match it.next()?.as_str() {
+                    "first-use" => VarOrder::FirstUse,
+                    "boundary" => VarOrder::Boundary,
+                    _ => return None,
+                }
+            }
+            _ => return None,
+        }
+    }
+    Some(a)
+}
+
+fn describe(net: &Network, p: &Property) -> String {
+    match p.kind {
+        PropertyKind::Reachability => "reachability".to_string(),
+        PropertyKind::Waypoint { via } => format!("via {}", net.router_name(via)),
+        PropertyKind::MultiPath { min_paths } => format!("{min_paths} paths"),
+    }
+}
+
+fn main() -> ExitCode {
+    let argv: Vec<String> = std::env::args().skip(1).collect();
+    let Some(args) = parse(&argv) else {
+        return usage();
+    };
+    let spec = match topology(&args.topology, args.params.seed)
+        .and_then(|t| generate(args.scenario, &t, &args.params))
+    {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("{e}");
+            return ExitCode::from(2);
+        }
+    };
+    let net = match Network::from_spec(&spec) {
+        Ok(n) => n,
+        Err(e) => {
+            eprintln!("invalid instance: {e}");
+            return ExitCode::from(1);
+        }
+    };
+    let nu = net.num_updates();
+    println!(
+        "instance: {} {} seed {}: {} routers, {} updates, {} property instances",
+        args.scenario,
+        args.topology,
+        args.params.seed,
+        net.num_routers(),
+        nu,
+        net.properties.len()
+    );
+    let g = Graph::from_network(&net);
+    let mut tasks: BTreeMap<u32, Vec<(usize, Property)>> = BTreeMap::new();
+    for (i, p) in net.properties.iter().enumerate() {
+        if let Target::Router(d) = p.dst {
+            tasks.entry(d).or_default().push((i, *p));
+        }
+    }
+    let opts = IgpOptions {
+        ecmp: args.ecmp,
+        max_nodes: args.max_nodes,
+        collect: true,
+        order: args.order,
+    };
+    let total = Instant::now();
+    let (mut sum_run, mut sum_dp, mut sum_cover) = (0.0f64, 0.0f64, 0.0f64);
+    let (mut dests, mut failed, mut peak_all) = (0usize, 0usize, 0usize);
+    let mut scratch = IgpScratch::new();
+    let mut dag = LabelDag::new();
+    let mut fwd = FwdScratch::new();
+    let mut db = ClauseDb::new();
+    for (&dest, props) in &tasks {
+        if args
+            .only
+            .as_deref()
+            .is_some_and(|o| o != net.router_name(dest))
+        {
+            continue;
+        }
+        dests += 1;
+        let mut ctx = Ctx::new(nu);
+        let mut targets: Vec<u32> = props.iter().map(|&(_, p)| p.src).collect();
+        targets.sort_unstable();
+        targets.dedup();
+        let t = Instant::now();
+        let r = igp::run(&mut ctx, &g, dest, &targets, &opts, &mut scratch, &mut dag);
+        let run_s = t.elapsed().as_secs_f64();
+        sum_run += run_s;
+        let st = ctx.mgr.stats();
+        let after = ctx.mgr.num_nodes();
+        let peak = st.peak_nodes.max(after);
+        peak_all = peak_all.max(peak);
+        print!(
+            "dest {}: targets {}, vars {}, labels {}, hops {}, pushes {}, pruned {}, run {:.3} s, \
+             nodes {}, peak {}, collections {}",
+            net.router_name(dest),
+            targets.len(),
+            ctx.vars.num_vars(),
+            dag.labels.len(),
+            dag.edges.len(),
+            ctx.stats.heap_pushes,
+            ctx.stats.pruned_pushes,
+            run_s,
+            after,
+            peak,
+            st.gcs,
+        );
+        if let Err(e) = r {
+            println!(", OVER THE NODE LIMIT ({} of {})", e.nodes, e.limit);
+            failed += 1;
+            continue;
+        }
+        igp::collect_keeping(&mut ctx, &mut dag);
+        println!(", live {}", ctx.mgr.num_nodes());
+        for &(i, p) in props {
+            let t = Instant::now();
+            let viol = match p.kind {
+                PropertyKind::Reachability => !dag.settled[p.src as usize],
+                PropertyKind::Waypoint { via } => {
+                    waypoint_violation(&mut ctx.mgr, &dag, p.src, via, &mut fwd)
+                }
+                PropertyKind::MultiPath { min_paths } => {
+                    multipath_violation(&mut ctx.mgr, &dag, p.src, min_paths, &mut fwd)
+                }
+            };
+            let dp_s = t.elapsed().as_secs_f64();
+            sum_dp += dp_s;
+            let nodes = ctx.mgr.node_count(viol);
+            let support = ctx.mgr.support(viol).len();
+            let t = Instant::now();
+            db.clear();
+            let cubes = ctx
+                .emit_clauses(viol, 0, usize::MAX, &mut db)
+                .expect("no cube limit");
+            let cover_s = t.elapsed().as_secs_f64();
+            sum_cover += cover_s;
+            println!(
+                "  instance {i} {} -> {} {}: labels of the source {}, property {:.3} s, \
+                 violation {} nodes over {} variables, cover {:.3} s, {} cubes, {} literals, \
+                 manager {} nodes",
+                net.router_name(p.src),
+                net.router_name(dest),
+                describe(&net, &p),
+                dag.by_node[p.src as usize].len(),
+                dp_s,
+                nodes,
+                support,
+                cover_s,
+                cubes,
+                db.num_lits(),
+                ctx.mgr.num_nodes(),
+            );
+            peak_all = peak_all.max(ctx.mgr.stats().peak_nodes);
+            fwd.forget_handles();
+            igp::collect_keeping(&mut ctx, &mut dag);
+        }
+    }
+    println!(
+        "total {:.3} s: runs {:.3} s, properties {:.3} s, covers {:.3} s; {} destinations, {} over \
+         the node limit; largest peak {} nodes",
+        total.elapsed().as_secs_f64(),
+        sum_run,
+        sum_dp,
+        sum_cover,
+        dests,
+        failed,
+        peak_all
+    );
+    ExitCode::SUCCESS
+}

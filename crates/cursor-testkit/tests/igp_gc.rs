@@ -30,6 +30,7 @@ fn collection_during_a_run_keeps_the_results() {
             ecmp,
             max_nodes: usize::MAX,
             collect: false,
+            ..IgpOptions::default()
         };
         run(&mut a, &g, dest, &[], &free, &mut scratch, &mut full).unwrap();
         let made = a.mgr.num_nodes();
@@ -43,6 +44,7 @@ fn collection_during_a_run_keeps_the_results() {
             ecmp,
             max_nodes: made * 3 / 4,
             collect: true,
+            ..IgpOptions::default()
         };
         let gcs = b.mgr.stats().gcs;
         if run(&mut b, &g, dest, &[], &tight, &mut scratch, &mut dag).is_err() {

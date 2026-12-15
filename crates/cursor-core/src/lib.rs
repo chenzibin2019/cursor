@@ -10,6 +10,7 @@
 //!
 //! - [`sym`]: per-worker context (BDD manager, update variables), guarded values, `sweep`.
 //! - [`igp`]: the graph abstraction and the symbolic Dijkstra that builds a label DAG.
+//! - [`order`]: the boundary order of the BDD variables of an IGP run (graph part).
 //! - [`bgp`]: the route multiplexing graph, prefix classes and BGP selection (Eq. 6, Eq. 9).
 //! - [`fwd`]: waypoint and multi-path violations as dynamic programs over a label DAG.
 //! - [`blocks`]: biconnected components of the IGP graph and the reductions they allow.
@@ -23,6 +24,7 @@ pub mod bgp;
 pub mod blocks;
 pub mod fwd;
 pub mod igp;
+pub mod order;
 pub mod pipeline;
 pub mod sym;
 

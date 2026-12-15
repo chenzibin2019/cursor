@@ -82,6 +82,8 @@ updates):
 | 2 | usage error |
 | 1 | anything else: unreadable input, invalid model, a budget exceeded (`--max-cubes`, `--max-nodes`, `--max-conflicts`) |
 
+`synth --igp-order first-use|boundary` sets the BDD variable order of the IGP runs (default `boundary`, computed before each run).
+
 ## The four choices
 
 | | Choice | Why |

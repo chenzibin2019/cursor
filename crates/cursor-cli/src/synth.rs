@@ -7,7 +7,8 @@ use std::io::{BufWriter, Write as _};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use clap::Args;
+use clap::{Args, ValueEnum};
+use cursor_core::igp::VarOrder;
 use cursor_core::pipeline::{
     synthesize_with, Corner, Error, FallbackStats, Options, Output, UnsafeInstance,
 };
@@ -94,6 +95,9 @@ pub struct SynthArgs {
     /// Largest number of solver conflicts the exact search may spend; 0 means no limit.
     #[arg(long, value_name = "N", default_value_t = Options::default().max_conflicts)]
     pub max_conflicts: u64,
+    /// Order of the BDD variables in the IGP runs; the rules describe the same states either way.
+    #[arg(long, value_name = "ORDER", value_enum, default_value_t = IgpOrder::Boundary)]
+    pub igp_order: IgpOrder,
     /// Write the order rules as an SMT-LIB 2 script (QF_IDL, satisfiable iff a safe order
     /// exists) to FILE, whenever the rules were derived, whatever the ordering then gives.
     #[arg(long, value_name = "FILE")]
@@ -115,6 +119,24 @@ pub struct SynthArgs {
     /// Write the result to FILE instead of standard output.
     #[arg(short = 'o', long = "output", value_name = "FILE")]
     pub output: Option<PathBuf>,
+}
+
+/// `--igp-order`: the values of [`VarOrder`].
+#[derive(Copy, Clone, Debug, PartialEq, Eq, ValueEnum)]
+pub enum IgpOrder {
+    /// Allocated when the run first meets the update, newest on top
+    FirstUse,
+    /// Computed before each run from the updates it can meet
+    Boundary,
+}
+
+impl From<IgpOrder> for VarOrder {
+    fn from(o: IgpOrder) -> VarOrder {
+        match o {
+            IgpOrder::FirstUse => VarOrder::FirstUse,
+            IgpOrder::Boundary => VarOrder::Boundary,
+        }
+    }
 }
 
 /// What `--summary` reports; filled in as far as the run got.
@@ -207,6 +229,7 @@ fn run_inner(args: &SynthArgs, summary: &mut Summary) -> Result<(), Failure> {
         egress_waypoints: args.egress_waypoints,
         fallback: !args.no_fallback,
         max_conflicts: args.max_conflicts,
+        igp_order: args.igp_order.into(),
     };
     let mut rules = None;
     let mut smt2_result = Ok(());
