@@ -3,3 +3,4 @@
 # raw results are committed gzipped (eval/results/*.jsonl.gz).
 /eval/data/
 /eval/results/*.jsonl
+/eval/__pycache__/
