@@ -10,6 +10,11 @@ not), routing is computed once with those variables left symbolic, and every int
 carries a BDD that says in which configuration states it holds. The tool never builds or simulates a
 configuration state: not the 2^n possible ones, and not the n + 1 along the order it returns.
 
+The order is found in two steps, as in the paper. The level-based synthesis on the stringent rules
+comes first. If those rules are cyclic, the A-B rules themselves are solved exactly (the paper's SMT
+fallback): the tool returns an order, or proves that no safe order exists and names rules that
+exclude each other.
+
 Measured on 4 cores, for the scenario of the paper's scalability experiment (a full iBGP mesh
 becomes route-reflector clusters while the weight of every cross-cluster link is doubled;
 reachability of every prefix is preserved):
@@ -19,8 +24,8 @@ reachability of every prefix is preserved):
 | 450 | 101,653 | 23 ms | 98 ms |
 | 1,000 | 500,234 | 130 ms | 553 ms |
 
-[Results](#results) has the tables for the other scenarios, and [Limits](#limits) says where the
-tool stops: IGP weight changes are the hard case.
+[Results](#results) has the tables for the other scenarios and for the fallback, and
+[Limits](#limits) says where the tool stops: IGP weight changes are the hard case.
 
 ## Quick start
 
@@ -72,17 +77,19 @@ updates):
 |---|---|
 | 0 | an order was found |
 | 3 | the initial or the target configuration itself violates a property, so no order exists (`examples/fig3.json`) |
-| 4 | the stringent rules are cyclic: the paper's level-based synthesis finds no order, although one may exist |
+| 5 | no safe order exists: the stringent rules are cyclic and the fallback proved that no order satisfies the A-B rules; the message lists rules that exclude each other |
+| 4 | only with `--no-fallback`: the stringent rules are cyclic, so the level-based synthesis finds no order, although one may exist |
 | 2 | usage error |
-| 1 | anything else: unreadable input, invalid model, a budget exceeded (`--max-cubes`, `--max-nodes`) |
+| 1 | anything else: unreadable input, invalid model, a budget exceeded (`--max-cubes`, `--max-nodes`, `--max-conflicts`) |
 
-## The three choices
+## The four choices
 
 | | Choice | Why |
 |---|---|---|
 | Language | Rust (stable) | No garbage collector, explicit memory layout, monomorphized generics; rayon for the per-task parallelism. Every crate is `#![forbid(unsafe_code)]`. |
 | BDD engine | `cursor-bdd`, written in this repository | The workload is millions of small BDDs over a few variables each, drawn from 10^5 or more update variables, each living for one task. The kernel is built for that: one arena per task that is reset and not garbage-collected, variables numbered locally on first use, the newest variable on top of the order. |
 | Symbolic execution engine | `cursor-core`, written in this repository | Program-level engines (KLEE, angr, haybale) execute code one path at a time and ask an SMT solver at each branch. Here the "program" is fixed routing semantics and every branch condition is a Boolean function of the update variables, so a BDD decides it exactly and no solver is needed. `cursor-core` is a value-summary engine: every value is a set of guarded alternatives, merged at every join. |
+| Solver of the fallback | built in (`cursor-rules`): a CDCL SAT core with "the chosen order pairs have no cycle" as its theory | The paper hands the A-B rules to an SMT solver. Each rule is a disjunction of atoms "u before w", and an assignment is consistent iff the chosen pairs form no cycle, so a SAT core with one small theory decides it. Building it in lets the steps in front of it (Results, "The fallback on the A-B rules") drive it round by round, and the tool keeps no dependency outside Rust. `cursor synth --smt2` writes the paper's formula for any SMT-LIB solver; Z3 was the reference in the evaluation. |
 
 The BDD choice was made by measurement against OxiDD 0.13, a general-purpose BDD library in Rust
 with complement edges, on workloads shaped like this tool's (`cargo run -p cursor-bdd --release
@@ -126,6 +133,8 @@ instance (JSON): initial configuration, updates, properties
     BGP         route multiplexing graph, push propagation, tiered selection -> violation BDDs
   cover         prime irredundant cover of each violation -> clauses
   rules         normalize (dedup, subsumption) -> stringent rules -> levels -> sequence
+  fallback      only if the stringent rules are cyclic: the A-B rules, solved exactly
+                (settle by the stringent rules -> greedy order -> solver on violated rules)
   check         the sequence against every clause (linear; no routing is recomputed)
 ```
 
@@ -221,10 +230,11 @@ property of these instances, not a guarantee: a waypoint rule that nothing cover
 exactly in a second round.
 
 Without the reachability properties (`--waypoints-only`) nothing covers the waypoint rules, and on
-`fm2msrr` the default reading gives no order at any of the eight sizes. The stringent form of its
-rules is cyclic, or the exact analysis exceeds the node budget first:
+`fm2msrr` the stringent form of the default reading's rules is cyclic at six of the eight sizes; at
+the other two the exact analysis exceeds the node budget first. The table shows the level-based
+synthesis alone (`--no-fallback`):
 
-| Routers | Updates | Default reading | `--egress-waypoints` |
+| Routers | Updates | Default reading, `--no-fallback` | `--egress-waypoints` |
 |---|---|---|---|
 | 100 | 5,106 | cyclic rules (exit 4) after 16 ms | 1.5 ms; 108 rules |
 | 142 | 10,243 | cyclic rules after 97 ms | 2.2 ms; 644 rules |
@@ -273,8 +283,8 @@ the egress reading; at 1,000 routers 44 ms and 742 rules, 37 ms and 750 rules).
 | `split` | 35 updates; 16 rules; 1.5 ms | 38 updates; 19 rules; 1.2 ms | 170 updates; 50 rules; 1.3 ms | 758 updates; 175 rules; 1.8 ms | 3,684 updates; 715 rules; 3.4 ms |
 
 With seed 1 (`SEED=1 scripts/sweep.sh`) the BGP rows look the same (0.9 ms to 3.8 ms). Two IGP cells
-differ and are worth knowing: on `grid:5x5` both IGP scenarios end with cyclic stringent rules (exit
-code 4), and on `ba:100:3` they take 12.5 s and 11.9 s (1,491 distance labels, a peak of 18.3
+differ and are worth knowing: on `grid:5x5` both IGP scenarios have cyclic stringent rules (exit
+code 4 with `--no-fallback`), and on `ba:100:3` they take 12.5 s and 11.9 s (1,491 distance labels, a peak of 18.3
 million BDD nodes, 573 MB; 245 rules in 5 levels) where seed 0 takes 1.9 ms (287 labels, 3,805
 nodes, 9 rules in 2 levels). Each of these instances has a single waypoint flow.
 
@@ -284,7 +294,8 @@ Weight changes are where the symbolic execution works hardest: the guard of a di
 function of every weight on the path. `cargo run -p cursor-testkit --release --example igp_stress`
 doubles every link weight of a random sparse network (a spanning tree plus chords) or a grid and
 asks for five waypoint flows. One thread, weights drawn from 1 to 100, default budgets (the example
-is a separate binary and uses the system allocator):
+is a separate binary and uses the system allocator; it stresses the analysis and runs the
+level-based synthesis only, without the fallback):
 
 | Network | Updates | Outcome | Time | Labels | Peak BDD nodes | Cubes |
 |---|---|---|---|---|---|---|
@@ -296,6 +307,28 @@ is a separate binary and uses the system allocator):
 | sparse, 1,000 routers, 100 chords | 1,099 | an order in 3 levels | 1.8 s | 15,925 | 2,594,295 | 2,105 |
 | sparse, 5,000 routers, 500 chords | 5,499 | over the node budget | 43 s | | | |
 | sparse, 5,000 routers, 50 chords | 5,049 | an order in 2 levels | 9.5 ms | 5,863 | 15,854 | 1 |
+
+### The fallback on the A-B rules
+
+The stringent form of a rule (every update of `N` before every update of `P`) is stronger than the
+rule itself (some update of `N` before the last update of `P`), so the stringent rules can be cyclic
+although a safe order exists. The paper's fallback then solves the A-B rules directly: with `x_u`
+the position of update `u`, every rule becomes the disjunction of `x_u < x_w` over `u` in `N` and
+`w` in `P`, and an SMT solver finds positions or proves that there are none. The rules are exact (a
+state violates a property iff it violates a rule), so "no positions" means that no order of the
+updates is safe.
+
+`cursor synth` does this in steps, each of which is exact: none loses an order, none accepts a
+wrong one.
+
+| Step | What it does |
+|---|---|
+| 1. Stringent rules | The level-based synthesis. When it succeeds nothing below runs. |
+| 2. Settle by the stringent rules | The strongly connected components of the stringent graph are put in topological order. Updates outside a cyclic component keep the order the stringent rules give them. A rule with an update outside its component is satisfied by the order of the components alone, whatever happens inside. Only rules that lie inside one cyclic component remain; without the settled rules a component often falls apart, so the step is repeated inside it, and updates that no remaining rule holds back are taken off its ends. |
+| 3. Greedy order | Inside a remaining component an order is built one update at a time, taking only updates that cannot complete the `P` side of an unsatisfied rule. If it reaches the end, the order satisfies every rule by construction and no solver runs. |
+| 4. Rules on demand | Otherwise the solver starts with no rule at all. The candidate order (from step 3) is checked against every rule of the component; the eight smallest violated rules are handed to the solver, its answer is the next candidate, and so on. It ends when a candidate violates no rule, or when the rules handed over have no order on their own. Then the component has none, and those rules, shrunk to a minimal set, are the explanation. |
+| 5. Compact constraints | One Boolean per distinct pair "u before w", shared by every rule that has the pair; the theory is that the chosen pairs form no cycle. A rule with many pairs gets a hub node instead (`|N| + |P|` Booleans in place of `|N| * |P|`). |
+| 6. One sequence | The components in their topological order, each cyclic one replaced by the order found for it. Levels are derived from that order, and the complete sequence is checked against every rule, always. |
 
 ### What the main techniques bought
 
@@ -329,14 +362,15 @@ can differ, because a skipped instance contributes no rules of its own.
 
 ## Limits
 
-- **Cyclic stringent rules (exit code 4).** The level-based synthesis of the paper orders the
-  updates by the stringent form of the rules (every update of N before every update of P). That form
-  can be contradictory although a safe order exists; the paper's method has no answer then, and an
-  exact search over the A-B rules is not built. The error names one cycle and the rule behind each
-  of its steps. Where it shows:
-  - IGP scenarios with several waypoint flows, and sometimes with one. Orders found out of 20 seeds,
-    by number of flows (`double-igp`; `halve-igp` gives the same counts; every other run ends with
-    exit code 4):
+- **Cyclic stringent rules.** The level-based synthesis of the paper orders the updates by the
+  stringent form of the rules (every update of N before every update of P). That form can be
+  contradictory although a safe order exists. The fallback then decides exactly (Results, "The
+  fallback on the A-B rules"). Deciding the A-B rules is NP-complete in general ("b between a and c"
+  is two such rules), so the search has a conflict budget (`--max-conflicts`; exit code 1 when it is
+  spent). Where the stringent rules are cyclic:
+  - IGP scenarios with several waypoint flows, and sometimes with one. Seeds out of 20 whose
+    stringent rules are acyclic, by number of flows (`double-igp`; `halve-igp` gives the same
+    counts):
 
     | Topology | 1 flow | 2 flows | 3 flows | 5 flows |
     |---|---|---|---|---|
@@ -401,11 +435,11 @@ can differ, because a skipped instance contributes no rules of its own.
 - **Input** is this repository's JSON model. There is no parser for vendor configurations, and
   Topology Zoo files have to be supplied (`gml:<path>`). On large instances reading the input is
   most of the run (see the phase table above).
-- **A failed run reports no counters.** `--stats` adds them to the output, and a run that fails
-  writes none.
-- **Not built**, by the agreed scope: an exact search when the stringent rules are cyclic, the
-  Snowcap baseline, and the paper's comparison of the sequence spaces of A-B and stringent rules
-  (Fig. 10).
+- **A failed run reports few counters.** `--stats` adds them to the output, and a run that fails
+  writes none. `--summary` still prints its line, with the number of rules once they were derived
+  and, when the fallback ran, what it did.
+- **Not built**, by the agreed scope: the Snowcap baseline, and the paper's comparison of the
+  sequence spaces of A-B and stringent rules (Fig. 10).
 
 ## What makes it fast
 
@@ -424,6 +458,7 @@ can differ, because a skipped instance contributes no rules of its own.
 | Prime irredundant covers, deduplication, subsumption | raw DNF | fewer and shorter clauses, so weaker stringent rules and fewer avoidable cycles |
 | Skipping instances that are already covered | computing every violation | a waypoint instance whose relaxed violation is implied by the rules of other instances needs no IGP analysis |
 | One hub node per rule, Kahn's algorithm with longest-path layering | iterative align-and-push | levels in linear time |
+| Fallback: settle rules by the stringent order of the components, a checked greedy order, and only then a solver that gets the rules its candidate order violates | one SMT problem over every A-B rule | the solver sees a few rules of a few components, or nothing (Results, "The fallback on the A-B rules") |
 | Flat layouts (CSR graphs, clause arena, inline small vectors), fat LTO | pointer-heavy structures | constant factors |
 | mimalloc as the allocator of the binary; the model's lookup tables with a fast hash, sized once | the system allocator; SipHash tables that grow | reading an instance is millions of small allocations and lookups, and on large instances it is most of the run (Results, "What the main techniques bought") |
 
@@ -507,6 +542,8 @@ point to always be chosen"; `--waypoints-only` then drops the reachability prope
 | Eq. 6 evaluated per node over all in-edges | pushed along out-edges of routers that have a route | same routes; checked against a pull-form transcription |
 | Raw DNF of the violation | prime irredundant cover, then deduplication and subsumption | same violation set, fewer and shorter clauses |
 | Levels by repeated align-and-push | Kahn's algorithm with longest-path layering | the fixpoint that process converges to, in one pass |
+| Fallback: the A-B rules of all clauses as one SMT problem | the same problem behind three exact steps (settle by the stringent rules, greedy order, rules added only when violated), with a built-in solver | same verdicts, checked against Z3 on the paper's formula; far fewer constraints reach the solver |
+| The fallback returns positions `x_u` | levels derived from the found order | the output keeps one format: level 0 first, any order inside a level |
 | A client- or eBGP-learned route is "always preferred" (BiNode) | implemented as the first step of the ranking | makes the BiNode announcement rule exact; it is also where the model differs from a network whose policies break that assumption |
 
 ## Where the implementation differs from the plan
@@ -536,8 +573,12 @@ point to always be chosen"; `--waypoints-only` then drops the reachability prope
 - Levels are numbered in the order of application, level 0 first.
 - The randomized tests use a seeded generator in the repository (SplitMix64) instead of `proptest`,
   so a failure is reproduced by its seed and the tests add no dependency.
-- `synth` has exit codes of its own for an unsafe end configuration (3) and for cyclic stringent
-  rules (4); the plan only had the error messages.
+- `synth` has exit codes of its own for an unsafe end configuration (3), for "no safe order exists"
+  (5) and, with `--no-fallback`, for cyclic stringent rules (4); the plan only had the error
+  messages.
+- The plan's scope left out an exact search for cyclic stringent rules. It was added afterwards as
+  the paper's fallback on the A-B rules, with a built-in solver in place of an SMT solver (Results,
+  "The fallback on the A-B rules").
 
 ## Tests
 
@@ -545,7 +586,7 @@ point to always be chosen"; `--waypoints-only` then drops the reachability prope
 ./ci.sh
 ```
 
-runs formatting, lints and `cargo test --workspace --release` (145 tests). The layers:
+runs formatting, lints and `cargo test --workspace --release` (163 tests). The layers:
 
 1. **BDD kernel against truth tables**: every operation, exhaustively for small functions and on
    random expressions; covers are checked to equal the function, with every cube prime and none
@@ -565,6 +606,15 @@ runs formatting, lints and `cargo test --workspace --release` (145 tests). The l
 6. **Scenario instances**: every scenario on small topologies; each returned order is walked and
    every prefix of it checked concretely.
 7. **Determinism**: identical output for 1 and 4 threads.
+8. **The fallback, on generated scenarios only**: 24 inputs from the generators (`double-igp` and
+   `halve-igp` on `abilene` and `ba:50:2` with 20 and 50 flows, `fm2msrr` waypoints on `ba:100:3`),
+   all with cyclic stringent rules. Every step of the fallback is reached on a named input. Orders
+   are checked against every rule and walked concretely at every prefix; on Abilene the verdict,
+   order or no order, is compared with the exhaustive search over all 2^14 configurations; a
+   reported set of conflicting rules is confirmed by a search over all orders of the updates it
+   involves; each step switched off in turn gives the same verdicts. With `CURSOR_Z3` set to an SMT
+   solver binary, its verdict on the exported formula is compared on every input. Tests on
+   hand-written and random networks run with the fallback off.
 
 Beyond the test suite, the test kit has an example that checks the order of a larger instance end to
 end. It generates the instance, synthesizes, then builds each of the n + 1 configurations along the
@@ -627,7 +677,7 @@ routers):
 ```
 
 `--summary` prints one line on standard error: routers, updates, rules, levels, exit code and the
-engine time in seconds. `--stats` adds the counters (labels, BDD nodes, cubes, deferred and covered
+engine time in seconds, then what the fallback did and its counters (`-` when it did not run). `--stats` adds the counters (labels, BDD nodes, cubes, deferred and covered
 instances) and the time of every phase to the output file. Leave out `--egress-waypoints` for the
 default reading, and add `--no-skip-covered` to compute every waypoint instance.
 
@@ -644,6 +694,28 @@ sed 's/{"reachability":{"src":"\*","prefix":"shared"}}/{"multipath":{"src":"*","
 
 ```bash
 ./target/release/cursor synth exact.json --stats --summary -o exact.out.json
+```
+
+The fallback's tables (`Z3` names an SMT solver binary for the reference columns and can be left
+out; `RAW` keeps one line per input; a run that exceeds `LIMIT` seconds, 60 by default, is stopped
+and counted as such):
+
+```bash
+Z3=/path/to/z3 RAW=igp.tsv scripts/fallback.sh igp
+```
+
+```bash
+Z3=/path/to/z3 RAW=bgp.tsv scripts/fallback.sh bgp
+```
+
+One input by hand, with the fallback's counters and the paper's formula for an external solver:
+
+```bash
+./target/release/cursor gen double-igp --topology abilene --flows 20 --seed 1 -o igp.json
+```
+
+```bash
+./target/release/cursor synth igp.json --stats --summary --smt2 igp.smt2
 ```
 
 The other tables:
@@ -674,7 +746,8 @@ cargo run -p cursor-bdd --release --example gate
 crates/
   cursor-bdd/        BDD engine: complement edges, per-task arena, prime covers
   cursor-model/      JSON spec, lowered model with guarded facts, validation
-  cursor-rules/      clause database, normalization, stringent levels, sequence check
+  cursor-rules/      clause database, normalization, stringent levels, sequence check; the fallback:
+                     exact search on the A-B rules (SAT core, acyclicity theory), SMT-LIB export
   cursor-core/       symbolic execution: sym, igp, blocks, fwd, bgp, pipeline
   cursor-scenarios/  topologies and the nine scenario generators
   cursor-cli/        the `cursor` binary: gen, synth
@@ -684,4 +757,5 @@ docs/design.md       implementation notes: interfaces, algorithms, why each prun
 examples/            small instances
 scripts/scale.sh     the scaling table
 scripts/sweep.sh     every scenario on a list of topologies, one table
+scripts/fallback.sh  the fallback's tables: what settles each input, what reaches the solver
 ```
