@@ -593,8 +593,9 @@ no rules of its own.
   the second twelve, run with three times the nodes, exceeds that budget as well, after 159 s, and
   for its destination the answer is the obstacle: with four of its 155 updates fixed to one of
   their sixteen values, the violation of that one case already has 7.19 million BDD nodes and
-  273,510 cubes (`docs/design.md`, section 7). A rule is one cube, so a method that lists the rules
-  is bound by their number.
+  273,510 cubes (`docs/design.md`, section 7). A search for a better variable order, tried there
+  as well, makes three of the decided inputs two to three times faster and decides none of the 24.
+  A rule is one cube, so a method that lists the rules is bound by their number.
 - **A prefix announced by many routers.** The violation of "some route to the prefix" is the
   conjunction of "no route from e" over the announcing routers e, and its cover, one A-B rule per
   cube, grows quickly with their number (`fm2msrr --shared-prefix`):

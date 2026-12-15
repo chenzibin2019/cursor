@@ -1000,7 +1000,7 @@ instead of 129 s and the destination 14 s instead of 141 s, and r97 of `--flows 
 takes 20 s instead of 34 s (one destination at a time, the view's order in both).
 
 **Measured and not built.** With the covers fast, the rounds are most of a hard destination, and
-the destinations that still fail are over the node budget in a run. Three measurements on
+the destinations that still fail are over the node budget in a run. Four measurements on
 `double-igp ba:100:3`, one destination at a time, decided what was left alone:
 
 - *Where the rounds spend their time.* The last two to four rounds cost as much as the final
@@ -1026,6 +1026,24 @@ the destinations that still fail are over the node budget in a run. Three measur
   cases tried still exceed the budget in the run, and the third ends its run with 29 million live
   nodes and does not finish its property within 200 s. A destination that remains over the
   budget is limited by the size of its violation, not by how the run is organized.
+- *A search for a better boundary order.* The vertex sequence of the boundary order was improved by
+  simulated annealing from the greedy sequence (swaps, moves and reversals of a segment, a fixed
+  seed) on the cost `sum over steps of (edges emitted at the step) * 4^frontier`, where the frontier
+  is the number of vertices with a processed and an unprocessed edge while the step's vertex is
+  processed. With 200,000 moves the largest frontier of a corridor graph of 42 to 62 vertices falls
+  by 0 to 3 vertices (from 14 to 11 at 47 vertices and 100 edges) and the cost by a factor between
+  1.2 and 80. In the tool, with 50,000 moves per order, on the 50 generated `ba:100:3` inputs of
+  `scripts/igp.sh` and 60 s each, the same 26 inputs are decided. They take 51 s in place of 82 s in
+  total, and the gain is in three inputs (31.8 s to 13.6 s, 12.7 s to 5.0 s, 12.0 s to 4.2 s); the
+  inputs under one second are slower, by the search itself. The other 24 stay undecided, 14 over the
+  node budget and 10 over the cube limit, though sooner: they stop after 770 s in total and at most
+  70 s each, against 1,277 s and at most 117 s without the search. r52 of `--flows 5 --seed 6` now
+  exceeds the budget in an earlier round (134 updates, after 47 s), r78 of `--flows 5 --seed 7` in
+  the round with 100 updates after 27 s. The effect on one input is erratic: with 5,000, 20,000 and
+  50,000 moves four heavy inputs take 18.3 s, 14.5 s and 12.6 s (27.4 s without the search), 8.5 s,
+  4.8 s and 4.7 s (12.9 s), 6.2 s, 6.4 s and 6.2 s (5.8 s), and 4.7 s, 6.9 s and 3.5 s (4.2 s). The
+  frontier predicts the size of the guards only roughly, and no undecided input becomes decided, so
+  the greedy sequence stays.
 
 ## 8. `cursor-core::fwd`: properties over a label DAG
 
