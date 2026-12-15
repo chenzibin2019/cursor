@@ -8,7 +8,8 @@
 #        waypoint flows.
 #   bgp  the seven BGP scenarios on abilene, ba:100:3, ba:200:3, ba:450:3 and ba:1000:3 with the
 #        reachability properties (reach), with --primary-prefix (both) and with --primary-prefix
-#        --waypoints-only (waypoint).
+#        --waypoints-only (waypoint); acquisition and split take no primary prefix and run with
+#        the reachability properties only.
 # Environment:
 #   TOPOLOGIES topology specs that replace the list above, separated by spaces
 #   SEEDS      seeds per cell, counted from 0 (default 20)
@@ -141,6 +142,10 @@ for sc in "${scenarios[@]}"; do
             ba:450:3 | ba:1000:3) count="$big_seeds" ;;
         esac
         for param in "${params[@]}"; do
+            # A primary prefix does not apply to these two scenarios.
+            case "$sc:$param" in
+                acquisition:both | acquisition:waypoint | split:both | split:waypoint) continue ;;
+            esac
             for seed in $(seq 0 $((count - 1))); do
                 index=$((index + 1))
                 printf '%s %s %s %s %s %s\n' "$index" "$group" "$sc" "$topo" "$param" "$seed"
