@@ -376,19 +376,49 @@ def run_z3(z3, smt2, tmp, cap, mem_gb):
             "detail": None if verdict in ("sat", "unsat") else " ".join(first)[:300]}
 
 
+MODEL_RE = re.compile(r"\(define-fun x(\d+) \(\) Int\s+(?:\(- (\d+)\)|(\d+))\s*\)")
+
+
+def z3_order(z3, smt2, tmp, num_updates, cap, mem_gb):
+    """Z3's model of the paper's formula as an order: the updates of the formula by their
+    position x<i> (ties by index; a tie never meets a rule, whose atoms are strict), then the
+    updates that no rule names, which may stand anywhere. Written to tmp/z3.order."""
+    with_model = tmp / "model.smt2"
+    with open(smt2) as fi, open(with_model, "w") as fo:
+        shutil.copyfileobj(fi, fo)
+        fo.write("(get-model)\n")
+    outp = tmp / "z3model.out"
+    with open(outp, "w") as fo:
+        r = run_process([z3, "-smt2", str(with_model)], cap=cap, mem_bytes=int(mem_gb * 2**30),
+                        stdout=fo, stderr=subprocess.STDOUT)
+    text = outp.read_text(errors="replace")
+    if r["code"] is None or not text.startswith("sat"):
+        return None
+    pos = {}
+    for m in MODEL_RE.finditer(text):
+        pos[int(m.group(1))] = -int(m.group(2)) if m.group(2) else int(m.group(3))
+    declared = sorted(pos, key=lambda i: (pos[i], i))
+    order = declared + [i for i in range(num_updates) if i not in pos]
+    path = tmp / "z3.order"
+    path.write_text(" ".join(map(str, order)) + "\n")
+    return path
+
+
 WALK_RE = re.compile(r"walk: (\d+) configurations, (\d+) property checks, (\d+) violated")
 
 
-def walk(inp, reversed_=False, cap=1800.0):
+def walk(inp, reversed_=False, order=None, cap=1800.0):
     """The concrete walk of `crates/cursor-testkit/examples/walk.rs`: regenerates the input,
-    synthesizes, and checks every property in each configuration along the order. Test code;
-    the tool does not link it."""
+    synthesizes (or reads `order`, a file of update indices), and checks every property in each
+    configuration along the order. Test code; the tool does not link it."""
     flags = list(inp["gen_flags"])
     if "--egress-waypoints" in inp["synth_flags"]:
         flags.append("--egress-waypoints")
     cmd = [str(WALK), inp["scenario"], inp["topology"], *flags, "--seed", str(inp["seed"])]
     if reversed_:
         cmd.append("--reversed")
+    if order is not None:
+        cmd += ["--order", str(order)]
     with tempfile.TemporaryFile("w+") as fo:
         r = run_process(cmd, cap=cap, stdout=fo, stderr=subprocess.STDOUT)
         fo.seek(0)
@@ -607,6 +637,11 @@ def run_fallback(args):
                 ours = {"none": "unsat", "conflict-budget": "unknown"}.get(rec["outcome"], "sat")
                 z["agrees"] = None if z["verdict"] not in ("sat", "unsat") else z["verdict"] == ours
                 rec["z3"] = z
+            if (rec.get("z3", {}).get("verdict") == "sat" and rec["updates"] <= args.walk_max):
+                # The paper's route literally: Z3's model of the A-B rules, as an order, walked.
+                order = z3_order(args.z3, smt2, tmp, rec["updates"], args.z3_cap, args.z3_mem_gb)
+                rec["walk_z3"] = (walk(inp, order=order) if order else
+                                  {"ok": False, "detail": "no model from Z3"})
         if rec["outcome"] in ORDER and rec["updates"] <= args.walk_max:
             rec["walk"] = walk(inp)
             if reversed_left > 0 and rec["rules"]:
@@ -622,6 +657,8 @@ def run_fallback(args):
             raise SystemExit(f"{inp['id']}: Z3 says {z['verdict']}, the fallback {rec['outcome']}")
         if w and not w["ok"]:
             raise SystemExit(f"{inp['id']}: the walk of the order failed: {w}")
+        if rec.get("walk_z3") and not rec["walk_z3"]["ok"]:
+            raise SystemExit(f"{inp['id']}: the walk of Z3's order failed: {rec['walk_z3']}")
         if rec.get("walk_reversed", {}).get("violated") == 0:
             raise SystemExit(f"{inp['id']}: the reversed control found no violation")
 

@@ -193,8 +193,9 @@ OUTCOME_NOTE = (
     "*Analysed*: a rule set was derived and ordered (the stringent rules, the fallback, or a "
     "proof that no safe order exists). *Trivial*: no rule at all, so every order is safe. "
     "*Fallback, no solver*: settled by the decomposition or the greedy order. *Not analysed*: "
-    "a cube or BDD node budget, an unsafe end configuration, the fallback's conflict budget or "
-    "the safety cap. Shares are of the analysed inputs; *stringent fails where an order "
+    "a cube or BDD node budget, the limit of 60 s per input, the fallback's conflict budget, or "
+    "an end configuration that is itself unsafe. Shares are of the analysed inputs; *stringent "
+    "fails where an order "
     "exists* is of the analysed inputs that have a safe order; *solver called* counts the "
     "solver's orders and its proofs that none exists. Inputs the generator cannot build "
     "(for example, too few waypoint flows on a tiny network) are left out.")
@@ -343,23 +344,29 @@ def e3_tables(fb):
 
     t = Table("e3_checks", "E3. Checks: Z3 on the paper's formula, and the concrete walks",
               ["family", "topologies", "inputs", "Z3 agrees", "Z3 over the cap",
-               "Z3 time, median", "Z3 time, max", "orders walked", "configurations walked",
-               "property checks", "violated"],
+               "Z3 time, median", "Z3 time, max", "CURSOR's orders walked",
+               "configurations walked", "property checks", "violated", "Z3's orders walked",
+               "violated, Z3's orders"],
               "Z3 gets the plain formula of `cursor synth --smt2` (one integer per update, one "
               "disjunction per rule) with 300 s and 12 GB; its time includes reading the file. "
               "The walk (`cursor-testkit`, example `walk`: test code that the tool does not "
-              "link) builds every configuration along the returned order concretely and checks "
-              "every property in it; orders of more than 25,000 updates are not walked.")
+              "link) builds every configuration along an order concretely and checks every "
+              "property in it. It walks the order that CURSOR returns, and the order read from "
+              "Z3's model (the updates by their position `x<i>`). Orders of more than 25,000 "
+              "updates are not walked.")
     for name, cls, recs in groups:
         z = [r["z3"] for r in recs if r.get("z3")]
         zs = [x["s"] for x in z if x["verdict"] in ("sat", "unsat")]
         w = [r["walk"] for r in recs if r.get("walk")]
+        wz = [r["walk_z3"] for r in recs if r.get("walk_z3")]
         t.add(name, cls, fmt_int(len(recs)), fmt_int(sum(1 for x in z if x.get("agrees"))),
               fmt_int(sum(1 for x in z if x["verdict"] == "over-cap")), fmt_time(median(zs)),
               fmt_time(max(zs, default=None)), fmt_int(len(w)),
               fmt_int(sum(x.get("configurations", 0) for x in w)),
               fmt_int(sum(x.get("checks", 0) for x in w)),
-              fmt_int(sum(x.get("violated", 0) for x in w)))
+              fmt_int(sum(x.get("violated", 0) for x in w)), fmt_int(len(wz)),
+              fmt_int(sum(x.get("violated") or 0 for x in wz)
+                      + sum(1 for x in wz if x.get("violated") is None)))
     tables.append(t)
 
     t = Table("e3_anatomy", "E3. Where the cycles come from",

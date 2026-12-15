@@ -4,7 +4,7 @@
 //! ```text
 //! cargo run -p cursor-testkit --release --example walk -- <scenario> <topology> \
 //!     [--shared-prefix] [--primary-prefix] [--waypoints-only] [--egress-waypoints] \
-//!     [--egresses K] [--flows F] [--seed S] [--threads N] [--reversed]
+//!     [--egresses K] [--flows F] [--seed S] [--threads N] [--reversed] [--order FILE]
 //! ```
 //!
 //! Generates the instance with `cursor-scenarios`, runs `synthesize` (with the exact search on
@@ -15,6 +15,9 @@
 //! `--egress-waypoints` the instances read by egress are also checked under that reading.
 //! `--reversed` walks the sequence backwards instead: a control that shows the check finding
 //! violations, since that order breaks the rules of every scenario that has any.
+//! `--order FILE` walks the order in `FILE` instead of synthesizing one: the update indices of
+//! the instance, separated by white space, every index once. It checks orders found outside the
+//! tool, such as one read from an SMT solver's model of the paper's formula (`--smt2`).
 //!
 //! This is test code (design.md, ground rule 1): it walks one sequence, it does not search, and
 //! the tool does not link it. Every configuration is evaluated from scratch, so the cost is
@@ -37,7 +40,7 @@ use cursor_testkit::brute::{prefix_assignment, State};
 
 fn usage() -> ExitCode {
     eprintln!(
-        "usage: walk <scenario> <topology> [--shared-prefix] [--primary-prefix] [--waypoints-only] [--egress-waypoints] [--egresses K] [--flows F] [--seed S] [--threads N] [--reversed]"
+        "usage: walk <scenario> <topology> [--shared-prefix] [--primary-prefix] [--waypoints-only] [--egress-waypoints] [--egresses K] [--flows F] [--seed S] [--threads N] [--reversed] [--order FILE]"
     );
     ExitCode::from(2)
 }
@@ -78,6 +81,7 @@ fn main() -> ExitCode {
     let mut opts = Options::default();
     let mut threads = std::thread::available_parallelism().map_or(1, |n| n.get());
     let mut reversed = false;
+    let mut order_file: Option<String> = None;
     let mut i = 2;
     while i < args.len() {
         match args[i].as_str() {
@@ -86,6 +90,10 @@ fn main() -> ExitCode {
             "--waypoints-only" => params.waypoints_only = true,
             "--egress-waypoints" => opts.egress_waypoints = true,
             "--reversed" => reversed = true,
+            "--order" if i + 1 < args.len() => {
+                order_file = Some(args[i + 1].clone());
+                i += 1;
+            }
             "--egresses" | "--flows" | "--seed" | "--threads" if i + 1 < args.len() => {
                 let Ok(v) = args[i + 1].parse::<u64>() else {
                     return usage();
@@ -128,53 +136,82 @@ fn main() -> ExitCode {
         net.properties.len()
     );
 
-    let t = Instant::now();
-    let out = match synthesize(&net, &opts) {
-        Ok(out) => out,
-        Err(e) => {
-            let text = e.describe(&net).to_string();
-            let short: String = text.chars().take(600).collect();
-            let what = match &e {
-                Error::NoSafeOrder { clauses, .. } => {
-                    format!("no safe order exists ({} conflicting rules)", clauses.len())
+    let sequence: Vec<u32> = if let Some(path) = &order_file {
+        let text = match std::fs::read_to_string(path) {
+            Ok(t) => t,
+            Err(e) => {
+                eprintln!("{path}: {e}");
+                return ExitCode::from(2);
+            }
+        };
+        let mut seq = Vec::with_capacity(nu);
+        for tok in text.split_whitespace() {
+            match tok.parse::<u32>() {
+                Ok(v) => seq.push(v),
+                Err(_) => {
+                    eprintln!("{path}: {tok} is not an update index");
+                    return ExitCode::from(2);
                 }
-                Error::SearchBudget { limit, .. } => {
-                    format!("the exact search reached its budget of {limit} conflicts")
-                }
-                _ => "no order".to_string(),
-            };
-            println!("synthesize: {what}: {short}");
-            return ExitCode::from(1);
+            }
         }
-    };
-    println!(
-        "synthesize: {} rules, {} levels, {:.3?}",
-        out.clauses.len(),
-        out.levels.len(),
-        t.elapsed()
-    );
-    if let Some(f) = &out.stats.fallback {
+        let mut sorted = seq.clone();
+        sorted.sort_unstable();
+        if sorted != (0..nu as u32).collect::<Vec<_>>() {
+            eprintln!("{path}: not every update index 0..{nu} exactly once");
+            return ExitCode::from(2);
+        }
+        println!("order: {nu} updates read from {path}");
+        seq
+    } else {
+        let t = Instant::now();
+        let out = match synthesize(&net, &opts) {
+            Ok(out) => out,
+            Err(e) => {
+                let text = e.describe(&net).to_string();
+                let short: String = text.chars().take(600).collect();
+                let what = match &e {
+                    Error::NoSafeOrder { clauses, .. } => {
+                        format!("no safe order exists ({} conflicting rules)", clauses.len())
+                    }
+                    Error::SearchBudget { limit, .. } => {
+                        format!("the exact search reached its budget of {limit} conflicts")
+                    }
+                    _ => "no order".to_string(),
+                };
+                println!("synthesize: {what}: {short}");
+                return ExitCode::from(1);
+            }
+        };
         println!(
-            "synthesize: cyclic stringent rules; the exact search found the order \
-             ({} components left by the decomposition, {} settled by the greedy order, \
-             solver on {} with {} rules, {} conflicts, {:.3?})",
-            f.components,
-            f.greedy_components,
-            f.solver_components,
-            f.solver_rules,
-            f.conflicts,
-            f.time
+            "synthesize: {} rules, {} levels, {:.3?}",
+            out.clauses.len(),
+            out.levels.len(),
+            t.elapsed()
         );
-    }
-    let mut sorted = out.sequence.clone();
-    sorted.sort_unstable();
-    assert_eq!(
-        sorted,
-        (0..nu as u32).collect::<Vec<_>>(),
-        "the sequence is not a permutation of the updates"
-    );
+        if let Some(f) = &out.stats.fallback {
+            println!(
+                "synthesize: cyclic stringent rules; the exact search found the order \
+                 ({} components left by the decomposition, {} settled by the greedy order, \
+                 solver on {} with {} rules, {} conflicts, {:.3?})",
+                f.components,
+                f.greedy_components,
+                f.solver_components,
+                f.solver_rules,
+                f.conflicts,
+                f.time
+            );
+        }
+        let mut sorted = out.sequence.clone();
+        sorted.sort_unstable();
+        assert_eq!(
+            sorted,
+            (0..nu as u32).collect::<Vec<_>>(),
+            "the sequence is not a permutation of the updates"
+        );
+        out.sequence
+    };
 
-    let mut walked = out.sequence.clone();
+    let mut walked = sequence;
     if reversed {
         walked.reverse();
         println!("control: walking the sequence backwards");
