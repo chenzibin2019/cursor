@@ -453,9 +453,10 @@ can differ, because a skipped instance contributes no rules of its own.
 | Label-setting symbolic Dijkstra | the Bellman-Ford fixpoint of Alg. 3 | every (router, cost) pair is handled once and is final; the run stops when the routers asked about are settled |
 | Bounds from concrete shortest paths (all-smallest and all-largest weights) | relaxing every link in every state | pushes that cannot be a shortest path in any state are skipped; a run is confined to the corridor between its sources and the destination |
 | Block-cut tree of the topology | running on the whole graph | an IGP run only sees the biconnected components between source and destination; many waypoint instances are decided without any run |
-| Variables of an IGP run allocated before it starts, in the order of a sweep across its corridor from the destination | variables in the order the run first meets them | the updates of links that are close in the graph are close in the BDD order, so the guards of the distance labels stay smaller (Results, "IGP scenarios") |
+| Variables of an IGP run towards given sources allocated before it starts, in the order of a sweep across its corridor from the destination | variables in the order the run first meets them | the updates of links that are close in the graph are close in the BDD order, so the guards of the distance labels stay smaller (Results, "IGP scenarios"); runs without sources, where several destinations share one manager, keep the first-use order |
 | Update set of an IGP run refined round by round | a variable for every update in the corridor | a run only has variables for the updates on shortest paths from its sources in some state; the others are fixed at their smallest weight, and a final round that needs no further update proves the result exact |
 | Cover extraction in a manager of its own, in the order of decreasing variable weight when that keeps the violation small | extraction in the run's manager and order | the node budget holds during the extraction, and the cover of a large violation takes seconds where the run's order can take minutes |
+| Covers of violations over at most six updates computed on 64-bit truth tables | the recursion over BDD nodes with its tables | no node is made and no table is touched; in the BGP scenarios the violations are this small (all 99,397 of them at 500,234 updates) |
 | Contracted connectivity graph | weighted runs for reachability | reachability costs as much as the links that are added or removed, not the size of the network; nothing at all when no link changes |
 | Push-based evaluation of the route multiplexing graph | the pull form of Eq. 6 over all in-edges | only routers that have a route to announce are visited: O(n) instead of O(n^2) edge visits per prefix in a full mesh |
 | Prefix classes and collapsed mode | one propagation per prefix, full selection everywhere | prefixes with identical announcements are computed once; when only "has a route" matters, one guard per router |
@@ -565,11 +566,13 @@ point to always be chosen"; `--waypoints-only` then drops the reachability prope
   conjunction with brand-new variables, and that is then a single new node.
 - The IGP executor is restricted by the block-cut tree, and can collect garbage when a run of its
   own exceeds the node budget. Neither was in the plan; both came from measurements.
-- An IGP run allocates its variables before it starts (the boundary order), and it is repeated
-  with a growing set of updates until a round needs no further one. The cover of a violation is
-  extracted in a second BDD manager of the same task, for large violations in another variable
-  order. All three came from measurements on generated inputs with several flows (Results, "IGP
-  scenarios"); each has a switch (`--igp-order`, `--no-igp-refine`, `--cover-order`).
+- An IGP run towards given sources allocates its variables before it starts (the boundary order),
+  and it is repeated with a growing set of updates until a round needs no further one. The cover
+  of a violation is extracted in a second BDD manager of the same task: for large violations in
+  another variable order, and for violations over at most six updates on a truth table, without
+  any BDD operation. All four came from measurements on generated inputs (Results, "IGP
+  scenarios" and "What the main techniques bought"); each has a switch (`--igp-order`,
+  `--no-igp-refine`, `--cover-order`, `--no-small-covers`).
 - The BGP ranking puts the BiNode class first, visits the route multiplexing graph fan-in first, and
   selects tier by tier.
 - A waypoint instance towards a prefix is skipped when the rules of other instances already cover
@@ -598,11 +601,14 @@ point to always be chosen"; `--waypoints-only` then drops the reachability prope
 ./ci.sh
 ```
 
-runs formatting, lints and `cargo test --workspace --release` (202 tests). The layers:
+runs formatting, lints and `cargo test --workspace --release` (211 tests). The layers:
 
 1. **BDD kernel against truth tables**: every operation, exhaustively for small functions and on
    random expressions; covers are checked to equal the function, with every cube prime and none
-   redundant.
+   redundant. The covers computed on truth tables are compared cube by cube with the recursion
+   over BDD nodes: every function of up to four variables, and 20,000 random functions each of
+   five and of six variables with their complements. In the engine the clauses of 400 violations
+   over 1 to 9 updates are the same with and without them.
 2. **Symbolic against symbolic**: the IGP executor against a literal transcription of Alg. 1 to 3,
    the BGP executor against a pull-form evaluation of Eq. 6, in one BDD manager so that equal
    functions are equal handles.
@@ -634,7 +640,8 @@ runs formatting, lints and `cargo test --workspace --release` (202 tests). The l
    label DAG of one that does not. The covers of 153 violations, 28 of them extracted in the
    weight order, equal their violations, with every cube prime and none redundant. Under either
    variable order of the runs and of the extraction the synthesis ends the same way, and every
-   order found is walked concretely.
+   order found is walked concretely. A run without sources allocates its variables on first use
+   under either setting.
 
 Beyond the test suite, the test kit has an example that checks the order of a larger instance end to
 end. It generates the instance, synthesizes, then builds each of the n + 1 configurations along the
@@ -716,6 +723,18 @@ sed 's/{"reachability":{"src":"\*","prefix":"shared"}}/{"multipath":{"src":"*","
 ./target/release/cursor synth exact.json --stats --summary -o exact.out.json
 ```
 
+The table of generated IGP inputs with several waypoint flows. Arguments are passed on to
+`cursor synth`; `CURSOR` names another build to measure on the same inputs, `CELLS` other cells,
+`LIMIT` the seconds a run may take (60 by default), and `RAW` keeps one line per input:
+
+```bash
+RAW=igp-inputs.tsv scripts/igp.sh
+```
+
+```bash
+scripts/igp.sh --max-cubes 1000000
+```
+
 The fallback's tables (`Z3` names an SMT solver binary for the reference columns and can be left
 out; `RAW` keeps one line per input; a run that exceeds `LIMIT` seconds, 60 by default, is stopped
 and counted as such):
@@ -778,4 +797,5 @@ examples/            small instances
 scripts/scale.sh     the scaling table
 scripts/sweep.sh     every scenario on a list of topologies, one table
 scripts/fallback.sh  the fallback's tables: what settles each input, what reaches the solver
+scripts/igp.sh       generated IGP inputs with several waypoint flows: how many are decided, how fast
 ```
