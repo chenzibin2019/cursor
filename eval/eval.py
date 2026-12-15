@@ -712,6 +712,15 @@ def run_smt(args):
     if not args.z3:
         sys.exit("eval.py smt: needs --z3")
     sink = Sink("smt")
+    floor = RESULTS / "z3-floor.json"
+    if not floor.exists():
+        # Z3's time on a trivial formula: starting the process, the floor under every Z3 time.
+        with tempfile.TemporaryDirectory(prefix="cursor-eval-") as d:
+            f = Path(d) / "trivial.smt2"
+            f.write_text("(set-logic QF_IDL)\n(declare-const x0 Int)\n(check-sat)\n")
+            times = sorted(run_z3(args.z3, f, Path(d), 60, 1)["s"] for _ in range(7))
+        floor.write_text(json.dumps({"median_s": times[3], "runs_s": times}) + "\n")
+        log(f"smt: Z3 on a trivial formula: {times[3] * 1000:.1f} ms (median of 7)")
     over = {}  # configuration -> the size at which Z3 first exceeded its cap
     for rec in load("smt"):
         if rec["z3"]["verdict"] in ("over-cap", "failed"):

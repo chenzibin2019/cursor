@@ -353,7 +353,7 @@ def e3_tables(fb):
               "link) builds every configuration along an order concretely and checks every "
               "property in it. It walks the order that CURSOR returns, and the order read from "
               "Z3's model (the updates by their position `x<i>`). Orders of more than 25,000 "
-              "updates are not walked.")
+              "updates are not walked." + floor_note())
     for name, cls, recs in groups:
         z = [r["z3"] for r in recs if r.get("z3")]
         zs = [x["s"] for x in z if x["verdict"] in ("sat", "unsat")]
@@ -524,7 +524,8 @@ def e1_tables(scale, igp_scale, smt, corpus):
                   "(`--stats`, median of the five E1a runs of the same input). *Whole engine*: "
                   "the same runs, analysis included. Z3 gets the normalized rules of the same "
                   "run as SMT-LIB (`--smt2`) with 300 s and 12 GB; its time includes reading the "
-                  "file. Once Z3 exceeds the cap, the larger sizes of that row are not run.")
+                  "file. Once Z3 exceeds the cap, the larger sizes of that row are not run."
+                  + floor_note())
         sc_index = {}
         for r in scale or []:
             if r.get("threads") is None and r["seed"] == 0:
@@ -549,8 +550,24 @@ def e1_tables(scale, igp_scale, smt, corpus):
     return tables
 
 
+Z3_FLOOR = None  # Z3's time on a trivial formula, set by main()
+
+
+def floor_note():
+    return (f" Z3 takes {fmt_time(Z3_FLOOR)} on a trivial formula (starting the process), so "
+            "that much of every Z3 time is a floor." if Z3_FLOOR else "")
+
+
+def z3_floor(results):
+    """Z3's median time on a trivial formula (eval.py smt), or None."""
+    path = results / "z3-floor.json"
+    return json.loads(path.read_text())["median_s"] if path.exists() else None
+
+
 def main():
+    global Z3_FLOOR
     results = Path(sys.argv[1]) if len(sys.argv) > 1 else ROOT / "eval" / "results"
+    Z3_FLOOR = z3_floor(results)
     corpus = load(results, "corpus")
     fb = load(results, "fallback")
     scale = load(results, "scale")
