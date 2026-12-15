@@ -593,7 +593,14 @@ so the commands below reproduce the instances exactly; times will differ with th
 allocator rows of "What the main techniques bought" compare this build with one made with
 `--no-default-features`.
 
-The scaling table, one row (replace 450 by the number of routers):
+The scaling table, the best of five runs per cell (`REPS=1 scripts/scale.sh 450` runs one row once):
+
+```bash
+scripts/scale.sh
+```
+
+One row by hand, which also gives the counters and the phase times (replace 450 by the number of
+routers):
 
 ```bash
 ./target/release/cursor gen fm2msrr --topology ba:450:3 -o reach.json
@@ -675,5 +682,6 @@ crates/
 docs/plan.md         the plan
 docs/design.md       implementation notes: interfaces, algorithms, why each pruning rule is exact
 examples/            small instances
+scripts/scale.sh     the scaling table
 scripts/sweep.sh     every scenario on a list of topologies, one table
 ```

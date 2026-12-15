@@ -953,7 +953,7 @@ the last of `before_last_of`), `stats` only with `--stats` (the engine's counter
 plus the tool's own phases: read, parse, lower, synthesize, write; times in seconds). Everything
 except `stats` is byte-identical for any `--threads`. `--summary` adds one tab-separated line on
 stderr (`summary`, routers, updates, rules, levels, exit code, synthesis time), which
-`scripts/sweep.sh` turns into its table.
+`scripts/sweep.sh` and `scripts/scale.sh` turn into their tables.
 
 `--max-cubes` and `--max-nodes` are the two budgets of section 10 (`max_cubes_per_property`,
 `max_bdd_nodes`); a run that exceeds one says which option raises it. `--no-skip-covered` turns
