@@ -76,6 +76,7 @@ CYCLIC = ["decomposition", "greedy", "solver", "none", "conflict-budget"]
 NOT_ANALYSED = ["cube-budget", "node-budget", "time-cap", "error"]
 
 SAFETY_CAP = 600.0  # seconds; the budgets end every run measured so far long before this
+CORPUS_CAP = 60.0  # seconds per corpus input, the limit of scripts/fallback.sh
 SLOW_RUN = 10.0  # seconds; E3 gives an input whose run takes longer one timed run, not three
 
 
@@ -548,7 +549,7 @@ def run_corpus(args):
             if "gen_error" in counts:
                 rec["outcome"] = "n/a"
             else:
-                rec.update(synthesize(tmp / "in.json", tmp, inp["synth_flags"]))
+                rec.update(synthesize(tmp / "in.json", tmp, inp["synth_flags"], cap=args.cap))
         sink.write(rec)
         tally[rec["outcome"]] += 1
         if rec["outcome"] != "stringent" or k % 200 == 0 or k == len(todo):
@@ -783,6 +784,8 @@ def main():
                     help="fallback: walk orders of at most this many updates (25000)")
     ap.add_argument("--reversed-controls", type=int, default=5,
                     help="fallback: inputs whose order is also walked backwards (5)")
+    ap.add_argument("--cap", type=float, default=CORPUS_CAP,
+                    help="corpus: seconds per input; a run over it is not analysed (60)")
     ap.add_argument("--no-build", action="store_true", help="use the binaries as they are")
     args = ap.parse_args()
     if not args.no_build:
