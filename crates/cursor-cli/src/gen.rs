@@ -63,6 +63,10 @@ pub struct GenArgs {
     /// and waypoint properties require routers to keep using the first; needs 2 egresses.
     #[arg(long)]
     pub primary_prefix: bool,
+    /// With --primary-prefix: ask only for the waypoint properties of `primary`, no
+    /// reachability property; updates, sessions and announcements are unchanged.
+    #[arg(long)]
+    pub waypoints_only: bool,
     /// Weight changes are two directed updates per link instead of one.
     #[arg(long)]
     pub directed_updates: bool,
@@ -103,6 +107,7 @@ pub fn run(args: &GenArgs) -> Result<(), Failure> {
         flows: args.flows,
         shared_prefix: args.shared_prefix,
         primary_prefix: args.primary_prefix,
+        waypoints_only: args.waypoints_only,
         directed_updates: args.directed_updates,
     };
     let topo = topology(&args.topology, args.seed).map_err(|e| Failure::other(e.to_string()))?;

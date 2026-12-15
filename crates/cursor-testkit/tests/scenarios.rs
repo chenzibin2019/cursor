@@ -8,7 +8,7 @@
 
 use cursor_core::igp::Graph;
 use cursor_core::{analyze, synthesize, Error, Options};
-use cursor_model::Network;
+use cursor_model::{Network, PropertyKind, Target};
 use cursor_scenarios::{generate, layout, topology, Layout, Params, Scenario};
 use cursor_testkit::brute::{assignment, prefix_assignment, State};
 
@@ -336,4 +336,111 @@ fn primary_prefix_waypoints_are_covered() {
         "fm2msrr: {apart} instances with p and b apart or p the reflector, {together} with p and b clients in one cluster"
     );
     assert!(apart > 0 && together > 0);
+}
+
+/// `fm2msrr` with `primary_prefix` and `waypoints_only`: only the waypoint instances "to
+/// `primary` via `p`", which nothing else covers.
+///
+/// With `egress_waypoints` every instance is read by egress (`p` announces `primary`), and:
+/// nothing is deferred; no IGP run happens at all (selection never compares IGP costs because
+/// `p` and `b` differ in local preference, and no link comes or goes), so there is no label and
+/// every clause is over session updates only; the corners are safe because `primary_sources`
+/// lists only routers that select `p` in both end configurations. A sequence is found on these
+/// topologies, and it is checked at each prefix under both readings.
+///
+/// With the default reading the corners are safe too (its violations lie inside those of the
+/// egress reading); whether the stringent rules are acyclic is reported, not asserted, and a
+/// sequence found is checked in the same way. Both readings give the same output for 1, 4 and
+/// all threads.
+#[test]
+fn waypoints_only_with_both_readings() {
+    let params = Params {
+        primary_prefix: true,
+        waypoints_only: true,
+        ..Params::default()
+    };
+    for t in TOPOLOGIES {
+        let topo = topology(t, 1).unwrap();
+        let spec = generate(Scenario::Fm2Msrr, &topo, &params).unwrap();
+        let net = Network::from_spec(&spec).unwrap();
+        let g = Graph::from_network(&net);
+        let nu = net.num_updates();
+        let instances = net.properties.len();
+        assert!(instances > 0, "{t}");
+        let p = layout(Scenario::Fm2Msrr, &topo, &params)
+            .unwrap()
+            .primary_egress
+            .unwrap();
+        let via = net.find_router(&topo.names[p as usize]).unwrap();
+        assert!(net
+            .properties
+            .iter()
+            .all(|q| q.kind == PropertyKind::Waypoint { via }));
+        for egress in [true, false] {
+            let what = format!("fm2msrr waypoints only on {t}, egress reading {egress}");
+            let opts = Options {
+                egress_waypoints: egress,
+                ..Options::default()
+            };
+            let an = analyze(&net, &opts).unwrap();
+            assert!(an.unsafe_instances.is_empty(), "{what}");
+            let r = synthesize(&net, &opts);
+            let strip = |r: &Result<cursor_core::Output, Error>| {
+                r.clone().map(|o| (o.levels, o.sequence, o.clauses))
+            };
+            for threads in [1, 4] {
+                let other = synthesize(&net, &Options { threads, ..opts });
+                assert_eq!(strip(&r), strip(&other), "{what}, {threads} threads");
+            }
+            if egress {
+                let out = r
+                    .as_ref()
+                    .unwrap_or_else(|e| panic!("{what}: {}", e.describe(&net)));
+                let s = out.stats;
+                assert_eq!(s.egress_waypoint_instances, instances, "{what}");
+                assert_eq!(s.deferred_instances, 0, "{what}");
+                assert_eq!((s.bgp_igp_runs, s.labels), (0, 0), "{what}");
+                for (c, _) in out.clauses.iter() {
+                    for l in c {
+                        let name = net.update_name(l.update());
+                        assert!(
+                            name.starts_with("rr-") || name.starts_with("rm-"),
+                            "{what}: {name}"
+                        );
+                    }
+                }
+            }
+            match &r {
+                Ok(out) => {
+                    for k in 0..=nu {
+                        let a = prefix_assignment(nu, &out.sequence, k);
+                        let mut st = State::new(&net, &g, &a, opts.ecmp);
+                        for q in &net.properties {
+                            let Target::Prefix(x) = q.dst else { panic!() };
+                            let chosen = st.selection(x)[2 * q.src as usize + 1];
+                            let by_egress =
+                                chosen.is_some_and(|f| net.externals[f as usize].router != via);
+                            assert!(
+                                !by_egress,
+                                "{what}: {} (egress reading)",
+                                net.describe_property(q)
+                            );
+                            assert!(!st.violated(q), "{what}: {}", net.describe_property(q));
+                        }
+                    }
+                    eprintln!(
+                        "{what}: {nu} updates, {} rules, {} levels; {} deferred, {} IGP runs",
+                        out.clauses.len(),
+                        out.levels.len(),
+                        out.stats.deferred_instances,
+                        out.stats.bgp_igp_runs
+                    );
+                }
+                Err(Error::NoStringentOrder { .. }) => {
+                    eprintln!("{what}: cyclic stringent rules");
+                }
+                Err(e) => panic!("{what}: {}", e.describe(&net)),
+            }
+        }
+    }
 }

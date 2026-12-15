@@ -314,6 +314,14 @@ fn bad_scenarios_and_params() {
             },
             "directed_updates",
         ),
+        (
+            Scenario::Fm2Msrr,
+            Params {
+                waypoints_only: true,
+                ..d.clone()
+            },
+            "--primary-prefix",
+        ),
     ];
     for (sc, p, needle) in cases {
         let m = message(generate(sc, &t, &p).expect_err(needle));

@@ -1254,10 +1254,50 @@ pub fn violation(
     }
 }
 
+/// True if `p` is a waypoint instance whose waypoint announces a route of `class`, in any
+/// configuration: the instances that [`egress_waypoint`] can read as "the source selects the
+/// waypoint as egress" (`Options::egress_waypoints` of the pipeline). A static fact of the
+/// class, decided without running anything.
+pub fn waypoint_announces(class: &Class, p: &Property) -> bool {
+    match p.kind {
+        PropertyKind::Waypoint { via } => class.egresses.binary_search(&via).is_ok(),
+        _ => false,
+    }
+}
+
+/// The states in which the source of the waypoint instance `p` selects, after [`run_class`], a
+/// route whose egress is not the waypoint: FALSE if `src` is `via`, otherwise the OR over the
+/// selected routes `r` of `best(src)` with `egress(r) != via` of `selected(r)`. That is
+/// [`violation`] without the `avoid` factor, so it contains the exact violation (each term
+/// `selected(r) AND avoid` lies inside `selected(r)`, and the terms [`violation`] leaves out,
+/// egress `via`, are left out here too). It is a function of the selection alone and reads no
+/// label DAG; weight and link updates occur in it only where the selection itself depends on
+/// them (the reachability of an egress, the IGP cost between routes that tie before it).
+///
+/// It is the violation of the egress reading of an instance whose waypoint announces a route
+/// of the class ([`waypoint_announces`]), and the relaxed violation of the lazy pipeline
+/// ([`relaxed_waypoint`]).
+pub fn egress_waypoint(ctx: &mut Ctx, class: &Class, s: &BgpScratch, p: &Property) -> Bdd {
+    let PropertyKind::Waypoint { via } = p.kind else {
+        panic!("egress reading of an instance that is not a waypoint instance");
+    };
+    assert!(!class.collapsed, "waypoint instance in a collapsed class");
+    let src = p.src;
+    let mut viol = Bdd::FALSE;
+    if src == via {
+        return viol;
+    }
+    for &(r, g) in s.result(best(src)) {
+        if class.routes[r as usize].egress != via {
+            viol = ctx.mgr.or(viol, g);
+        }
+    }
+    viol
+}
+
 /// The relaxed violation of a waypoint instance with a prefix destination, after
-/// [`run_class`]: the OR over the selected routes `r` of `best(src)` with `egress(r) != via` of
-/// `selected(r)`, that is [`violation`] without the `avoid` factor. It contains the exact
-/// violation and needs no IGP information.
+/// [`run_class`]: [`egress_waypoint`], which contains the exact violation and reads no label
+/// DAG.
 ///
 /// Returns `None` when nothing is gained: the instance is not a waypoint instance, `src` is
 /// `via`, or every term is exact as it stands (its egress is `via`, where the term is FALSE, or
@@ -1270,21 +1310,15 @@ pub fn relaxed_waypoint(ctx: &mut Ctx, class: &Class, s: &BgpScratch, p: &Proper
     if src == via {
         return None;
     }
-    let terms = s.result(best(src));
     let egress = |r: u32| class.routes[r as usize].egress;
-    if !terms
+    if !s
+        .result(best(src))
         .iter()
         .any(|&(r, _)| egress(r) != via && egress(r) != src)
     {
         return None;
     }
-    let mut viol = Bdd::FALSE;
-    for &(r, g) in terms {
-        if egress(r) != via {
-            viol = ctx.mgr.or(viol, g);
-        }
-    }
-    Some(viol)
+    Some(egress_waypoint(ctx, class, s, p))
 }
 
 #[cfg(test)]

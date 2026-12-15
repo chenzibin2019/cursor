@@ -1,6 +1,8 @@
 //! Command-line front end: `cursor gen`, `cursor synth`. See docs/design.md, section 12.
 
 #![forbid(unsafe_code)]
+// The clap doc comments are the `--help` text, where `<n>` is a placeholder, not an HTML tag.
+#![allow(rustdoc::invalid_html_tags)]
 
 mod gen;
 mod io;

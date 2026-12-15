@@ -503,6 +503,10 @@ fn help_lists_scenarios_topologies_and_exit_codes() {
             "gen help lists {name}"
         );
     }
+    assert!(
+        r.stdout.contains("--waypoints-only"),
+        "gen help lists --waypoints-only"
+    );
     for topo in [
         "abilene",
         "ring:<n>",
@@ -514,7 +518,12 @@ fn help_lists_scenarios_topologies_and_exit_codes() {
     }
     let r = run(&["synth", "--help"]);
     assert_eq!(r.code, 0);
-    for option in ["--max-cubes <N>", "--max-nodes <N>", "--no-skip-covered"] {
+    for option in [
+        "--max-cubes <N>",
+        "--max-nodes <N>",
+        "--no-skip-covered",
+        "--egress-waypoints",
+    ] {
         assert!(r.stdout.contains(option), "synth help lists {option}");
     }
     for code in ["  0  ", "  1  ", "  2  ", "  3  ", "  4  "] {
@@ -523,4 +532,83 @@ fn help_lists_scenarios_topologies_and_exit_codes() {
             "synth help explains exit code {code}"
         );
     }
+}
+
+fn example(name: &str) -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("../../examples/{name}"))
+}
+
+/// The instances in `examples/` give what they are documented to give.
+#[test]
+fn examples() {
+    let r = run(&["synth", s(&example("fig1.json"))]);
+    assert_eq!(r.code, 0, "{}", r.stderr);
+    let out = check_order(&r.stdout, &example("fig1.json"));
+    assert_eq!(out["rules"].as_u64(), Some(3));
+    assert_eq!(
+        out["levels"],
+        serde_json::json!([
+            ["rr-R1-R3", "rr-R2-R4"],
+            ["rm-R1-R4", "rm-R2-R3", "rm-R3-R4"]
+        ])
+    );
+
+    let r = run(&["synth", s(&example("triangle.json"))]);
+    assert_eq!(r.code, 0, "{}", r.stderr);
+    let out = check_order(&r.stdout, &example("triangle.json"));
+    assert_eq!(out["levels"], serde_json::json!([["c"], ["a", "b"]]));
+
+    let r = run(&["synth", s(&example("fig3.json"))]);
+    assert_eq!(r.code, 3, "{}", r.stderr);
+    assert!(r.stdout.is_empty());
+    assert!(
+        r.stderr.contains(
+            "waypoint R3 -> R1 via R2 is violated in both the initial and the target configuration"
+        ),
+        "{}",
+        r.stderr
+    );
+}
+
+/// `gen --waypoints-only` keeps only the waypoint properties of `primary`; `synth
+/// --egress-waypoints` reads all of them by egress, with no IGP run, and finds an order.
+#[test]
+fn waypoints_only_and_egress_waypoints() {
+    let dir = scratch("waypoints_only_and_egress_waypoints");
+    let flags = ["--primary-prefix", "--waypoints-only"];
+    let instance = gen_with(&dir, "fm2msrr", "ba:30:2", "0", &flags);
+    let spec: Value = serde_json::from_str(&std::fs::read_to_string(&instance).unwrap()).unwrap();
+    let props = spec["properties"].as_array().unwrap();
+    assert!(!props.is_empty());
+    assert!(props.iter().all(|p| p["waypoint"]["prefix"] == "primary"));
+    let full = gen_with(&dir, "fm2msrr", "ba:30:2", "0", &["--primary-prefix"]);
+    assert_eq!(update_names(&full), update_names(&instance));
+
+    let r = run(&["synth", s(&instance), "--egress-waypoints", "--stats"]);
+    assert_eq!(r.code, 0, "{}", r.stderr);
+    let out = check_order(&r.stdout, &instance);
+    let stats = &out["stats"];
+    assert_eq!(
+        stats["egress_waypoint_instances"].as_u64(),
+        Some(props.len() as u64)
+    );
+    assert_eq!(stats["deferred_instances"].as_u64(), Some(0));
+    assert_eq!(stats["bgp_igp_runs"].as_u64(), Some(0));
+    // Off by default: nothing is read by egress (this instance also succeeds that way).
+    let r = run(&["synth", s(&instance), "--stats"]);
+    assert_eq!(r.code, 0, "{}", r.stderr);
+    let out = check_order(&r.stdout, &instance);
+    assert_eq!(out["stats"]["egress_waypoint_instances"].as_u64(), Some(0));
+
+    // Without --primary-prefix there are no waypoint properties to keep.
+    assert_failure(
+        &run(&[
+            "gen",
+            "fm2msrr",
+            "--topology",
+            "ba:30:2",
+            "--waypoints-only",
+        ]),
+        &["waypoints_only", "--primary-prefix"],
+    );
 }

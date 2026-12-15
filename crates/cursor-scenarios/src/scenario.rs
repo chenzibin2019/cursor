@@ -129,6 +129,7 @@ impl FromStr for Scenario {
 /// - `flows` at least 1 for the IGP scenarios; ignored by the others;
 /// - `shared_prefix` and `primary_prefix` only for `fm2scrr`, `scrr2fm`, `fm2mcrr`, `mcrr2fm`,
 ///   `fm2msrr`; `primary_prefix` needs at least two egress routers (the primary and the backup);
+/// - `waypoints_only` only together with `primary_prefix`;
 /// - `directed_updates` only for the scenarios with `w-` updates (`fm2msrr`, `double-igp`,
 ///   `halve-igp`).
 ///
@@ -153,6 +154,10 @@ pub struct Params {
     /// with a higher local preference than the second (the backup egress), and waypoint
     /// properties ask that the primary egress stay selected.
     pub primary_prefix: bool,
+    /// With `primary_prefix`: the instance asks only for the waypoint properties of `primary`
+    /// and for no reachability property, so that nothing else constrains the order or covers
+    /// the waypoint instances. Updates, sessions, announcements and the layout are unchanged.
+    pub waypoints_only: bool,
     /// Weight changes are two directed updates per link instead of one.
     pub directed_updates: bool,
 }
@@ -167,6 +172,7 @@ impl Default for Params {
             flows: 1,
             shared_prefix: false,
             primary_prefix: false,
+            waypoints_only: false,
             directed_updates: false,
         }
     }
@@ -287,6 +293,14 @@ fn validate(scenario: Scenario, topo: &Topology, p: &Params) -> Result<(), GenEr
                 "primary_prefix needs at least 2 egress routers (a primary and a backup)",
             ));
         }
+    }
+    if p.waypoints_only && !p.primary_prefix {
+        return Err(param(
+            "waypoints_only",
+            "true",
+            "only applies with primary_prefix (--primary-prefix): it keeps the waypoint \
+             properties of `primary` and drops every other property",
+        ));
     }
     if p.directed_updates && !scenario.has_weight_updates() {
         return unused("directed_updates", "true".into());
@@ -434,7 +448,7 @@ pub fn primary_sources(lay: &Layout) -> Vec<u32> {
 /// id of their endpoints; external routes `p-<egress>` for each egress, then `shared`, then
 /// `primary`; updates by kind in the order of the scenario table, inside a kind by the ids in
 /// the name; properties: reachability (one entry per prefix with source `*`, or per source and
-/// prefix for `acquisition` / `split`), then waypoints.
+/// prefix for `acquisition` / `split`; none with `waypoints_only`), then waypoints.
 ///
 /// For the IGP scenarios the waypoint flows are computed on the scenario's initial weights
 /// (`w` for `double-igp`, `2w` for `halve-igp`, which have the same shortest paths). A pair
@@ -637,10 +651,12 @@ impl Builder<'_> {
             }
             prefixes.push("primary".to_string());
         }
-        for p in prefixes {
-            self.spec
-                .properties
-                .push(PropertySpec::reachability("*", Dst::prefix(p)));
+        if !self.params.waypoints_only {
+            for p in prefixes {
+                self.spec
+                    .properties
+                    .push(PropertySpec::reachability("*", Dst::prefix(p)));
+            }
         }
         if let Some(primary) = self.lay.primary_egress {
             let via = self.name(primary).to_string();

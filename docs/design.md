@@ -623,11 +623,36 @@ Then the same corner checks and cover extraction as in section 8.
 
 **Relaxed violation of a waypoint instance** (`relaxed_waypoint`): the same OR without the
 `avoid` factor, that is the states in which `i` selects a route through an egress other than
-`via`. It contains the exact violation, it is a function of the session and route updates only,
-and it needs no IGP information. The pipeline uses it to skip instances that other instances
-already cover (section 10). There is none when nothing would be gained: `i` is `via`, or every
-term is exact as it stands because its egress is `via` (the term is FALSE) or `i` (no `avoid`
-factor).
+`via`. It contains the exact violation, and it is a function of the selection alone: it reads no
+label DAG. Weight and link updates occur in it only where the selection itself depends on them,
+that is where an egress can become unreachable or where routes through different egress routers
+tie in steps 1 to 6; elsewhere it mentions session and route updates only. The pipeline uses it
+to skip instances that other instances already cover (section 10). There is none when nothing
+would be gained: `i` is `via`, or every term is exact as it stands because its egress is `via`
+(the term is FALSE) or `i` (no `avoid` factor).
+
+**Egress reading** (`Options::egress_waypoints`, off by default). The paper words the waypoint
+property of its scalability experiment as "require the egress point to always be chosen"
+(section VII-C). Read literally that is a statement about the selection, not about the path. With
+the option on, a waypoint instance whose waypoint announces a route of the class
+(`waypoint_announces`: a static fact about the class, whatever the presence of that route) is
+violated exactly where the source selects a route through another egress: `egress_waypoint`,
+which is the OR above without `avoid`, and FALSE when `i` is `via`. It is the same function as
+the relaxed violation, here taken as the violation itself. Consequences:
+
+- it reads no label DAG. The IGP enters only through the selection, as described for the
+  relaxed violation. In the `primary_prefix` instances of section 11 the two routes of `primary`
+  differ in local preference and no link is added or removed, so these instances cause no IGP
+  run and their clauses contain session updates only;
+- it contains the default violation (every term `selected(r) AND avoid` lies inside
+  `selected(r)`), so an order that is safe under this reading is safe under the default one;
+- an instance can be violated at a corner under this reading only, namely where the source
+  selects another egress and every shortest path to it passes the waypoint. It is then reported
+  as unsafe like any other instance; there is no fallback to the default reading, because the
+  option says what the property means.
+
+Waypoint instances whose waypoint announces no route of the class, waypoint instances towards
+routers, and reachability and multi-path instances are not affected.
 
 ### Limits of the model (documented, not fixed)
 
@@ -648,7 +673,8 @@ decision process, and it is where this model differs from a network whose polici
 ```rust
 pub struct Options { pub threads: usize /* 0 = all cores */, pub ecmp: bool,
                      pub max_cubes_per_property: usize, pub max_bdd_nodes: usize,
-                     pub skip_covered: bool /* default true; only synthesize reads it */ }
+                     pub skip_covered: bool /* default true; only synthesize reads it */,
+                     pub egress_waypoints: bool /* default false; section 9, "Egress reading" */ }
 pub enum Corner { Initial, Target }
 pub struct UnsafeInstance { pub instance: usize, pub corner: Corner }
 pub struct Analysis { pub clauses: ClauseDb,                 // raw: instance order, provenance = index into net.properties
@@ -691,7 +717,8 @@ pushes, pruned pushes, BDD nodes created, peak nodes, cache lookups and hits, cu
 and after normalization, levels, and for BGP: classes, collapsed classes, RMG nodes and edges,
 nodes visited, pushes, candidates, sweeps, cost tiers, IGP runs and how many of them were run
 towards property sources; for the lazy pipeline below: deferred and covered instances, relaxed
-cubes, second-round tasks; collections made to stay within the budget) plus wall time per phase;
+cubes, second-round tasks; instances read by egress; collections made to stay within the budget)
+plus wall time per phase;
 nothing in `Output` or `Analysis` other than `stats` may depend on timing or on the number of
 threads.
 
@@ -722,7 +749,9 @@ default; `analyze` always computes every instance, and `analyze_for_synthesis` i
 1. **First round.** When some link weight or link existence depends on an update, a BGP task
    *defers* each waypoint instance that has a relaxed violation (section 9) and extracts the cover
    of that instead. Every other instance is computed exactly. With a static IGP graph the label
-   DAGs are concrete, so nothing is deferred.
+   DAGs are concrete, so nothing is deferred. An instance read by egress (section 9) is never
+   deferred either: its violation needs no label DAG, and its clauses are exact clauses of that
+   reading, which can cover deferred instances like any others.
 2. **Cover check.** Let `E` be the clauses of the first round. A deferred instance is *covered*
    when every cube of its relaxed cover is a superset of some clause of `E`
    (`SubsumptionIndex`, section 5). Relaxed cubes are only asked about: they never enter the
@@ -773,7 +802,8 @@ pub struct Topology { pub names: Vec<String>, pub edges: Vec<(u32, u32)> }   // 
 pub fn topology(spec: &str, seed: u64) -> Result<Topology, GenError>;
 pub enum Scenario { Fm2Scrr, Scrr2Fm, Fm2Mcrr, Mcrr2Fm, Fm2Msrr, DoubleIgp, HalveIgp, Acquisition, Split }
 pub struct Params { pub seed: u64, pub weight_max: u32, pub egresses: Option<usize>, pub clusters: Option<usize>,
-                    pub flows: usize, pub shared_prefix: bool, pub primary_prefix: bool, pub directed_updates: bool }
+                    pub flows: usize, pub shared_prefix: bool, pub primary_prefix: bool,
+                    pub waypoints_only: bool, pub directed_updates: bool }
 pub fn generate(scenario: Scenario, topo: &Topology, params: &Params) -> Result<Spec, GenError>;
 pub struct Layout { pub reflectors: Vec<u32>, pub cluster_of: Vec<u32>, pub egresses: Vec<u32>,
                     pub primary_egress: Option<u32>, pub backup_egress: Option<u32>,
@@ -872,6 +902,11 @@ sides get at least one egress (if `egresses` is 1, use 2).
 
   `b` is excluded even where it would select `p` in the cluster layout (as a reflector with `p`
   as its client), because in the full mesh it selects its own route.
+- `waypoints_only` (only together with `primary_prefix`, otherwise a parameter error): the
+  instance asks for these waypoint properties and for no reachability property. Routers, links,
+  sessions, announcements and updates are the same as without it. It is the instance for the
+  reading of the paper's Fig. 9(b) in which only the waypoint is required: nothing else
+  constrains the order, and nothing covers the waypoint instances (section 10).
 - IGP scenarios: `flows` waypoint properties (default 1) between internal routers. Draw `(s, d)`
   at random; in the initial weights compute the shortest-path DAG from `s` to `d` and the routers
   that lie on every shortest path (its dominators); if there is one other than `s` and `d`, pick
@@ -889,10 +924,11 @@ project's reading. Every choice is a parameter.
 
 ```
 cursor gen <scenario> --topology <spec> [--seed N] [--weight-max W] [--egresses K] [--clusters C]
-                      [--flows F] [--shared-prefix] [--primary-prefix] [--directed-updates]
-                      [--pretty] [-o FILE]
+                      [--flows F] [--shared-prefix] [--primary-prefix] [--waypoints-only]
+                      [--directed-updates] [--pretty] [-o FILE]
 cursor synth <FILE | -> [--threads N] [--no-ecmp] [--max-cubes N] [--max-nodes N]
-                        [--no-skip-covered] [--stats] [--rules] [--summary] [-o FILE]
+                        [--no-skip-covered] [--egress-waypoints]
+                        [--stats] [--rules] [--summary] [-o FILE]
 ```
 
 `gen` writes the instance as JSON (compact unless `--pretty`) and a one-line summary to stderr
@@ -918,7 +954,11 @@ stderr (`summary`, routers, updates, rules, levels, exit code, synthesis time), 
 `--max-cubes` and `--max-nodes` are the two budgets of section 10 (`max_cubes_per_property`,
 `max_bdd_nodes`); a run that exceeds one says which option raises it. `--no-skip-covered` turns
 `skip_covered` off, so that every waypoint instance towards a prefix is computed exactly; the
-order found is safe either way, the rules reported can differ (section 10).
+order found is safe either way, the rules reported can differ (section 10). `--egress-waypoints`
+turns `egress_waypoints` on: a waypoint towards a prefix that the waypoint router announces then
+means "the source selects the waypoint as egress" (section 9). An order found with it is also
+safe under the default reading; an instance can be unsafe at an end (exit code 3) under this
+reading only.
 
 Failures go to stderr as readable text with names, never ids: for an unsafe end configuration the
 property instances and which end (the first 20, then a count); for cyclic stringent rules the
@@ -973,3 +1013,27 @@ Test-only. Contains the one place where configuration states are enumerated.
   and from targeted ones (21,652 violations, 5,050 targeted runs); BGP tasks that pass the
   budget only in the property phase fail with `TaskTooLarge`; and a collection after an
   instance lets IGP tasks finish with the clauses of an unlimited run (155 runs).
+- **The egress reading** (`tests/egress.rs`), on 6,000 networks of the same kind, each taken
+  unfiltered, filtered to the instances that are safe at both ends under the default reading, or
+  filtered to those safe under the egress reading. The reference is a brute force of the
+  definition: in a configuration, an instance read by egress is violated iff its source is not
+  the waypoint and selects a route announced at another router. `analyze`,
+  `analyze_for_synthesis` and `synthesize`, with skipping on and off, report exactly the
+  reference's unsafe instances; where there are none, their clauses are true in exactly the
+  states where the reference finds a violated instance (1,102,814 state checks); in every state
+  the default violation implies the egress one, and only instances read by egress differ; each
+  of the 8,970 sequences passes the concrete walk under both readings. The run has 9,598
+  instances read by egress, 485 of which differ from the default reading in some state and 268
+  of which are unsafe at an end under the egress reading only. Further: the option is off by
+  default and then counts nothing, and the output is identical for 1 and 4 threads on 1,685
+  networks.
+- **Waypoints only** (`tests/scenarios.rs`): `fm2msrr` with `primary_prefix` and
+  `waypoints_only` on four small topologies, under both readings. With the egress reading every
+  instance is read by egress, nothing is deferred, no IGP run happens and every rule mentions
+  session updates only; each sequence found, under either reading, passes the concrete walk
+  under both.
+- **Example instances** (`cursor-cli/tests/cli.rs`): the tool is run on the three files in
+  `examples/`. `fig1.json` gives three rules and the two levels above. `triangle.json` (three
+  routers, each update doubles one weight, waypoint R3 to R1 via R2) gives the levels `[c]`,
+  `[a, b]`. `fig3.json`, the network of Fig. 3 with the waypoint R3 to R1 via R2, has that
+  waypoint violated in both end configurations and exits with code 3.

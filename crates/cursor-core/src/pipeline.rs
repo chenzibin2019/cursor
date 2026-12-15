@@ -55,6 +55,16 @@ pub struct Options {
     /// [`synthesize`] skips the waypoint instances towards prefixes that other instances
     /// already cover ([`analyze_for_synthesis`]). [`analyze`] ignores it.
     pub skip_covered: bool,
+    /// Reads a waypoint instance towards a prefix whose waypoint announces a route of the
+    /// prefix's class (in any configuration) as "the source selects the waypoint as egress":
+    /// its violation is the set of states in which the source selects a route through another
+    /// egress ([`bgp::egress_waypoint`]), with no IGP analysis. That set contains the default
+    /// violation (some shortest path to the selected egress misses the waypoint), so an order
+    /// safe under this reading is safe under the default one; but an instance can be violated
+    /// at a corner under this reading only, and is then reported unsafe like any other.
+    /// Other instances are unaffected. Unlike `skip_covered` this changes what an instance
+    /// means, so [`analyze`] honours it as well.
+    pub egress_waypoints: bool,
 }
 
 impl Default for Options {
@@ -65,6 +75,7 @@ impl Default for Options {
             max_cubes_per_property: 100_000,
             max_bdd_nodes: 1 << 25,
             skip_covered: true,
+            egress_waypoints: false,
         }
     }
 }
@@ -122,6 +133,9 @@ pub struct Stats {
     pub covered_instances: usize,
     /// Cubes of the relaxed violations of deferred instances (not in `cubes`).
     pub relaxed_cubes: u64,
+    /// Waypoint instances towards prefixes read by egress ([`Options::egress_waypoints`]):
+    /// computed in the first round without any label DAG, never deferred.
+    pub egress_waypoint_instances: usize,
     /// Garbage collections after a finished instance of a connectivity or IGP task, when the
     /// task was over the node budget.
     pub budget_collections: u64,
@@ -523,7 +537,8 @@ enum Mode<'a> {
     /// Every instance, exactly.
     Exact,
     /// Every instance; with a dynamic IGP graph, waypoint instances towards prefixes whose
-    /// violation needs a label DAG are deferred instead.
+    /// violation needs a label DAG are deferred instead (never those read by egress,
+    /// [`Options::egress_waypoints`], which need none).
     Defer,
     /// Only these instances (ascending), exactly.
     Only(&'a [u32]),
@@ -788,23 +803,32 @@ fn run_task(
                     limit: e.limit,
                 }
             };
+            let by_egress = |class: &bgp::Class, p: &cursor_model::Property| {
+                env.opts.egress_waypoints && bgp::waypoint_announces(class, p)
+            };
             // The label DAGs of the properties only need to be complete for the sources that
             // ask (design.md, section 7, early exit and corridor). In the first round of the
             // lazy pipeline this includes the sources of instances that end up deferred.
+            // Instances read by egress read no DAG; their sources would only widen the
+            // corridor of the runs that other instances trigger.
             targets.clear();
-            targets.extend(
-                bt.instances
-                    .iter()
-                    .filter(|&&i| mode.wants(i))
-                    .filter_map(|&i| {
-                        let p = &net.properties[i as usize];
-                        matches!(
-                            p.kind,
-                            PropertyKind::Waypoint { .. } | PropertyKind::MultiPath { .. }
-                        )
-                        .then_some(p.src)
-                    }),
-            );
+            for &c in &bt.classes {
+                let class = &sl.classes[c as usize];
+                targets.extend(
+                    class
+                        .instances
+                        .iter()
+                        .filter(|&&i| mode.wants(i))
+                        .filter_map(|&i| {
+                            let p = &net.properties[i as usize];
+                            (matches!(
+                                p.kind,
+                                PropertyKind::Waypoint { .. } | PropertyKind::MultiPath { .. }
+                            ) && !by_egress(class, p))
+                            .then_some(p.src)
+                        }),
+                );
+            }
             bscratch.begin_task(&benv);
             bscratch.set_property_targets(targets);
             // With a static graph the label DAGs are concrete and cheap: nothing is deferred.
@@ -829,6 +853,13 @@ fn run_task(
                         continue;
                     }
                     let p = net.properties[i as usize];
+                    if by_egress(class, &p) {
+                        // Needs no label DAG, so deferring it would gain nothing.
+                        let viol = bgp::egress_waypoint(ctx, class, bscratch, &p);
+                        finish_instance(ctx, i, viol, env.opts, &mut out)?;
+                        budget(ctx)?;
+                        continue;
+                    }
                     if defer {
                         if let Some(relaxed) = bgp::relaxed_waypoint(ctx, class, bscratch, &p) {
                             let start = out.relaxed.len() as u32;
@@ -866,7 +897,7 @@ fn run_task(
 
 /// Computes the clauses of every property instance and the instances that are unsafe at a
 /// corner (design.md, sections 8 and 10). Every instance is computed exactly, whatever
-/// [`Options::skip_covered`] says.
+/// [`Options::skip_covered`] says, under the reading that [`Options::egress_waypoints`] selects.
 pub fn analyze(net: &Network, opts: &Options) -> Result<Analysis, Error> {
     run_pipeline(net, opts, false)
 }
@@ -877,16 +908,18 @@ pub fn analyze(net: &Network, opts: &Options) -> Result<Analysis, Error> {
 /// **First round.** With a dynamic IGP graph, a BGP task defers each waypoint instance whose
 /// violation needs a label DAG (`bgp::violation`) and extracts instead the cover of its relaxed
 /// violation ([`bgp::relaxed_waypoint`]), which contains the exact one. Every other instance is
-/// computed exactly. **Cover check.** Let `E` be the exact clauses of the first round. A
-/// deferred instance is *covered* when every cube of its relaxed cover is a superset of some
-/// clause of `E` ([`SubsumptionIndex`]). Its violation then lies inside the union of the clauses
-/// of `E`: a sequence that makes no clause of `E` true never violates it, so its own clauses
-/// are not needed. No clause of `E` contains the initial or the target state (an instance
-/// violated at a corner contributes no clause), so a covered instance is safe at both corners
-/// and the list of unsafe instances is that of [`analyze`]. **Second round.** The deferred
-/// instances that are not covered (including those whose relaxed cover exceeded
-/// [`Options::max_cubes_per_property`]) are computed exactly, one task per BGP task that has
-/// such instances, propagating only the classes they need.
+/// computed exactly, among them the instances read by egress ([`Options::egress_waypoints`]): their
+/// violation is the relaxed one, so they need no label DAG and are never deferred, and their
+/// clauses can cover deferred instances like any other exact clauses. **Cover check.** Let `E` be
+/// the exact clauses of the first round. A deferred instance is *covered* when every cube of its
+/// relaxed cover is a superset of some clause of `E` ([`SubsumptionIndex`]). Its violation then
+/// lies inside the union of the clauses of `E`: a sequence that makes no clause of `E` true never
+/// violates it, so its own clauses are not needed. No clause of `E` contains the initial or the
+/// target state (an instance violated at a corner contributes no clause), so a covered instance is
+/// safe at both corners and the list of unsafe instances is that of [`analyze`]. **Second round.**
+/// The deferred instances that are not covered (including those whose relaxed cover exceeded
+/// [`Options::max_cubes_per_property`]) are computed exactly, one task per BGP task that has such
+/// instances, propagating only the classes they need.
 ///
 /// The clauses are those of [`analyze`] without the covered instances: every other instance
 /// has a prime irredundant cover of its exact violation, in instance order. For an instance of
@@ -978,6 +1011,20 @@ fn run_pipeline(net: &Network, opts: &Options, lazy: bool) -> Result<Analysis, E
         bgp: sl.bgp.as_ref(),
         rmg,
     };
+    if opts.egress_waypoints {
+        if let Some(b) = &sl.bgp {
+            stats.egress_waypoint_instances = b
+                .classes
+                .iter()
+                .map(|c| {
+                    c.instances
+                        .iter()
+                        .filter(|&&i| bgp::waypoint_announces(c, &net.properties[i as usize]))
+                        .count()
+                })
+                .sum();
+        }
+    }
     stats.time_slice = t0.elapsed();
 
     let t1 = Instant::now();

@@ -62,6 +62,13 @@ pub struct SynthArgs {
     /// adds no rule. The order is safe either way; the rules reported can differ.
     #[arg(long)]
     pub no_skip_covered: bool,
+    /// Read a waypoint property towards a prefix that the waypoint router announces as "the
+    /// source selects the waypoint as egress", with no IGP analysis for these properties. This
+    /// is stronger than the default reading (the forwarding path to the selected egress
+    /// traverses the waypoint): an order found with it is also safe under the default reading,
+    /// but a property can be violated at an end (exit code 3) where the default reading is not.
+    #[arg(long)]
+    pub egress_waypoints: bool,
     /// Add a `stats` object with counters and phase times.
     #[arg(long)]
     pub stats: bool,
@@ -136,6 +143,7 @@ fn run_inner(args: &SynthArgs, summary: &mut Summary) -> Result<(), Failure> {
         max_cubes_per_property: args.max_cubes,
         max_bdd_nodes: args.max_nodes,
         skip_covered: !args.no_skip_covered,
+        egress_waypoints: args.egress_waypoints,
     };
     let t = Instant::now();
     let result = synthesize(&net, &opts);

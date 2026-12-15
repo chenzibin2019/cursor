@@ -33,6 +33,11 @@ fn variants(sc: Scenario) -> Vec<Params> {
             primary_prefix: true,
             ..base.clone()
         });
+        out.push(Params {
+            primary_prefix: true,
+            waypoints_only: true,
+            ..base.clone()
+        });
     }
     if sc.has_weight_updates() {
         out.push(Params {
@@ -79,7 +84,11 @@ fn expected_counts(sc: Scenario, t: &Topology, lay: &Layout, p: &Params) -> (usi
     let k = lay.egresses.len();
     let prefixes = k + usize::from(p.shared_prefix) + usize::from(p.primary_prefix);
     let primary = cursor_scenarios::primary_sources(lay).len();
-    let bgp_props = prefixes + primary;
+    let bgp_props = if p.waypoints_only {
+        primary
+    } else {
+        prefixes + primary
+    };
     let rr_sessions = c2(c) + (n - c);
     let two_sided_props = || {
         (0..n)
@@ -550,6 +559,60 @@ fn primary_prefix_waypoint_sources() {
             assert!(layout(sc, &t, &p).is_err());
         }
     }
+}
+
+/// `waypoints_only` changes the property list only: the same instance as with `primary_prefix`
+/// alone, without the reachability properties; the waypoint properties are the same entries in
+/// the same order.
+#[test]
+fn waypoints_only_keeps_everything_but_reachability() {
+    let mut compared = 0;
+    for ts in TOPOLOGIES {
+        let t = topo(ts);
+        for sc in Scenario::ALL {
+            if sc.is_igp() || sc.is_two_sided() {
+                continue;
+            }
+            for shared_prefix in [false, true] {
+                let full = Params {
+                    primary_prefix: true,
+                    shared_prefix,
+                    ..Params::default()
+                };
+                let only = Params {
+                    waypoints_only: true,
+                    ..full.clone()
+                };
+                let ctx = format!("{sc} on {ts}, shared_prefix {shared_prefix}");
+                let a = generate(sc, &t, &full).unwrap();
+                let b = generate(sc, &t, &only).unwrap();
+                assert_eq!(layout(sc, &t, &full), layout(sc, &t, &only), "{ctx}");
+                assert_eq!(a.routers, b.routers, "{ctx}");
+                assert_eq!(a.links, b.links, "{ctx}");
+                assert_eq!(a.ibgp, b.ibgp, "{ctx}");
+                assert_eq!(a.external, b.external, "{ctx}");
+                assert_eq!(a.updates, b.updates, "{ctx}");
+                let waypoints: Vec<&PropertySpec> = a
+                    .properties
+                    .iter()
+                    .filter(|p| matches!(p, PropertySpec::Waypoint(_)))
+                    .collect();
+                assert!(!waypoints.is_empty(), "{ctx}");
+                assert!(a.properties.len() > waypoints.len(), "{ctx}");
+                assert_eq!(b.properties.iter().collect::<Vec<_>>(), waypoints, "{ctx}");
+                compared += 1;
+            }
+        }
+        // Without `primary_prefix` there is nothing to keep: a parameter error naming the flag.
+        let p = Params {
+            waypoints_only: true,
+            ..Params::default()
+        };
+        let err = generate(Scenario::Fm2Msrr, &t, &p).unwrap_err().to_string();
+        assert!(err.contains("--primary-prefix"), "{err}");
+        assert!(layout(Scenario::Fm2Msrr, &t, &p).is_err());
+    }
+    assert_eq!(compared, TOPOLOGIES.len() * 5 * 2);
 }
 
 #[test]

@@ -9,7 +9,8 @@
 //! - [`rng`]: a small seeded PRNG (SplitMix64), so every test is deterministic.
 //! - [`gen`]: random small networks: IGP-only ones with `set_weight`, `add_link` and
 //!   `remove_link` updates, and BGP ones with updates of every delta kind.
-//! - [`reference`]: Alg. 1 to 3 of the paper over BDD guards, in the executor's own context.
+//! - [`reference`](mod@reference): Alg. 1 to 3 of the paper over BDD guards, in the
+//!   executor's own context.
 //! - [`bgp_reference`]: the pull form of Eq. 6 over the BiNode RMG, in the same way.
 //! - [`brute`]: concrete configurations, distances, next hops, BiNode selections and property
 //!   checks.

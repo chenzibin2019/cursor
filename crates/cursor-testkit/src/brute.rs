@@ -250,7 +250,8 @@ impl<'a> State<'a> {
     /// topological order of that graph (Kahn). A node's candidates are the external routes of
     /// the prefix present at the router (at `dbest` only) and the selections of the tails of
     /// its in-edges, each with the edge's class; candidates whose egress the router cannot
-    /// reach are dropped; the smallest [`ConcreteKey`] wins.
+    /// reach are dropped; the smallest key of the ranking of design.md, section 9, on concrete
+    /// numbers wins (IGP cost as a distance, ties broken by the external fact itself).
     pub fn selection(&mut self, prefix: PrefixId) -> &[Option<u32>] {
         if !self.bgp.contains_key(&prefix) {
             let sel = self.binode(prefix);
