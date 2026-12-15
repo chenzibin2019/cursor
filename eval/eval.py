@@ -76,6 +76,7 @@ CYCLIC = ["decomposition", "greedy", "solver", "none", "conflict-budget"]
 NOT_ANALYSED = ["cube-budget", "node-budget", "time-cap", "error"]
 
 SAFETY_CAP = 600.0  # seconds; the budgets end every run measured so far long before this
+SLOW_RUN = 10.0  # seconds; E3 gives an input whose run takes longer one timed run, not three
 
 
 # ---------------------------------------------------------------------------------------------
@@ -474,7 +475,7 @@ class Sink:
             self.done.add(rec["id"])
 
 
-def write_env(z3=None):
+def write_env(experiment, z3=None):
     def cmd(*args):
         try:
             return subprocess.run(args, capture_output=True, text=True, cwd=ROOT,
@@ -510,7 +511,7 @@ def write_env(z3=None):
         "z3": z3_version(z3) if z3 else None,
     }
     RESULTS.mkdir(parents=True, exist_ok=True)
-    (RESULTS / "env.json").write_text(json.dumps(env, indent=2) + "\n")
+    (RESULTS / f"env-{experiment}.json").write_text(json.dumps(env, indent=2) + "\n")
     return env
 
 
@@ -578,7 +579,9 @@ def run_fallback(args):
             reps = []
             for _ in range(args.reps):
                 reps.append(synthesize(tmp / "in.json", tmp, inp["synth_flags"]))
-                if reps[-1]["outcome"] not in CYCLIC:
+                # One run for an input whose run takes over SLOW_RUN s: its analysis dominates
+                # and the fallback's share is measured well enough once.
+                if reps[-1]["outcome"] not in CYCLIC or (reps[-1].get("wall_s") or 0) > SLOW_RUN:
                     break
             rec.update(reps[0])
             rec["reps"] = [{k2: r.get(k2) for k2 in ("engine_s", "wall_s", "rss_kb", "fb_s")}
@@ -789,7 +792,7 @@ def main():
             sys.exit(f"eval.py: {b} not found")
     if args.z3 and not shutil.which(args.z3):
         sys.exit(f"eval.py: Z3 binary {args.z3} not found")
-    env = write_env(args.z3)
+    env = write_env(args.experiment, args.z3)
     if env["dirty"]:
         log("eval.py: note: the working tree has uncommitted changes to tracked files")
     defaults = {"scale": (5, 3, SCALE_SIZES), "igp-scale": (3, 5, IGP_SCALE_SIZES),
