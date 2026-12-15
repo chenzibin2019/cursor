@@ -116,7 +116,7 @@ impl std::error::Error for CheckError {}
 /// never true, so it imposes no rule. `mark` has one entry per update and is reused across
 /// clauses (it stores the clause index, so it never needs clearing).
 #[inline]
-fn contradictory(c: &[Lit], index: u32, mark: &mut [u32]) -> bool {
+pub(crate) fn contradictory(c: &[Lit], index: u32, mark: &mut [u32]) -> bool {
     for l in c {
         if l.is_positive() {
             mark[l.update() as usize] = index;

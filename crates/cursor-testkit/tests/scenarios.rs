@@ -10,7 +10,7 @@ use cursor_core::igp::Graph;
 use cursor_core::{analyze, synthesize, Error, Options};
 use cursor_model::{Network, PropertyKind, Target};
 use cursor_scenarios::{generate, layout, topology, Layout, Params, Scenario};
-use cursor_testkit::brute::{assignment, prefix_assignment, State};
+use cursor_testkit::brute::{prefix_assignment, safe_order_exists, State};
 
 const TOPOLOGIES: [&str; 4] = ["abilene", "ring:6", "grid:3x3", "ba:12:2"];
 
@@ -105,23 +105,6 @@ fn check(sc: Scenario, topo_spec: &str, label: &str, params: &Params) -> Outcome
         }
         Err(e) => panic!("{what}: {}", e.describe(&net)),
     }
-}
-
-/// Exhaustive search (test code, tiny instances only): is there an order in which every
-/// configuration on the way is safe? Dynamic programming over the subsets of applied updates.
-fn safe_order_exists(net: &Network, g: &Graph, ecmp: bool) -> bool {
-    let n = net.num_updates();
-    let full = 1usize << n;
-    let mut ok = vec![false; full];
-    for m in 0..full {
-        let a = assignment(n, m as u64);
-        let mut st = State::new(net, g, &a, ecmp);
-        if net.properties.iter().any(|p| st.violated(p)) {
-            continue;
-        }
-        ok[m] = m == 0 || (0..n).any(|u| m >> u & 1 == 1 && ok[m & !(1 << u)]);
-    }
-    ok[full - 1]
 }
 
 #[test]

@@ -1,0 +1,522 @@
+//! The exact fallback on the A-B rules (`cursor_rules::synthesize_ab`, design.md, section 5) on
+//! rule sets of generated networks: Abilene and Barabasi-Albert topologies from
+//! `cursor-scenarios`, with the parameters `cursor gen` uses, analysed as `cursor synth` does
+//! (`analyze_for_synthesis`, then `normalize`). Every input has cyclic stringent rules.
+//!
+//! Each step of the fallback is reached on some input and asserted through `AbStats`, so that a
+//! change in a generator that loses coverage fails here. Orders are checked against the rules and
+//! by a concrete walk; on Abilene (14 updates) the verdict is compared with an exhaustive search
+//! over all configurations; reported conflicting rules are checked by a search over orders of
+//! the updates they involve. With `CURSOR_Z3` naming an SMT solver binary, the verdicts are also
+//! compared with that solver on the output of `write_smt2`.
+
+use std::sync::OnceLock;
+
+use cursor_core::igp::Graph;
+use cursor_core::{analyze_for_synthesis, Options};
+use cursor_model::Network;
+use cursor_rules::{
+    check_sequence, sequence, synthesize_ab, synthesize_ab_tuned, synthesize_levels, write_smt2,
+    AbError, AbOptions, AbOrder, AbStats, AbTuning, ClauseDb, Levels,
+};
+use cursor_scenarios::{generate, topology, Params, Scenario};
+use cursor_testkit::brute::{prefix_assignment, safe_order_exists, State};
+
+/// The step of the fallback that settles an input.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum Path {
+    /// The decomposition leaves no component.
+    Decomposition,
+    /// Every remaining component is settled by the greedy order.
+    Greedy,
+    /// The solver runs and finds an order.
+    Solver,
+    /// No order exists.
+    NoOrder,
+}
+
+/// One input: `cursor gen <scenario> --topology <topo> --flows <flows> --seed <seed>`
+/// (`--primary-prefix --waypoints-only` with `primary`), the expected rule count after
+/// `normalize` and the expected path.
+struct Input {
+    scenario: &'static str,
+    topo: &'static str,
+    flows: usize,
+    seed: u64,
+    primary: bool,
+    rules: usize,
+    path: Path,
+}
+
+const fn igp(
+    scenario: &'static str,
+    topo: &'static str,
+    flows: usize,
+    seed: u64,
+    rules: usize,
+    path: Path,
+) -> Input {
+    Input {
+        scenario,
+        topo,
+        flows,
+        seed,
+        primary: false,
+        rules,
+        path,
+    }
+}
+
+use Path::{Decomposition as D, Greedy as G, NoOrder as X, Solver as S};
+
+const INPUTS: [Input; 24] = [
+    igp("double-igp", "abilene", 20, 0, 83, D),
+    igp("double-igp", "abilene", 20, 1, 26, G),
+    igp("double-igp", "abilene", 20, 4, 84, G),
+    igp("double-igp", "abilene", 50, 1, 33, G),
+    igp("double-igp", "abilene", 50, 2, 43, G),
+    igp("double-igp", "abilene", 50, 0, 65, X),
+    igp("double-igp", "abilene", 50, 3, 76, X),
+    igp("double-igp", "abilene", 50, 4, 152, X),
+    igp("halve-igp", "abilene", 20, 1, 26, G),
+    igp("halve-igp", "abilene", 50, 2, 43, S),
+    igp("halve-igp", "abilene", 50, 0, 65, X),
+    igp("halve-igp", "abilene", 50, 4, 152, X),
+    igp("double-igp", "ba:50:2", 20, 0, 32_010, D),
+    igp("double-igp", "ba:50:2", 20, 1, 466, D),
+    igp("double-igp", "ba:50:2", 20, 2, 728, D),
+    igp("double-igp", "ba:50:2", 20, 4, 593, D),
+    igp("double-igp", "ba:50:2", 20, 3, 4_013, G),
+    igp("double-igp", "ba:50:2", 50, 1, 1_010, S),
+    igp("double-igp", "ba:50:2", 50, 0, 40_401, X),
+    igp("double-igp", "ba:50:2", 50, 2, 2_569, G),
+    igp("double-igp", "ba:50:2", 50, 4, 892, G),
+    igp("halve-igp", "ba:50:2", 50, 1, 1_010, S),
+    igp("halve-igp", "ba:50:2", 20, 3, 4_013, G),
+    Input {
+        scenario: "fm2msrr",
+        topo: "ba:100:3",
+        flows: 1,
+        seed: 0,
+        primary: true,
+        rules: 2_258,
+        path: D,
+    },
+];
+
+/// One analysed input.
+struct Case {
+    name: String,
+    net: Network,
+    db: ClauseDb,
+    input: &'static Input,
+}
+
+/// The inputs, generated and analysed once for all tests of this file.
+fn cases() -> &'static [Case] {
+    static CASES: OnceLock<Vec<Case>> = OnceLock::new();
+    CASES.get_or_init(|| {
+        INPUTS
+            .iter()
+            .map(|input| {
+                let name = format!(
+                    "{} {} flows {} seed {}",
+                    input.scenario, input.topo, input.flows, input.seed
+                );
+                let params = Params {
+                    seed: input.seed,
+                    flows: input.flows,
+                    primary_prefix: input.primary,
+                    waypoints_only: input.primary,
+                    ..Params::default()
+                };
+                let topo = topology(input.topo, input.seed).unwrap();
+                let sc: Scenario = input.scenario.parse().unwrap();
+                let net = Network::from_spec(&generate(sc, &topo, &params).unwrap()).unwrap();
+                let an = analyze_for_synthesis(&net, &Options::default())
+                    .unwrap_or_else(|e| panic!("{name}: {}", e.describe(&net)));
+                assert!(an.unsafe_instances.is_empty(), "{name}: unsafe at a corner");
+                let mut db = an.clauses;
+                db.normalize();
+                assert_eq!(db.len(), input.rules, "{name}: rule count");
+                assert!(
+                    synthesize_levels(&db, net.num_updates()).is_err(),
+                    "{name}: the stringent rules are acyclic"
+                );
+                Case {
+                    name,
+                    net,
+                    db,
+                    input,
+                }
+            })
+            .collect()
+    })
+}
+
+fn opts() -> AbOptions {
+    AbOptions::default()
+}
+
+fn stats_of(r: &Result<AbOrder, AbError>) -> AbStats {
+    match r {
+        Ok(o) => o.stats,
+        Err(AbError::Unsatisfiable { stats, .. } | AbError::Budget { stats }) => *stats,
+        Err(e) => panic!("unexpected error {e}"),
+    }
+}
+
+fn path_of(r: &Result<AbOrder, AbError>) -> Path {
+    let s = stats_of(r);
+    match r {
+        Err(AbError::Unsatisfiable { .. }) => X,
+        Err(e) => panic!("unexpected error {e}"),
+        Ok(_) if s.components == 0 => D,
+        Ok(_) if s.solver_components > 0 => S,
+        Ok(_) => G,
+    }
+}
+
+/// Is there an order of the updates involved in the rules `subset` of `db` that satisfies
+/// their A-B rules? Dynamic programming over sets of applied updates (rule level, at most 20
+/// updates): a set is safe iff no rule has all of `P` applied and none of `N`.
+fn rules_have_order(db: &ClauseDb, subset: &[usize]) -> bool {
+    let mut ups: Vec<u32> = subset
+        .iter()
+        .flat_map(|&c| db.clause(c).iter().map(|l| l.update()))
+        .collect();
+    ups.sort_unstable();
+    ups.dedup();
+    let k = ups.len();
+    assert!(k <= 20, "{k} updates");
+    let bit = |u: u32| 1u32 << ups.binary_search(&u).unwrap();
+    let rules: Vec<(u32, u32)> = subset
+        .iter()
+        .map(|&c| {
+            let lits = db.clause(c);
+            let n = lits
+                .iter()
+                .filter(|l| l.is_negative())
+                .fold(0, |m, l| m | bit(l.update()));
+            let p = lits
+                .iter()
+                .filter(|l| l.is_positive())
+                .fold(0, |m, l| m | bit(l.update()));
+            (n, p)
+        })
+        .collect();
+    let full = 1usize << k;
+    let mut ok = vec![false; full];
+    for m in 0..full {
+        let s = m as u32;
+        if rules.iter().any(|&(n, p)| p & s == p && n & s == 0) {
+            continue;
+        }
+        ok[m] = m == 0 || (0..k).any(|u| m >> u & 1 == 1 && ok[m & !(1 << u)]);
+    }
+    ok[full - 1]
+}
+
+/// Checks a reported set of conflicting rules: it has no order, and when `minimal`, every set
+/// with one rule less has one.
+fn check_conflict(case: &Case, clauses: &[usize], minimal: bool) {
+    assert!(!clauses.is_empty(), "{}", case.name);
+    assert!(
+        clauses.windows(2).all(|w| w[0] < w[1]),
+        "{}: not ascending",
+        case.name
+    );
+    assert!(
+        !rules_have_order(&case.db, clauses),
+        "{}: the subset has an order",
+        case.name
+    );
+    if minimal {
+        for i in 0..clauses.len() {
+            let mut fewer = clauses.to_vec();
+            fewer.remove(i);
+            assert!(
+                rules_have_order(&case.db, &fewer),
+                "{}: not minimal without rule {}",
+                case.name,
+                clauses[i]
+            );
+        }
+    }
+}
+
+/// The orders a set of levels allows that the tests try: ascending, reversed and rotated
+/// inside each level.
+fn variants(levels: &Levels) -> Vec<Vec<u32>> {
+    let mut out = vec![sequence(levels)];
+    for f in [
+        (|lv: &mut Vec<u32>| lv.reverse()) as fn(&mut Vec<u32>),
+        |lv: &mut Vec<u32>| {
+            let k = 1.min(lv.len());
+            lv.rotate_left(k)
+        },
+    ] {
+        let mut l = levels.clone();
+        l.levels.iter_mut().for_each(f);
+        out.push(sequence(&l));
+    }
+    out
+}
+
+/// Every prefix of `seq` is safe for every property, by plain Dijkstra on the concrete
+/// configuration.
+fn walk(case: &Case, seq: &[u32]) {
+    let net = &case.net;
+    let g = Graph::from_network(net);
+    let nu = net.num_updates();
+    let ecmp = Options::default().ecmp;
+    for k in 0..=nu {
+        let a = prefix_assignment(nu, seq, k);
+        let mut st = State::new(net, &g, &a, ecmp);
+        for p in &net.properties {
+            assert!(
+                !st.violated(p),
+                "{}: {} violated after {k} updates",
+                case.name,
+                net.describe_property(p)
+            );
+        }
+    }
+}
+
+#[test]
+fn every_step_is_reached() {
+    let mut seen = [false; 4];
+    for case in cases() {
+        let n = case.net.num_updates();
+        let r = synthesize_ab(&case.db, n, &opts());
+        let s = stats_of(&r);
+        let path = path_of(&r);
+        eprintln!(
+            "{}: {path:?}; funnel: {} updates, {} rules -> {} components ({} updates, {} rules) \
+             -> {} by the greedy order -> solver on {} ({} updates, {} rules, {} rounds), {} conflicts",
+            case.name,
+            s.rule_updates,
+            s.rules,
+            s.components,
+            s.component_updates,
+            s.component_clauses,
+            s.initial_order_valid,
+            s.solver_components,
+            s.solver_updates,
+            s.solver_rules,
+            s.solver_rounds,
+            s.conflicts
+        );
+        assert_eq!(path, case.input.path, "{}", case.name);
+        assert_eq!(s.rules, case.db.len() as u64, "{}", case.name);
+        assert!(s.component_clauses <= s.rules && s.solver_rules <= s.component_clauses);
+        assert!(s.component_updates <= s.rule_updates && s.solver_updates <= s.component_updates);
+        if path == G {
+            assert_eq!(s.initial_order_valid, s.components, "{}", case.name);
+        }
+        seen[path as usize] = true;
+    }
+    assert_eq!(seen, [true; 4], "a step of the fallback is not reached");
+
+    // The conflict on Abilene, 50 flows, seed 4: two flows whose waypoint links must each be
+    // changed before the other.
+    let case = cases()
+        .iter()
+        .find(|c| c.name == "double-igp abilene flows 50 seed 4")
+        .unwrap();
+    let Err(AbError::Unsatisfiable {
+        clauses, minimal, ..
+    }) = synthesize_ab(&case.db, case.net.num_updates(), &opts())
+    else {
+        panic!("{}: an order", case.name)
+    };
+    assert!(minimal);
+    let mut names: Vec<(String, String)> = clauses
+        .iter()
+        .map(|&c| {
+            let side = |neg: bool| {
+                let l = case
+                    .db
+                    .clause(c)
+                    .iter()
+                    .find(|l| l.is_negative() == neg)
+                    .unwrap();
+                case.net.update_name(l.update()).to_string()
+            };
+            (side(true), side(false))
+        })
+        .collect();
+    names.sort();
+    assert_eq!(
+        names,
+        [
+            (
+                "w-Indianapolis-Atlanta".into(),
+                "w-KansasCity-Houston".into()
+            ),
+            (
+                "w-KansasCity-Houston".into(),
+                "w-Indianapolis-Atlanta".into()
+            ),
+        ]
+    );
+}
+
+#[test]
+fn orders_are_safe() {
+    for case in cases() {
+        let n = case.net.num_updates();
+        match synthesize_ab(&case.db, n, &opts()) {
+            Ok(o) => {
+                assert_eq!(o.levels.level_of.len(), n);
+                for seq in variants(&o.levels) {
+                    assert_eq!(check_sequence(&case.db, &seq, n), Ok(()), "{}", case.name);
+                    walk(case, &seq);
+                }
+            }
+            Err(AbError::Unsatisfiable {
+                clauses, minimal, ..
+            }) => check_conflict(case, &clauses, minimal),
+            Err(e) => panic!("{}: {e}", case.name),
+        }
+    }
+}
+
+/// On Abilene the verdict equals the exhaustive search over all `2^14` configurations: the
+/// rules lose no order and admit no unsafe one.
+#[test]
+fn abilene_verdicts_match_the_exhaustive_search() {
+    let mut checked = 0;
+    for case in cases().iter().filter(|c| c.input.topo == "abilene") {
+        let net = &case.net;
+        let g = Graph::from_network(net);
+        let exists = safe_order_exists(net, &g, Options::default().ecmp);
+        let r = synthesize_ab(&case.db, net.num_updates(), &opts());
+        assert_eq!(r.is_ok(), exists, "{}", case.name);
+        checked += 1;
+    }
+    assert_eq!(checked, 12);
+}
+
+/// Each step switched off in turn, and all three: the same verdicts, valid orders, and
+/// conflicting rules that have no order. With the decomposition off, the solver runs on whole
+/// rule sets. With all three off it needs seconds on the two largest (32,010 and 40,401
+/// rules; up to 6 s measured), so they are left out of that setting only.
+#[test]
+fn every_setting_gives_the_same_verdict() {
+    let base = AbTuning::default();
+    let settings = [
+        (
+            "decompose off",
+            AbTuning {
+                decompose: false,
+                ..base
+            },
+            true,
+        ),
+        (
+            "guided off",
+            AbTuning {
+                guided: false,
+                ..base
+            },
+            true,
+        ),
+        (
+            "lazy off",
+            AbTuning {
+                lazy: false,
+                ..base
+            },
+            true,
+        ),
+        (
+            "lazy batch 1",
+            AbTuning {
+                lazy_batch: 1,
+                ..base
+            },
+            true,
+        ),
+        (
+            "all three off",
+            AbTuning {
+                decompose: false,
+                guided: false,
+                lazy: false,
+                ..base
+            },
+            false,
+        ),
+    ];
+    let mut solver_runs = 0;
+    for case in cases() {
+        let n = case.net.num_updates();
+        let want = case.input.path != X;
+        for (label, tuning, large) in &settings {
+            if !large && case.db.len() > 10_000 {
+                continue;
+            }
+            let r = synthesize_ab_tuned(&case.db, n, &opts(), tuning);
+            solver_runs += stats_of(&r).solver_components;
+            match r {
+                Ok(o) => {
+                    assert!(want, "{} ({label}): an order", case.name);
+                    let seq = sequence(&o.levels);
+                    assert_eq!(
+                        check_sequence(&case.db, &seq, n),
+                        Ok(()),
+                        "{} ({label})",
+                        case.name
+                    );
+                }
+                Err(AbError::Unsatisfiable {
+                    clauses, minimal, ..
+                }) => {
+                    assert!(!want, "{} ({label}): no order", case.name);
+                    check_conflict(case, &clauses, minimal);
+                }
+                Err(e) => panic!("{} ({label}): {e}", case.name),
+            }
+        }
+    }
+    assert!(solver_runs > 0);
+}
+
+/// With `CURSOR_Z3` naming an SMT solver binary that reads an SMT-LIB 2 file: its verdict on
+/// the output of `write_smt2` equals ours on every input.
+#[test]
+fn verdicts_match_an_external_smt_solver() {
+    let Ok(bin) = std::env::var("CURSOR_Z3") else {
+        eprintln!("CURSOR_Z3 is not set: the comparison with an external SMT solver is skipped");
+        return;
+    };
+    let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("fallback-smt2");
+    std::fs::create_dir_all(&dir).unwrap();
+    let (mut sat, mut unsat) = (0, 0);
+    for (i, case) in cases().iter().enumerate() {
+        let net = &case.net;
+        let n = net.num_updates();
+        let path = dir.join(format!("input{i}.smt2"));
+        let mut f = std::io::BufWriter::new(std::fs::File::create(&path).unwrap());
+        write_smt2(&case.db, n, &|u| net.update_name(u).to_string(), &mut f).unwrap();
+        drop(f);
+        let out = std::process::Command::new(&bin)
+            .arg(&path)
+            .output()
+            .unwrap();
+        let verdict = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        let ours = synthesize_ab(&case.db, n, &opts()).is_ok();
+        match verdict.as_str() {
+            "sat" => sat += 1,
+            "unsat" => unsat += 1,
+            v => panic!("{}: the external solver said {v:?}", case.name),
+        }
+        assert_eq!(verdict == "sat", ours, "{}", case.name);
+    }
+    eprintln!(
+        "external SMT solver agrees on {} inputs: {sat} sat, {unsat} unsat",
+        sat + unsat
+    );
+}

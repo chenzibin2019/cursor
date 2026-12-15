@@ -408,3 +408,23 @@ pub fn keep_safe_at_corners(net: &Network, ecmp: bool) -> Network {
         .retain(|p| !violated(net, &g, &lo, p, ecmp) && !violated(net, &g, &hi, p, ecmp));
     out
 }
+
+/// Exhaustive search (tiny instances only): is there an order of the updates in which every
+/// configuration on the way is safe? Dynamic programming over the subsets of applied updates:
+/// a set is reachable when it is safe and is the empty set or one update more than a reachable
+/// set.
+pub fn safe_order_exists(net: &Network, g: &Graph, ecmp: bool) -> bool {
+    let n = net.num_updates();
+    assert!(n < 26, "exhaustive search over 2^{n} configurations");
+    let full = 1usize << n;
+    let mut ok = vec![false; full];
+    for m in 0..full {
+        let a = assignment(n, m as u64);
+        let mut st = State::new(net, g, &a, ecmp);
+        if net.properties.iter().any(|p| st.violated(p)) {
+            continue;
+        }
+        ok[m] = m == 0 || (0..n).any(|u| m >> u & 1 == 1 && ok[m & !(1 << u)]);
+    }
+    ok[full - 1]
+}

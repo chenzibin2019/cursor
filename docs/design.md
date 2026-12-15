@@ -298,6 +298,182 @@ every permutation that respects the stringent rules is accepted, including the p
 when it reports a cycle, no permutation respects all stringent rules. `SubsumptionIndex` is
 compared with the quadratic definition on 3,000 random databases, 40 cubes each.
 
+### Exact synthesis on the A-B rules
+
+When the stringent graph has a cycle, an order may still satisfy every A-B rule. Deciding that is
+NP-complete in general, so the fallback is an exact search: a decomposition and a greedy order
+settle what they can, and a lazy SMT solver (a CDCL SAT core with acyclicity of the chosen edges
+as the theory) gets only the rules that neither settles.
+
+```rust
+pub struct AbOptions { pub max_conflicts: u64 }          // 0: no limit
+pub struct AbStats {                                     // all deterministic counters
+    pub rounds: u32, pub components: u32, pub component_updates: u64, pub component_clauses: u64,
+    pub largest_updates: u64, pub largest_clauses: u64, pub initial_order_valid: u32,
+    pub decisions: u64, pub propagations: u64, pub conflicts: u64, pub theory_conflicts: u64,
+    pub restarts: u64, pub learnt_clauses: u64, pub deleted_clauses: u64,
+    pub rule_updates: u64, pub rules: u64, pub solver_components: u32, pub solver_rounds: u64,
+    pub solver_rules: u64, pub solver_updates: u64,
+}
+pub struct AbOrder { pub levels: Levels, pub stats: AbStats }
+pub enum AbError {
+    Malformed { clause: usize },
+    UpdateOutOfRange { clause: usize, update: UpdateId },
+    Unsatisfiable { clauses: Vec<usize>, minimal: bool, stats: AbStats },
+    Budget { stats: AbStats },
+}
+pub fn synthesize_ab(db: &ClauseDb, num_updates: usize, opts: &AbOptions) -> Result<AbOrder, AbError>;
+pub fn levels_from_order(db: &ClauseDb, order: &[UpdateId], num_updates: usize) -> Result<Levels, CheckError>;
+pub fn write_smt2<W: Write>(db: &ClauseDb, num_updates: usize,
+                            name: &dyn Fn(UpdateId) -> String, out: &mut W) -> io::Result<()>;
+```
+
+Input handling is that of `synthesize_levels`: a clause with both polarities of one update is
+ignored, a clause without a positive or without a negative literal is `Malformed`, and the
+database need not be normalized. `synthesize_ab` accepts any rule set; on one whose stringent
+graph is acyclic it returns the levels of `synthesize_levels`. The budget counts conflicts, not
+time, so the outcome does not depend on the machine. A conflict at decision level 0 completes a
+proof and is reported as `Unsatisfiable` even when it is one beyond the limit. The counters of
+`Unsatisfiable` are those of the search that found it; shrinking the subset is not counted.
+`AbTuning` and `synthesize_ab_tuned` are hidden from the documentation; they switch the steps
+below on and off (`decompose`, `guided`, `lazy`, `lazy_batch`, `collapse`, `pair_limit`,
+`prop_limit`) for the tests and measurements and give the same verdicts in every setting.
+
+The counters form a funnel, from the input to what the solver sees: `rule_updates` and `rules`
+(updates in some rule and rules, ignored clauses left out); `components`, `component_updates`
+and `component_clauses` (what the decomposition leaves, which goes to the greedy order);
+`initial_order_valid` (components the greedy order settles); `solver_components`,
+`solver_rounds`, `solver_rules` and `solver_updates` (components on which the solver ran, its
+runs, the rules it was given, each counted once per component, and their distinct updates).
+
+**Decomposition.** The strongly connected components of the stringent graph (`N -> hub -> P`,
+Tarjan's algorithm with an explicit stack; component ids in completion order, so descending id
+is topological) are placed in topological order. A rule whose updates are not all in one
+component is then satisfied whatever happens inside the components: if its hub is alone in a
+component, all of `N` is in earlier and all of `P` in later components; if the hub is in a
+component `S` with some `u` of `N` outside `S`, `u` comes before all of `S` and every `P` update
+is in `S` or after it (symmetrically for `P`). Only internal rules remain, and those of different
+components share no update. Conversely the restriction of any valid order to one component
+satisfies its internal rules, since an A-B rule depends only on relative positions. So the rule
+set has an order iff every component's internal rules have one, and the components are solved
+independently. Dropping the settled rules can disconnect a component; it is decomposed again,
+until each component is irreducible (a component in which every hub is internal is irreducible
+at once). From the second pass on, the ends of a component are peeled first, in linear time: an
+update in no `P` of an unsatisfied rule can be applied first, and one in no `N` of an
+unsatisfied rule can be applied last. Neither move loses an order (applying such an update first
+cannot make a clause true; the second is the same argument on the reversed order with `N` and
+`P` swapped), and each satisfies the rules the update is in, which can free more updates.
+Without peeling, re-decomposition reaches the same components one step of such a cascade per
+pass, which is quadratic on long chains. The first pass does not peel, so that an acyclic rule
+set keeps the order of `synthesize_levels`. Work items (emit, decompose, solve) are kept on an
+explicit stack; `rounds` is the deepest nesting of passes.
+
+**Encoding.** Inside an irreducible component each rule gets a hub node and one Boolean variable
+per edge `u -> hub` (`u` in `N`) and `hub -> w` (`w` in `P`), with two Boolean clauses: some
+in-edge and some out-edge is chosen. The theory requires the chosen edges to be acyclic. A
+chosen acyclic edge set has a topological order, which puts some `N` update before the hub and
+the hub before some `P` update, so it satisfies every rule; conversely a valid order chooses, per
+rule, the edge from the earliest `N` update and the edge to the latest `P` update. A rule with a
+single `N` or a single `P` update, or with `|N| * |P|` at most 16, is encoded by its pairs
+instead, as in the SMT-LIB form: one Boolean clause over edges `u -> w`. Pair edges are shared by
+every rule that has the pair, so a learnt fact about a pair holds for all of them, and cycles are
+shorter.
+
+**Solver.** A CDCL SAT core in the usual form: clauses in one flat arena, two watched literals
+with blockers, first-UIP learning with recursive minimization, VSIDS with a binary heap (ties to
+the smaller variable), phase saving, Luby restarts (unit 100), and removal of learnt clauses by
+LBD (first after 2,000 conflicts, interval growing by 300; clauses with LBD at most 2 and clauses
+that are the reason of an assignment stay), with compaction of the arena. The search stops as
+soon as every original clause has a true literal; unassigned edges are then left out. The theory
+keeps a topological order of the chosen edges by the Pearce-Kelly algorithm: inserting an edge
+that points backward reorders only the affected region, and a cycle is found by a breadth-first
+search, which gives the shortest cycle and so a short conflict clause (the negated edges of the
+cycle). Edges are kept as stacks per node, so backtracking pops them. The theory also propagates:
+after inserting `x -> y` it collects the nodes reachable from `y` and those reaching `x` (at most
+64 nodes on each side) and sets false every unassigned edge from the first set to the second,
+since it would close a cycle. Its explanation (the path through `x -> y`) is stored only while
+the assignment lives.
+
+**Guided start.** Before the solver, a greedy order is built by the safe-prefix rule: with `A`
+the applied updates, applying `u` is unsafe iff some unsatisfied rule has `u` as its last
+unapplied `P` update. Updates in no unsatisfied `P` go first (smallest id first); among the rest
+the greedy prefers the update that satisfies most rules, then the one in fewest unsatisfied `P`,
+then the smallest id. If the greedy never gets stuck, its order is valid and is the answer for
+the component. Otherwise it is the first candidate of the lazy rules below. A solver run is
+guided by its candidate: the initial topological order is the candidate with each hub right after
+the earliest update of its `N`, and the edges from the earliest `N` update and to the latest `P`
+update start with saved phase true and are decided first.
+
+**Lazy rules.** The solver does not get a component's rules up front. It starts from a candidate
+order (the greedy one; the index order with `guided` off) and no rule. Each round lists the
+rules that the candidate violates (not `min pos(N) < max pos(P)`) and that the solver has not
+been given; if there is none, the candidate is the answer. Otherwise the `lazy_batch` (8)
+smallest of them, by `|N| * |P|` and then by index, are added, the solver runs on the rules
+added so far, guided by the candidate, and the theory's final order restricted to the updates is
+the next candidate. Every update of the component is a theory node in every round, also when no
+added rule mentions it, so that it keeps its place in the candidate: the dynamic order moves only
+what an inserted edge forces to move. Each round adds at least one rule, so the loop ends. Both
+exits are exact: an answer is checked against every rule of the component, and when the added
+rules admit no order, neither does the component. The solver is rebuilt each round; learnt
+clauses are not kept. On the generated Abilene and `ba:50:2` instances the solver was given at
+most 25 rules of components with up to 35,363 rules. With `lazy` off the solver gets every rule
+of the component at once.
+
+**Levels.** A valid order fixes levels by `levels_from_order`: with `pos` from the order, each
+rule keeps these edges of its stringent rule:
+
+1. `N' = { u in N : pos(u) < min pos(P) }`; if not empty: `N' -> hub -> P`;
+2. else `P' = { w in P : pos(w) > max pos(N) }`; if not empty: `N -> hub -> P'`;
+3. else `argmin pos(N) -> hub -> argmax pos(P)`.
+
+Every kept edge points forward in the order, so the kept graph is acyclic, and each rule keeps an
+`N` update before all its kept `P` updates, so every linear extension satisfies every rule. The
+graph is layered as in `synthesize_levels`. When the order respects every stringent rule, case 1
+keeps all of them and the levels are those of `synthesize_levels`. An order that is not a valid
+permutation gives the error of `check_sequence`.
+
+**Unsatisfiable subset.** When a component has no order, the error names a subset of its rules
+that has no order on its own: the rules the solver was given. It is shrunk by chunked deletion: drop a chunk, solve the rest with
+decomposition and solver, keep the deletion if the rest is still unsatisfiable (and continue from
+the unsatisfiable component that solve reports, which can be smaller), and halve the chunk size
+down to one. A completed pass with chunk size one leaves a minimal set (`minimal: true`): each
+remaining rule was needed for a superset of the final set. Shrinking is bounded by
+`min(10 * conflicts + 100,000, remaining budget)` conflicts and by the size of the inputs it
+solves (updates plus literals, summed over the attempts, at most 64 times the component's size
+plus `10^8`); when a bound runs out the current set is returned with `minimal: false`.
+
+**SMT-LIB.** `write_smt2` writes the rules as a `QF_IDL` script: one integer per update that
+occurs in a rule (its position), with `name(i)` in a comment, and per rule the disjunction of
+`x_u < x_w` over `u` in `N` and `w` in `P`. The script is satisfiable iff an order exists, so any
+external solver can check the built-in search. Rules are written in database order, declarations
+in ascending update id; the output is streamed.
+
+Tests use fixed hand-written cases and rule sets of generated networks only:
+
+- unit tests in `sat.rs` and `acyclic.rs` on fixed cases (the Luby sequence, three pigeons in two
+  holes, an implication chain; a three-edge cycle is found and refused, an order survives the
+  removal of an edge, propagation refuses the edge that closes a cycle);
+- `tests/ab.rs`: `levels_from_order` on fixed cases (the three cases of the rule, every
+  permutation of a small cyclic rule set, an order that respects every stringent rule), input
+  errors, and a golden SMT-LIB file;
+- `cursor-testkit/tests/fallback.rs`: 24 inputs from the scenario generators with the parameters
+  of `cursor gen` (`double-igp` and `halve-igp` on `abilene` and `ba:50:2` with 20 and 50 flows,
+  and `fm2msrr --primary-prefix --waypoints-only` on `ba:100:3`), analysed as `cursor synth` does;
+  every input has cyclic stringent rules. The rule counts are fixed in the test, and each step is
+  reached on some input and asserted through the counters: the decomposition alone, the greedy
+  order, the solver finding an order, and no order. Orders pass `check_sequence` in ascending,
+  reversed and rotated order inside each level, and a concrete walk at every prefix. On Abilene
+  (14 updates) the verdict equals an exhaustive search over all 2^14 configurations. Reported
+  conflicting rules have no order by a search over orders of the updates they involve, and when
+  `minimal`, every set with one rule less has one. Each step switched off in turn (and all three
+  of `decompose`, `guided` and `lazy`) gives the same verdicts. With `CURSOR_Z3` set to an SMT
+  solver binary, its verdicts on the output of `write_smt2` agree on every input.
+
+`crates/cursor-testkit/examples/ab_fallback.rs` runs the analysis on scenario files, applies
+`synthesize_ab` when `synthesize_levels` reports a cycle, checks the result with
+`check_sequence`, prints the funnel counters and the conflicting rules with the property
+instances they come from, and can export both the rules and the subset as SMT-LIB.
+
 ## 6. `cursor-core::sym`
 
 ```rust
