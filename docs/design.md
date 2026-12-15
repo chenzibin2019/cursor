@@ -743,8 +743,8 @@ A waypoint instance towards a prefix has the violation `OR over r of selected(r)
 (section 9). `selected(r)` depends on session and route updates and is cheap. `avoid_r` depends on
 the link weights and, when weights change, needs a label DAG under symbolic weights. In the
 scenario that showed the problem (`fm2msrr` with `primary_prefix`, 101,653 updates) computing it
-took 17 s and 15.9 million BDD nodes, and normalization then deleted every clause it had
-produced, because a reachability clause of another instance was a subset of each.
+takes about 15 s and 15.9 million BDD nodes, and normalization then deletes every clause it has
+produced, because a reachability clause of another instance is a subset of each.
 
 `synthesize` therefore computes it only when it is needed (`Options::skip_covered`, on by
 default; `analyze` always computes every instance, and `analyze_for_synthesis` is the function
