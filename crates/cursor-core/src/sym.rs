@@ -4,13 +4,15 @@
 //! manager's local variables. It is reset between tasks, so every task starts with an empty
 //! manager and allocates variables only for the updates it meets (or, in an IGP run with the
 //! boundary order, for the updates the run predicts it will meet; see [`crate::igp::VarOrder`]).
+//! A second manager serves cover extraction only ([`Ctx::emit_clauses`]), so that the garbage
+//! of an extraction never enters the main manager.
 //!
 //! A variable goes on top of the order when it is allocated, so the sequence of first `lit`
 //! calls fixes the order. Nothing here depends on which variable is closer to the root. Cubes
 //! from `isop` are sorted before they leave this module, and the clauses of one violation are
 //! sorted too, so the output depends only on the cover.
 
-use cursor_bdd::{Bdd, Manager, Var, Visit};
+use cursor_bdd::{Bdd, CoverStop, Manager, Var, Visit};
 use cursor_model::{Presence, UpdateId};
 use cursor_rules::{ClauseDb, Lit};
 use smallvec::SmallVec;
@@ -119,6 +121,8 @@ pub struct TaskStats {
     pub relaxed_cubes: u64,
     /// Garbage collections after a finished property instance, to stay within the node budget.
     pub budget_collections: u64,
+    /// Garbage collections of the cover manager during cover extraction.
+    pub cover_collections: u64,
 }
 
 impl TaskStats {
@@ -130,16 +134,27 @@ impl TaskStats {
         self.cubes += other.cubes;
         self.relaxed_cubes += other.relaxed_cubes;
         self.budget_collections += other.budget_collections;
+        self.cover_collections += other.cover_collections;
     }
 }
 
-/// The cover of a violation has more cubes than allowed.
+/// Why [`Ctx::emit_clauses`] produced no clause.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
-pub struct TooManyCubes {
-    /// Number of cubes in the cover.
-    pub cubes: usize,
-    /// The limit.
-    pub limit: usize,
+pub enum CoverError {
+    /// The cover has more cubes than allowed. The extraction stops at the first cube over the
+    /// limit, so `cubes` is `limit + 1`.
+    TooManyCubes {
+        /// Cubes seen when the extraction stopped.
+        cubes: usize,
+        /// The limit.
+        limit: usize,
+    },
+    /// The extraction needs more BDD nodes than the node budget allows (or the main manager
+    /// had already overflowed its limit, so the violation was meaningless).
+    TooManyNodes {
+        /// The node budget ([`Ctx::node_budget`]).
+        limit: usize,
+    },
 }
 
 /// One worker's symbolic context: BDD manager, variable map, counters and reusable buffers.
@@ -151,6 +166,11 @@ pub struct Ctx {
     pub vars: VarMap,
     /// Counters of the current task.
     pub stats: TaskStats,
+    /// The manager of cover extraction: reset, filled with one violation and emptied by the
+    /// bounded extraction in every [`Ctx::emit_clauses`]. Same variable numbering as `mgr`.
+    cover: Manager,
+    /// The node budget ([`Ctx::set_node_budget`]).
+    max_nodes: usize,
     /// Literals of all cubes of the violation being extracted.
     cube_lits: Vec<Lit>,
     /// `(start, end)` of each cube in `cube_lits`.
@@ -164,9 +184,39 @@ impl Ctx {
             mgr: Manager::new(),
             vars: VarMap::new(num_updates),
             stats: TaskStats::default(),
+            cover: Manager::new(),
+            max_nodes: usize::MAX,
             cube_lits: Vec::new(),
             cube_spans: Vec::new(),
         }
+    }
+
+    /// Sets the node budget: live nodes of a task at most `max_nodes` (checked by the callers
+    /// that can collect), and a hard limit of `2 * max_nodes` (saturating) on both managers
+    /// ([`Manager::set_node_limit`]), so that no phase can grow a manager past twice the budget.
+    /// A main manager that reaches the limit is in the overflow state
+    /// ([`Manager::overflowed`]) until the next [`Ctx::reset`]; callers must check it before a
+    /// result leaves the manager. The default is no budget and no limit.
+    pub fn set_node_budget(&mut self, max_nodes: usize) {
+        self.max_nodes = max_nodes;
+        let hard = Some(max_nodes.saturating_mul(2));
+        self.mgr.set_node_limit(hard);
+        self.cover.set_node_limit(hard);
+    }
+
+    /// The node budget set by [`Ctx::set_node_budget`] (`usize::MAX` if none).
+    pub fn node_budget(&self) -> usize {
+        self.max_nodes
+    }
+
+    /// Nodes the cover manager holds (after a failed extraction: when it stopped).
+    pub fn cover_nodes(&self) -> usize {
+        self.cover.num_nodes()
+    }
+
+    /// Work counters of the cover manager since this context was created.
+    pub fn cover_stats(&self) -> cursor_bdd::Stats {
+        self.cover.stats()
     }
 
     /// Prepares for the next task: empties the manager, forgets the variables, zeroes the
@@ -225,40 +275,65 @@ impl Ctx {
     /// this call are sorted, so their order does not depend on the kernel. Returns the number
     /// of cubes.
     ///
-    /// Fails without touching `db` when the cover has more than `limit` cubes.
+    /// The extraction runs in the context's cover manager, not in `mgr`: `viol` is imported into
+    /// it after [`Manager::reset_to_new`], and [`Manager::isop_bounded`] collects garbage there
+    /// as it goes, with the node budget as its bound. The cubes are those `mgr.isop(viol)` would
+    /// emit. `mgr` is not modified, and no handle of it is invalidated.
+    ///
+    /// Fails without touching `db` when the cover has more than `limit` cubes (stopping at the
+    /// first cube over the limit), when the extraction needs more nodes than the budget, or when
+    /// `mgr` has overflowed its node limit.
     pub fn emit_clauses(
         &mut self,
         viol: Bdd,
         provenance: u32,
         limit: usize,
         db: &mut ClauseDb,
-    ) -> Result<usize, TooManyCubes> {
+    ) -> Result<usize, CoverError> {
+        if self.mgr.overflowed() {
+            return Err(CoverError::TooManyNodes {
+                limit: self.max_nodes,
+            });
+        }
         let Ctx {
             mgr,
             vars,
+            cover,
             cube_lits,
             cube_spans,
+            max_nodes,
             ..
         } = self;
         cube_lits.clear();
         cube_spans.clear();
-        let mut count = 0usize;
-        mgr.isop(viol, |cube| {
-            count += 1;
-            if count <= limit {
-                let start = cube_lits.len();
-                cube_into(vars, cube, cube_lits);
-                cube_lits[start..].sort_unstable();
-                cube_spans.push((start as u32, cube_lits.len() as u32));
-            }
+        // A fresh state, so that the extraction does not depend on earlier ones.
+        cover.reset_to_new();
+        let f = cover.import(mgr, viol);
+        let gcs = cover.stats().gcs;
+        let r = cover.isop_bounded(f, limit, *max_nodes, |cube| {
+            let start = cube_lits.len();
+            cube_into(vars, cube, cube_lits);
+            cube_lits[start..].sort_unstable();
+            cube_spans.push((start as u32, cube_lits.len() as u32));
         });
+        self.stats.cover_collections += self.cover.stats().gcs - gcs;
+        let count = match r {
+            Ok(count) => count,
+            Err(CoverStop::TooManyCubes) => {
+                self.stats.cubes += (limit as u64).saturating_add(1);
+                return Err(CoverError::TooManyCubes {
+                    cubes: limit.saturating_add(1),
+                    limit,
+                });
+            }
+            Err(CoverStop::TooManyNodes) => {
+                self.stats.cubes += self.cube_spans.len() as u64;
+                return Err(CoverError::TooManyNodes {
+                    limit: self.max_nodes,
+                });
+            }
+        };
         self.stats.cubes += count as u64;
-        if count > limit {
-            return Err(TooManyCubes {
-                cubes: count,
-                limit,
-            });
-        }
         let lits = &self.cube_lits;
         self.cube_spans.sort_unstable_by(|a, b| {
             let ca = &lits[a.0 as usize..a.1 as usize];
@@ -453,9 +528,51 @@ mod tests {
         let mut db2 = ClauseDb::new();
         assert_eq!(
             ctx.emit_clauses(f, 9, 1, &mut db2),
-            Err(TooManyCubes { cubes: 2, limit: 1 })
+            Err(CoverError::TooManyCubes { cubes: 2, limit: 1 })
         );
         assert!(db2.is_empty());
+        // The main manager is not touched; its handles stay valid.
+        let nodes = ctx.mgr.num_nodes();
+        assert_eq!(ctx.emit_clauses(f, 9, 10, &mut db2), Ok(2));
+        assert_eq!(ctx.mgr.num_nodes(), nodes);
+        assert_eq!(ctx.mgr.or(x, y), f);
+    }
+
+    #[test]
+    fn emit_clauses_node_budget() {
+        let mut ctx = Ctx::new(12);
+        // Parity of 12 updates: 12 nodes, 2048 cubes.
+        let mut f = Bdd::FALSE;
+        for u in 0..12 {
+            let l = ctx.lit(u, true);
+            f = ctx.mgr.xor(f, l);
+        }
+        let mut db = ClauseDb::new();
+        ctx.set_node_budget(8);
+        assert_eq!(
+            ctx.emit_clauses(f, 0, usize::MAX, &mut db),
+            Err(CoverError::TooManyNodes { limit: 8 })
+        );
+        assert!(db.is_empty());
+        ctx.set_node_budget(1 << 20);
+        assert_eq!(ctx.emit_clauses(f, 0, usize::MAX, &mut db), Ok(2048));
+        // An overflowed main manager is refused.
+        ctx.set_node_budget(16);
+        let g = ctx.mgr.and(f, !ctx.vars.pos[0]);
+        let _ = ctx.mgr.or(g, f);
+        let mut extra = Bdd::TRUE;
+        for u in 0..12 {
+            let l = ctx.lit(u, u % 2 == 0);
+            extra = ctx.mgr.and(extra, l);
+        }
+        assert!(ctx.mgr.overflowed());
+        let mut db2 = ClauseDb::new();
+        assert_eq!(
+            ctx.emit_clauses(f, 0, usize::MAX, &mut db2),
+            Err(CoverError::TooManyNodes { limit: 16 })
+        );
+        ctx.reset();
+        assert!(!ctx.mgr.overflowed());
     }
 
     #[test]

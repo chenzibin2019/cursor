@@ -26,13 +26,19 @@
 //!
 //! # Limits
 //!
-//! At most `2^31 - 2` nodes and `2^32 - 2` variables per manager. Exceeding the node limit
-//! panics. The recursive operations (`and`, `or`, `and_not`, `xor`, `ite`, `restrict`, `isop`)
-//! recurse once per variable on a path, so their stack depth is bounded by the number of
-//! variables in the support of the operands (a few hundred bytes of stack per level); tasks
-//! with thousands of variables on one path should run on threads with a large stack. Handles from one manager must not be used with another, and handles are invalidated
-//! by [`Manager::reset`] and (unless rewritten) by [`Manager::gc`]; using a stale handle gives
-//! meaningless results or a panic, never undefined behavior.
+//! At most `2^31 - 2` nodes and `2^32 - 2` variables per manager. Without a node limit
+//! ([`Manager::set_node_limit`]) exceeding the node capacity panics. With a limit, an operation
+//! that needs a node beyond it puts the manager into an overflow state instead (see
+//! [`Manager::overflowed`]): nothing more is created, every operation returns promptly with a
+//! meaningless but valid handle, and only [`Manager::reset`] leaves the state.
+//!
+//! The recursive operations (`and`, `or`, `and_not`, `xor`, `ite`, `restrict`, `isop`) recurse
+//! once per variable on a path, so their stack depth is bounded by the number of variables in
+//! the support of the operands (a few hundred bytes of stack per level); tasks with thousands of
+//! variables on one path should run on threads with a large stack. Handles from one manager
+//! must not be used with another (except as the source of [`Manager::import`]), and handles are
+//! invalidated by [`Manager::reset`] and (unless rewritten) by [`Manager::gc`]; using a stale
+//! handle gives meaningless results or a panic, never undefined behavior.
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
@@ -140,6 +146,32 @@ pub struct Stats {
     pub gcs: u64,
 }
 
+/// State of [`Manager::isop_bounded_with`].
+struct Bounded<'a, E> {
+    /// Handles live across the recursive calls in progress.
+    roots: Vec<Bdd>,
+    /// Literals of the enclosing branches.
+    lits: Vec<Lit>,
+    emit: &'a mut E,
+    cubes: usize,
+    max_cubes: usize,
+    max_nodes: usize,
+    /// Seven eighths of `max_nodes`.
+    give_up: usize,
+    /// Collect at the entry of a call when the manager holds more nodes than this.
+    threshold: usize,
+    gc: CoverGc,
+}
+
+impl<E> Bounded<'_, E> {
+    fn next_threshold(&self, live: usize) -> usize {
+        self.gc
+            .min
+            .max(self.gc.grow.max(1).saturating_mul(live))
+            .min(self.max_nodes)
+    }
+}
+
 /// An arena node: 12 bytes. `level` is `var + 1` (0 for the terminal), so a larger level is
 /// closer to the root. `lo` and `hi` are handles; `hi` is never complemented.
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
@@ -171,6 +203,43 @@ const CACHE_MAX: usize = 1 << 20;
 const NODES_KEEP: usize = 1 << 16;
 /// Node capacity reserved by `new` and after a shrinking `reset`.
 const NODES_DEFAULT: usize = 1 << 10;
+
+/// Default of [`CoverGc::min`]: no collection during a bounded cover extraction until the
+/// manager holds this many nodes.
+pub const COVER_GC_MIN: usize = 1 << 16;
+/// Default of [`CoverGc::grow`]: after a collection that leaves `live` nodes, the next one
+/// comes when the manager holds `grow * live` nodes.
+pub const COVER_GC_GROW: usize = 2;
+
+/// Why [`Manager::isop_bounded`] stopped.
+#[derive(Copy, Clone, PartialEq, Eq, Hash, Debug)]
+pub enum CoverStop {
+    /// The cover has more cubes than allowed; exactly `max_cubes` cubes were emitted.
+    TooManyCubes,
+    /// The extraction needs more nodes than allowed: a collection left more than seven eighths
+    /// of `max_nodes` live, or the manager reached its node limit.
+    TooManyNodes,
+}
+
+/// The collection rule of [`Manager::isop_bounded_with`]: a collection runs at the entry of a
+/// recursive call when the manager holds more than a threshold, and afterwards the threshold
+/// is `min(max(min, grow * live), max_nodes)`, `live` being the nodes the collection left.
+#[derive(Copy, Clone, PartialEq, Eq, Hash, Debug)]
+pub struct CoverGc {
+    /// Smallest threshold.
+    pub min: usize,
+    /// Growth factor of the threshold over the live nodes; at least 1.
+    pub grow: usize,
+}
+
+impl Default for CoverGc {
+    fn default() -> Self {
+        CoverGc {
+            min: COVER_GC_MIN,
+            grow: COVER_GC_GROW,
+        }
+    }
+}
 
 /// Multipliers for the multiplicative hashes (odd 64-bit constants with well-mixed bits).
 const K_VAR: u64 = 0x9E37_79B9_7F4A_7C15;
@@ -209,6 +278,12 @@ pub struct Manager {
     epoch: u32,
     num_vars: u32,
     stats: Stats,
+    /// The limit set by [`Manager::set_node_limit`].
+    limit: Option<usize>,
+    /// Node count at which the next node is refused: the limit, at most [`MAX_NODES`].
+    cap: usize,
+    /// A node was refused because of the limit; cleared by `reset`.
+    overflow: bool,
 }
 
 impl Default for Manager {
@@ -234,7 +309,40 @@ impl Manager {
                 peak_nodes: 1,
                 ..Stats::default()
             },
+            limit: None,
+            cap: MAX_NODES,
+            overflow: false,
         }
+    }
+
+    /// Limits the number of nodes, terminal included, that the arena may hold; `None` removes
+    /// the limit (the default). The limit survives [`Manager::reset`] and [`Manager::gc`].
+    ///
+    /// With a limit, an operation that needs a new node while [`Manager::num_nodes`] is at
+    /// least the limit (or at the capacity of the handle encoding, `2^31 - 1`) creates no node
+    /// and puts the manager into the overflow state ([`Manager::overflowed`]). In that state
+    /// every operation returns promptly with a valid but meaningless handle; results are
+    /// meaningless until [`Manager::reset`], the only way out. Handles created before the
+    /// overflow stay valid as handles, and [`Manager::gc`] may still be called. Without a
+    /// limit, passing the capacity panics.
+    ///
+    /// Setting a limit below the current node count does not remove nodes: the next node
+    /// needed overflows.
+    pub fn set_node_limit(&mut self, limit: Option<usize>) {
+        self.limit = limit;
+        self.cap = limit.map_or(MAX_NODES, |l| l.min(MAX_NODES));
+    }
+
+    /// The limit set by [`Manager::set_node_limit`].
+    pub fn node_limit(&self) -> Option<usize> {
+        self.limit
+    }
+
+    /// True if an operation needed a node beyond the limit since the last reset (see
+    /// [`Manager::set_node_limit`]). Every result computed since then is meaningless.
+    #[inline(always)]
+    pub fn overflowed(&self) -> bool {
+        self.overflow
     }
 
     fn terminal() -> Node {
@@ -246,6 +354,7 @@ impl Manager {
     }
 
     /// Forget all nodes and variables. Every handle except the two constants becomes invalid.
+    /// Leaves the overflow state; keeps the node limit.
     ///
     /// The cost is bounded and does not depend on how large the previous task grew:
     ///
@@ -294,6 +403,26 @@ impl Manager {
             self.clear_cache();
         }
         self.num_vars = 0;
+        self.overflow = false;
+    }
+
+    /// [`Manager::reset`], and the unique table and the operation cache back to their default
+    /// sizes: the manager then behaves exactly like [`Manager::new`] with the same node limit,
+    /// its counters excepted. After a plain `reset` the sizes depend on earlier work, and with
+    /// them which results the lossy cache still holds; with collections in between (as in
+    /// [`Manager::isop_bounded`]) that decides how many nodes are recreated. Costs at most two
+    /// small allocations more than `reset`.
+    pub fn reset_to_new(&mut self) {
+        self.reset();
+        if self.unique.len() != UNIQUE_DEFAULT {
+            self.unique = vec![0; UNIQUE_DEFAULT];
+            self.unique_shift = 64 - UNIQUE_DEFAULT.trailing_zeros();
+        }
+        if self.cache.len() != CACHE_DEFAULT {
+            self.cache = vec![[0; 4]; CACHE_DEFAULT];
+            self.cache_shift = 64 - CACHE_DEFAULT.trailing_zeros();
+            self.epoch = 1;
+        }
     }
 
     /// Invalidate every cache entry by advancing the epoch.
@@ -410,7 +539,9 @@ impl Manager {
             i += 1;
         }
         let idx = self.nodes.len();
-        assert!(idx < MAX_NODES, "BDD node limit exceeded");
+        if idx >= self.cap {
+            return self.refuse_node();
+        }
         self.nodes.push(key);
         self.unique[i] = idx as u32;
         self.stats.nodes_created += 1;
@@ -419,6 +550,16 @@ impl Manager {
             self.grow_tables();
         }
         Bdd((idx as u32) << 1)
+    }
+
+    /// The arena is full: overflow if a limit is set, panic otherwise. Returns the meaningless
+    /// result of the refused node.
+    #[cold]
+    #[inline(never)]
+    fn refuse_node(&mut self) -> Bdd {
+        assert!(self.limit.is_some(), "BDD node limit exceeded");
+        self.overflow = true;
+        Bdd::FALSE
     }
 
     /// Double the unique table, and grow the cache along with it.
@@ -485,6 +626,10 @@ impl Manager {
         if e[0] == f.0 && e[1] == g.0 && e[3] == self.epoch {
             self.stats.cache_hits += 1;
             return Bdd(e[2]);
+        }
+        if self.overflow {
+            // Results are meaningless anyway: unwind without recursing or caching.
+            return Bdd::FALSE;
         }
         let nf = self.node(f);
         let ng = self.node(g);
@@ -564,6 +709,9 @@ impl Manager {
         if n.level == level {
             let child = if value { n.hi } else { n.lo };
             return Bdd(child.0 ^ c);
+        }
+        if self.overflow {
+            return Bdd::FALSE;
         }
         let key = f.regular().0;
         let r = if let Some(&r) = memo.get(&key) {
@@ -646,7 +794,7 @@ impl Manager {
         stack: &mut Vec<Lit>,
         emit: &mut impl FnMut(&[Lit]),
     ) -> Bdd {
-        if l.is_false() {
+        if l.is_false() || self.overflow {
             return Bdd::FALSE;
         }
         if u.is_true() {
@@ -685,6 +833,191 @@ impl Manager {
 
         let cx = self.mk_level(level, c0, c1);
         self.or(cx, cd)
+    }
+
+    /// [`Manager::isop`] with a bounded cube count and node count, collecting garbage during
+    /// the extraction. For a manager that holds nothing else the caller needs, typically one
+    /// that holds only `f` after [`Manager::reset`] and [`Manager::import`]: **every handle of
+    /// this manager other than the two constants, `f` included, is invalid afterwards**,
+    /// whatever the outcome. Uses the default collection rule ([`CoverGc::default`]).
+    ///
+    /// Emits exactly the cubes `isop(f)` emits, in the same order and with the same literal
+    /// order, and returns their number. Stops at once with [`CoverStop::TooManyCubes`] when one
+    /// more cube than `max_cubes` would be emitted (so `max_cubes` cubes have been emitted), and
+    /// with [`CoverStop::TooManyNodes`] when a collection leaves more than seven eighths of
+    /// `max_nodes` live or the manager reaches its node limit ([`Manager::set_node_limit`]); in
+    /// the latter case the manager is in the overflow state.
+    pub fn isop_bounded(
+        &mut self,
+        f: Bdd,
+        max_cubes: usize,
+        max_nodes: usize,
+        emit: impl FnMut(&[Lit]),
+    ) -> Result<usize, CoverStop> {
+        self.isop_bounded_with(f, max_cubes, max_nodes, CoverGc::default(), emit)
+    }
+
+    /// [`Manager::isop_bounded`] with an explicit collection rule (for tests and tuning).
+    ///
+    /// The handles live across a recursive call (the four cofactors, then the sub-covers; at
+    /// most five per frame) are kept on an explicit root stack and read back after the call. At
+    /// the entry of a call, when the manager holds more than the threshold, it is collected with
+    /// that stack and the call's own operands as the only roots. The threshold starts as if a
+    /// collection had left the nodes the manager holds at the start, and after a collection that
+    /// leaves `live` nodes becomes `min(max(gc.min, gc.grow * live), max_nodes)`. The
+    /// collections are counted in [`Stats::gcs`].
+    pub fn isop_bounded_with(
+        &mut self,
+        f: Bdd,
+        max_cubes: usize,
+        max_nodes: usize,
+        gc: CoverGc,
+        mut emit: impl FnMut(&[Lit]),
+    ) -> Result<usize, CoverStop> {
+        let mut st = Bounded {
+            roots: Vec::new(),
+            lits: Vec::new(),
+            emit: &mut emit,
+            cubes: 0,
+            max_cubes,
+            max_nodes,
+            give_up: max_nodes - max_nodes / 8,
+            threshold: 0,
+            gc,
+        };
+        st.threshold = st.next_threshold(self.nodes.len());
+        self.isop_bounded_rec(f, f, &mut st)?;
+        if self.overflow {
+            return Err(CoverStop::TooManyNodes);
+        }
+        Ok(st.cubes)
+    }
+
+    /// `isop_rec` with the bounds and the collections of [`Manager::isop_bounded_with`].
+    fn isop_bounded_rec<E: FnMut(&[Lit])>(
+        &mut self,
+        l: Bdd,
+        u: Bdd,
+        st: &mut Bounded<'_, E>,
+    ) -> Result<Bdd, CoverStop> {
+        if self.overflow {
+            return Err(CoverStop::TooManyNodes);
+        }
+        if l.is_false() {
+            return Ok(Bdd::FALSE);
+        }
+        if u.is_true() {
+            if st.cubes == st.max_cubes {
+                return Err(CoverStop::TooManyCubes);
+            }
+            st.cubes += 1;
+            (st.emit)(&st.lits);
+            return Ok(Bdd::TRUE);
+        }
+        let (mut l, mut u) = (l, u);
+        if self.nodes.len() > st.threshold {
+            st.roots.push(l);
+            st.roots.push(u);
+            let roots = &mut st.roots;
+            self.gc(&mut |visit: Visit<'_>| {
+                for r in roots.iter_mut() {
+                    visit(r);
+                }
+            });
+            u = st.roots.pop().expect("pushed above");
+            l = st.roots.pop().expect("pushed above");
+            let live = self.nodes.len();
+            if live > st.give_up {
+                return Err(CoverStop::TooManyNodes);
+            }
+            st.threshold = st.next_threshold(live);
+        }
+        let level = self.level(l).max(self.level(u));
+        let x = level - 1;
+        let (l0, l1) = self.cofactors_level(l, level);
+        let (u0, u1) = self.cofactors_level(u, level);
+        let base = st.roots.len();
+        st.roots.extend_from_slice(&[l0, l1, u0, u1]);
+
+        // Cubes that need NOT x.
+        let l0n = self.and_not(l0, u1);
+        st.lits.push(Lit {
+            var: x,
+            positive: false,
+        });
+        let c0 = self.isop_bounded_rec(l0n, u0, st)?;
+        st.lits.pop();
+        st.roots.push(c0);
+
+        // Cubes that need x.
+        let (l1, u0, u1) = (st.roots[base + 1], st.roots[base + 2], st.roots[base + 3]);
+        let l1n = self.and_not(l1, u0);
+        st.lits.push(Lit {
+            var: x,
+            positive: true,
+        });
+        let c1 = self.isop_bounded_rec(l1n, u1, st)?;
+        st.lits.pop();
+
+        // Cubes without x.
+        let r = &st.roots[base..base + 5];
+        let (l0, l1, u0, u1, c0) = (r[0], r[1], r[2], r[3], r[4]);
+        st.roots.truncate(base);
+        let a = self.and_not(l0, c0);
+        let b = self.and_not(l1, c1);
+        let ld = self.or(a, b);
+        let ud = self.and(u0, u1);
+        st.roots.push(c0);
+        st.roots.push(c1);
+        let cd = self.isop_bounded_rec(ld, ud, st)?;
+        let (c0, c1) = (st.roots[base], st.roots[base + 1]);
+        st.roots.truncate(base);
+
+        let cx = self.mk_level(level, c0, c1);
+        Ok(self.or(cx, cd))
+    }
+
+    /// Copies the function `f` of `src`, a manager with the same variable numbering, into this
+    /// one and returns its handle here. Builds the nodes of `f` bottom-up with the
+    /// reduce-and-hash-cons step, so an empty manager afterwards holds exactly the nodes of `f`
+    /// (no Boolean operation is needed, the order being the same). Variables of `src` that this
+    /// manager has not allocated yet are allocated. Time and memory are O(nodes of `f`).
+    pub fn import(&mut self, src: &Manager, f: Bdd) -> Bdd {
+        self.num_vars = self.num_vars.max(src.num_vars);
+        if f.is_const() {
+            return f;
+        }
+        // Source node index -> regular handle here.
+        let mut map: HashMap<u32, Bdd> = HashMap::new();
+        let mut order: Vec<u32> = Vec::new();
+        let mut stack = vec![f.index() as u32];
+        while let Some(i) = stack.pop() {
+            if i == 0 || map.contains_key(&i) {
+                continue;
+            }
+            map.insert(i, Bdd::FALSE);
+            order.push(i);
+            let n = src.nodes[i as usize];
+            stack.push(n.lo.index() as u32);
+            stack.push(n.hi.index() as u32);
+        }
+        // Children have smaller indices than their parents.
+        order.sort_unstable();
+        let translate = |map: &HashMap<u32, Bdd>, b: Bdd| {
+            if b.index() == 0 {
+                b
+            } else {
+                Bdd(map[&(b.index() as u32)].0 ^ b.comp())
+            }
+        };
+        for &i in &order {
+            let n = src.nodes[i as usize];
+            let lo = translate(&map, n.lo);
+            let hi = translate(&map, n.hi);
+            let r = self.mk_level(n.level, lo, hi);
+            map.insert(i, r);
+        }
+        translate(&map, f)
     }
 
     /// Mark-and-compact garbage collection. A safety valve for unusually large tasks, never

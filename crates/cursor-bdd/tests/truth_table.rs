@@ -4,7 +4,7 @@
 //! gives variable `i` the value `(p >> i) & 1`, so the top variable of a table over `n` variables,
 //! `n - 1`, is the most significant bit and its cofactors are the two halves of the table.
 
-use cursor_bdd::{Bdd, Lit, Manager, Var};
+use cursor_bdd::{Bdd, CoverGc, CoverStop, Lit, Manager, Var};
 
 /// A small deterministic PRNG (SplitMix64), enough for test inputs.
 struct Rng(u64);
@@ -519,4 +519,223 @@ fn new_variables_go_on_top() {
             }
         ]]
     );
+}
+
+/// The random expressions of a fixed seed over 12 variables; returns each handle with its table.
+fn limited_script(m: &mut Manager) -> Vec<(Bdd, Table)> {
+    let mut rng = Rng(77);
+    for _ in 0..12 {
+        m.new_var();
+    }
+    (0..60).map(|_| random_expr(m, &mut rng, 12, 7)).collect()
+}
+
+#[test]
+fn node_limit_overflows_and_reset_recovers() {
+    // Reference: the same script without a limit.
+    let mut free = Manager::new();
+    let reference = limited_script(&mut free);
+    for (f, t) in &reference {
+        assert_eq!(to_table(&free, 12, *f), *t);
+    }
+    let needed = free.num_nodes();
+    assert!(needed > 2_000, "{needed}");
+
+    let limit = needed / 4;
+    let mut m = Manager::new();
+    m.set_node_limit(Some(limit));
+    assert_eq!(m.node_limit(), Some(limit));
+    assert!(!m.overflowed());
+    // Handles made before the overflow, to collect with afterwards.
+    let mut early = Vec::new();
+    let mut rng = Rng(77);
+    for _ in 0..12 {
+        m.new_var();
+    }
+    for _ in 0..60 {
+        let (f, _) = random_expr(&mut m, &mut rng, 12, 7);
+        assert!(m.num_nodes() <= limit);
+        if !m.overflowed() {
+            early.push(f);
+        }
+    }
+    assert!(m.overflowed());
+    assert_eq!(m.num_nodes(), limit);
+    // Operations in the overflow state return and create nothing.
+    let x = m.lit(11, true);
+    let y = m.and(x, early[0]);
+    let z = m.restrict(y, 3, true);
+    let mut cubes = 0;
+    m.isop(z, |_| cubes += 1);
+    assert_eq!(cubes, 0);
+    assert_eq!(m.num_nodes(), limit);
+    // Collecting in the overflow state does not panic and keeps the state.
+    m.gc(&mut |visit| {
+        for h in early.iter_mut() {
+            visit(h);
+        }
+    });
+    assert!(m.overflowed());
+    assert!(m.num_nodes() <= limit);
+
+    // After a reset, under a limit large enough, the functions are the reference ones.
+    m.reset();
+    assert!(!m.overflowed());
+    assert_eq!(m.node_limit(), Some(limit));
+    m.set_node_limit(Some(needed));
+    let again = limited_script(&mut m);
+    assert!(!m.overflowed());
+    assert_eq!(m.num_nodes(), needed);
+    for ((f, t), (g, _)) in again.iter().zip(&reference) {
+        assert_eq!(to_table(&m, 12, *f), *t);
+        assert_eq!(to_table(&m, 12, *f), to_table(&free, 12, *g));
+        assert_eq!(f, g);
+    }
+    m.set_node_limit(None);
+    assert_eq!(m.node_limit(), None);
+}
+
+/// Collect at nearly every call of the bounded extraction.
+const EAGER: CoverGc = CoverGc { min: 0, grow: 1 };
+
+/// Imports `f` of `src` into the empty `dst` and checks the copy; returns its handle.
+fn import_checked(src: &Manager, dst: &mut Manager, n: u32, f: Bdd) -> Bdd {
+    dst.reset();
+    let g = dst.import(src, f);
+    assert!(dst.num_vars() >= src.num_vars());
+    assert_eq!(dst.num_nodes(), src.node_count(f), "exactly the nodes of f");
+    assert_eq!(dst.node_count(g), src.node_count(f));
+    assert_eq!(to_table(dst, n, g), to_table(src, n, f));
+    g
+}
+
+/// `isop_bounded` after `import`, with eager collections, against `isop` in the source manager.
+fn check_bounded(src: &mut Manager, dst: &mut Manager, n: u32, f: Bdd) {
+    let mut expected: Vec<Vec<Lit>> = Vec::new();
+    src.isop(f, |c| expected.push(c.to_vec()));
+    let k = expected.len();
+    let g = import_checked(src, dst, n, f);
+    let mut got: Vec<Vec<Lit>> = Vec::new();
+    let r = dst.isop_bounded_with(g, k, usize::MAX, EAGER, |c| got.push(c.to_vec()));
+    assert_eq!(r, Ok(k));
+    assert_eq!(got, expected);
+    if k > 0 {
+        let g = import_checked(src, dst, n, f);
+        got.clear();
+        let r = dst.isop_bounded_with(g, k - 1, usize::MAX, EAGER, |c| got.push(c.to_vec()));
+        assert_eq!(r, Err(CoverStop::TooManyCubes));
+        assert_eq!(got[..], expected[..k - 1]);
+    }
+}
+
+#[test]
+fn bounded_isop_all_functions_of_four_variables() {
+    const N: u32 = 4;
+    let mut m = Manager::new();
+    let mut d = Manager::new();
+    for bits in 0..1u64 << 16 {
+        if bits % 512 == 0 {
+            m.reset();
+            for _ in 0..N {
+                m.new_var();
+            }
+        }
+        let t = table_of_index(N, bits);
+        let f = from_table(&mut m, &t);
+        check_bounded(&mut m, &mut d, N, f);
+    }
+    assert!(d.stats().gcs > 65_536, "{}", d.stats().gcs);
+}
+
+#[test]
+fn bounded_isop_random_functions_up_to_twelve_variables() {
+    let mut rng = Rng(19);
+    let mut m = Manager::new();
+    let mut d = Manager::new();
+    for round in 0..40 {
+        let n = 5 + (round % 8) as u32;
+        m.reset();
+        for _ in 0..n {
+            m.new_var();
+        }
+        let density = 1 + rng.below(7);
+        let t: Table = (0..1usize << n).map(|_| rng.below(8) < density).collect();
+        let f = from_table(&mut m, &t);
+        check_bounded(&mut m, &mut d, n, f);
+        let (g, _) = random_expr(&mut m, &mut rng, n, 6);
+        check_bounded(&mut m, &mut d, n, g);
+    }
+    // The default rule gives the same cubes.
+    m.reset();
+    for _ in 0..12 {
+        m.new_var();
+    }
+    let t: Table = (0..1usize << 12).map(|_| rng.below(4) == 0).collect();
+    let f = from_table(&mut m, &t);
+    let mut expected = Vec::new();
+    m.isop(f, |c| expected.push(c.to_vec()));
+    let g = import_checked(&m, &mut d, 12, f);
+    let mut got = Vec::new();
+    let r = d.isop_bounded(g, usize::MAX, usize::MAX, |c| got.push(c.to_vec()));
+    assert_eq!(r, Ok(expected.len()));
+    assert_eq!(got, expected);
+}
+
+#[test]
+fn bounded_isop_too_many_nodes() {
+    let mut rng = Rng(23);
+    let mut m = new_manager(12);
+    let t: Table = (0..1usize << 12).map(|_| rng.bool()).collect();
+    let f = from_table(&mut m, &t);
+    let size = m.node_count(f);
+    assert!(size > 500, "{size}");
+    let mut d = Manager::new();
+    // The function alone takes more than the budget.
+    let g = import_checked(&m, &mut d, 12, f);
+    let r = d.isop_bounded(g, usize::MAX, size / 2, |_| {});
+    assert_eq!(r, Err(CoverStop::TooManyNodes));
+    // The node limit of the manager stops it as well.
+    d.set_node_limit(Some(size + 10));
+    let g = import_checked(&m, &mut d, 12, f);
+    let r = d.isop_bounded(g, usize::MAX, usize::MAX, |_| {});
+    assert_eq!(r, Err(CoverStop::TooManyNodes));
+    assert!(d.overflowed());
+    assert!(d.num_nodes() <= size + 10);
+    // A reset leaves the overflow state, and a sufficient budget succeeds.
+    d.set_node_limit(None);
+    let g = import_checked(&m, &mut d, 12, f);
+    assert!(!d.overflowed());
+    let mut expected = 0;
+    m.isop(f, |_| expected += 1);
+    assert_eq!(
+        d.isop_bounded(g, usize::MAX, 8 * size, |_| {}),
+        Ok(expected)
+    );
+}
+
+#[test]
+fn import_constants_and_shared_nodes() {
+    let mut m = new_manager(5);
+    let mut d = Manager::new();
+    assert_eq!(d.import(&m, Bdd::TRUE), Bdd::TRUE);
+    assert_eq!(d.import(&m, Bdd::FALSE), Bdd::FALSE);
+    assert_eq!(d.num_vars(), 5);
+    assert_eq!(d.num_nodes(), 1);
+    let a = m.lit(0, true);
+    let b = m.lit(4, false);
+    let f = m.xor(a, b);
+    let g = m.or(f, b);
+    // Importing a function again, or its complement, creates no node.
+    let f2 = d.import(&m, f);
+    let n = d.num_nodes();
+    assert_eq!(d.import(&m, f), f2);
+    assert_eq!(d.import(&m, !f), !f2);
+    assert_eq!(d.num_nodes(), n);
+    let g2 = d.import(&m, !g);
+    assert_eq!(to_table(&d, 5, f2), to_table(&m, 5, f));
+    assert_eq!(to_table(&d, 5, g2), to_table(&m, 5, !g));
+    // Canonical: rebuilding by operations gives the same handles.
+    let a2 = d.lit(0, true);
+    let b2 = d.lit(4, false);
+    assert_eq!(d.xor(a2, b2), f2);
 }

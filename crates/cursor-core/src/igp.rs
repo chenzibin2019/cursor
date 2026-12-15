@@ -388,7 +388,10 @@ pub struct IgpOptions {
     /// Node budget, checked once per label. With `collect` unset the run fails as soon as the
     /// manager holds more nodes than this. With `collect` set it garbage-collects first and
     /// fails only if the live nodes still take more than seven eighths of the budget (so that
-    /// it does not thrash on collections that free almost nothing).
+    /// it does not thrash on collections that free almost nothing). Independently of this, the
+    /// run fails when the manager has reached its hard node limit ([`Ctx::set_node_budget`]):
+    /// checked once per label and when the run ends, so no label DAG is built from the
+    /// meaningless guards of an overflowed manager.
     pub max_nodes: usize,
     /// The run may garbage-collect the manager when it is over budget. A collection keeps only
     /// what the run itself holds (its labels, edges, `settled` sets and queued items) and the
@@ -947,6 +950,13 @@ fn run_impl(
         let settled = mgr.or(settled_n, new);
         out.settled[node as usize] = settled;
         ctx.stats.labels += 1;
+        if mgr.overflowed() {
+            // The hard node limit was reached: every guard since then is meaningless.
+            return Err(TaskTooLarge {
+                nodes: mgr.num_nodes(),
+                limit: opts.max_nodes,
+            });
+        }
         if mgr.num_nodes() > opts.max_nodes {
             if !opts.collect {
                 // The caller may hold handles a collection would not know about.
@@ -1018,6 +1028,13 @@ fn run_impl(
                 ctx.stats.heap_pushes += 1;
             }
         }
+    }
+    // Operations after the last label's check may have reached the hard node limit.
+    if ctx.mgr.overflowed() {
+        return Err(TaskTooLarge {
+            nodes: ctx.mgr.num_nodes(),
+            limit: opts.max_nodes,
+        });
     }
     Ok(())
 }

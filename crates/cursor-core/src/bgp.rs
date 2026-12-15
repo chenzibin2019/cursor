@@ -1066,7 +1066,7 @@ pub fn run_class(
                 }
             }
         }
-        if ctx.mgr.num_nodes() > env.igp.max_nodes {
+        if ctx.mgr.overflowed() || ctx.mgr.num_nodes() > env.igp.max_nodes {
             return Err(TaskTooLarge {
                 nodes: ctx.mgr.num_nodes(),
                 limit: env.igp.max_nodes,

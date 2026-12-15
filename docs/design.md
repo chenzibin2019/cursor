@@ -87,9 +87,20 @@ impl Manager {
     pub fn support(&self, f: Bdd) -> Vec<Var>;                 // ascending
     pub fn node_count(&self, f: Bdd) -> usize;
     pub fn isop(&mut self, f: Bdd, emit: impl FnMut(&[Lit])) -> Bdd;
+    pub fn isop_bounded(&mut self, f: Bdd, max_cubes: usize, max_nodes: usize,
+                        emit: impl FnMut(&[Lit])) -> Result<usize, CoverStop>;
+    pub fn isop_bounded_with(&mut self, f: Bdd, max_cubes: usize, max_nodes: usize, gc: CoverGc,
+                             emit: impl FnMut(&[Lit])) -> Result<usize, CoverStop>;
+    pub fn import(&mut self, src: &Manager, f: Bdd) -> Bdd;     // same variable numbering
+    pub fn set_node_limit(&mut self, limit: Option<usize>);    // default None
+    pub fn node_limit(&self) -> Option<usize>;
+    pub fn overflowed(&self) -> bool;
+    pub fn reset_to_new(&mut self);               // reset, and tables back to their default sizes
     pub fn gc(&mut self, roots: &mut dyn FnMut(&mut dyn FnMut(&mut Bdd)));
     pub fn stats(&self) -> Stats;                 // nodes created, peak nodes, cache lookups and hits
 }
+pub enum CoverStop { TooManyCubes, TooManyNodes }
+pub struct CoverGc { pub min: usize, pub grow: usize }    // default: COVER_GC_MIN, COVER_GC_GROW
 ```
 
 Requirements:
@@ -121,6 +132,44 @@ Requirements:
   passes a function that visits every handle it holds. The manager calls it once to mark, compacts
   the arena preserving index order (children always have smaller indices than parents), rebuilds
   the unique table, clears the cache, then calls it again to rewrite each handle in place.
+- **Node limit and overflow state.** `set_node_limit(Some(n))` bounds `num_nodes()` (terminal
+  included) by `n`; the limit survives `reset` and `gc`. An operation that needs a new node while
+  the arena holds `n` nodes (or at the capacity of the handle encoding) creates none and puts the
+  manager into the overflow state (`overflowed()`). In that state every operation returns
+  promptly: the node constructor returns FALSE, and the recursions of `and`, `restrict` and
+  `isop` test the flag after a cache miss or at entry and unwind without recursing or caching.
+  Every result computed since the overflow is meaningless, but every handle is valid, so `gc`
+  still works. `reset` (and `reset_to_new`) is the only way out. Without a limit, passing the
+  capacity panics, as before. The cost on the hot path is one well-predicted branch on the miss
+  path of `and`; the capacity test of the node constructor replaces the former assertion.
+- **`import`.** Copies a function of another manager with the same variable numbering: collects
+  its nodes (time and memory proportional to the function, not to the source manager), sorts
+  them by index, which puts children first, and rebuilds each with the reduce-and-hash-cons
+  step. No Boolean operation is needed because the order is the same, so an empty manager
+  afterwards holds exactly the nodes of the function. Missing variables are allocated.
+- **Bounded cover extraction.** `isop_bounded(f, max_cubes, max_nodes, emit)` is `isop` for a
+  manager that holds nothing else the caller needs (in practice: a reset manager into which `f`
+  was imported). It emits exactly the cubes of `isop(f)`, in the same order with the same
+  literal order, and returns their number. It stops at once with `TooManyCubes` when cube
+  `max_cubes + 1` would be emitted. It collects garbage during the recursion: the handles that
+  are live across a recursive call (the four cofactors, then the two sub-covers; at most five
+  per frame) are kept on an explicit root stack and read back after the call, and at the entry
+  of a call, when the manager holds more than a threshold, the manager is collected with that
+  stack and the call's two operands as the only roots. The threshold starts as if a collection
+  had left the nodes held at the start, and after a collection that leaves `live` nodes it is
+  `min(max(MIN, GROW * live), max_nodes)`, so that the cost of the collections is amortized
+  over the nodes created between them. The extraction gives up with `TooManyNodes` when a
+  collection leaves more than seven eighths of `max_nodes` live or when the manager overflows
+  its limit. Every handle of the manager other than the constants is invalid afterwards.
+  `isop_bounded_with` takes `MIN` and `GROW` explicitly (`CoverGc`); the tests use
+  `MIN = 0, GROW = 1`, which collects at nearly every call. The defaults (`COVER_GC_MIN`,
+  `COVER_GC_GROW`) were chosen by measurement on generated inputs whose run is dominated by
+  cover extraction. The recursion has no memo table: measured, only about 10% of its
+  sub-problems repeat.
+- **`reset_to_new`.** `reset`, and the unique table and the cache back to their default sizes,
+  so that the manager behaves like a new one with the same limit (its counters excepted). The
+  cover manager uses it, so that the node counts of an extraction, and with them where it
+  collects and whether it gives up, depend only on the function and not on earlier extractions.
 
 Tests (a truth-table reference lives in the test code, not in the library):
 
@@ -130,6 +179,15 @@ Tests (a truth-table reference lives in the test code, not in the library):
   cube breaks equality. All functions over 4 variables, random functions over up to 12;
 - `gc` and `reset`: handles keep their truth tables across `gc`; a reset manager behaves like a
   new one.
+- node limit: a sequence of operations that passes the limit sets the flag, never exceeds the
+  limit and returns; `gc` in the overflow state does not panic; after `reset` the same sequence
+  under a larger limit gives the functions of a manager without limit.
+- `import` and `isop_bounded`: for all functions of four variables and random functions up to
+  twelve variables, `isop_bounded` after `import` into a second manager, with a collection at
+  nearly every call, emits the cube sequence of `isop`; `TooManyCubes` exactly when the cover
+  has more than `max_cubes` cubes, after emitting the first `max_cubes`; `TooManyNodes` for a
+  function too large for `max_nodes` and on overflow; `import` preserves the function and its
+  node count.
 
 Benchmarks (criterion, `benches/`), and the same workloads through OxiDD in a second bench target
 so the two can be compared:
@@ -497,8 +555,11 @@ impl Ctx {
     pub fn lit(&mut self, u: UpdateId, positive: bool) -> Bdd;
     pub fn presence(&mut self, p: Presence) -> Bdd;          // Always: TRUE; Before(u): NOT v_u; After(u): v_u
     pub fn cube_to_clause(&self, cube: &[bdd::Lit], out: &mut Vec<rules::Lit>);
-    pub fn emit_clauses(&mut self, viol: Bdd, provenance: u32, limit: usize, db: &mut ClauseDb) -> Result<usize, TooManyCubes>;
+    pub fn set_node_budget(&mut self, max_nodes: usize);    // hard limit 2 * max_nodes on both managers
+    pub fn node_budget(&self) -> usize;                     // usize::MAX until set
+    pub fn emit_clauses(&mut self, viol: Bdd, provenance: u32, limit: usize, db: &mut ClauseDb) -> Result<usize, CoverError>;
 }
+pub enum CoverError { TooManyCubes { cubes: usize, limit: usize }, TooManyNodes { limit: usize } }
 pub struct Sym<V> { .. }     // SmallVec of (value, guard): values distinct, guards disjoint and never FALSE
 impl<V: Copy + Eq> Sym<V> {
     pub fn new() -> Self;  pub fn clear(&mut self);  pub fn is_empty(&self) -> bool;
@@ -517,6 +578,12 @@ else it is the order of first use, the newest update on top. The IGP executor ca
 the updates it predicts before it starts, in the boundary order of section 7, so that the order
 is static for the run; updates it meets without having predicted them are still allocated on
 first use, on top. Nothing in this module depends on the order; the clauses leave it sorted.
+
+Besides `mgr`, a context owns a second manager used only by `emit_clauses` (section 8). Its
+variables are numbered like those of `mgr`, so the cubes it emits translate through the same
+`VarMap`. `set_node_budget` gives both managers the hard limit `2 * max_nodes` (saturating) and
+`emit_clauses` the bound `max_nodes` for the extraction; a context that is never given a budget
+(tests, examples) has no limit.
 
 `sweep` sorts the candidates by key (the key must be a total order, including the tie-break) and
 walks them once: `g = cand.guard AND NOT taken`; skip if empty; add `g` to the entry for `cand.val`;
@@ -636,7 +703,9 @@ budget (a collection that frees less would be followed by the next one a few lab
 collection only knows the handles of the run itself, so the option is for callers that hold no
 other handle into the manager during the run: the pipeline's own connectivity and IGP tasks set
 it, BGP tasks do not. Measured, the live share at the first collection is 65 to 94 percent on the
-instances that exceed the budget, so collecting buys little there.
+instances that exceed the budget, so collecting buys little there. The run also fails when the
+manager has reached its hard node limit (section 10, "The node budget"), checked next to the
+budget and once more when the run ends.
 
 ### Variable order
 
@@ -691,11 +760,11 @@ irredundant prime covers. Measured on generated `double-igp` inputs on `ba:100:3
 flows, the peak of a task went from 46.1 to 6.1 million nodes (seed 0) and from 33.2 to 3.0
 million (seed 1).
 
-The run is not the only place where nodes are created: the dynamic programs of section 8, the
-conjunctions with route guards and the cover extraction follow it. The pipeline therefore checks
-the budget again after every finished instance (section 10). `collect_keeping(ctx, dag)` is the
-collection for that point: the guards of the label DAG are the only roots, and every other handle
-becomes invalid.
+The run is not the only place where nodes are created: the dynamic programs of section 8 and the
+conjunctions with route guards follow it (cover extraction runs in a separate manager). The
+pipeline therefore checks the budget again after every finished instance (section 10).
+`collect_keeping(ctx, dag)` is the collection for that point: the guards of the label DAG are the
+only roots, and every other handle becomes invalid.
 
 `run_within` is the same executor on the subgraph induced by a node set. The pipeline uses it with
 the block-cut tree of the graph of all links that exist in some state (`cursor-core::blocks`):
@@ -738,6 +807,17 @@ Every property instance yields one violation BDD `viol`. Then:
    reported as unsafe and contributes no clause.
 2. `isop(viol)`; each cube becomes one clause (through `Ctx::cube_to_clause`) with the property
    instance's index as provenance. More cubes than `Options::max_cubes_per_property` is an error.
+
+The cover is extracted in the context's cover manager, not in the task's manager:
+`Ctx::emit_clauses` resets it to its initial state (`reset_to_new`), imports `viol` and runs
+`isop_bounded` with the cube limit and the node budget. The cubes are exactly those of `isop`
+in the task's manager, so the clauses do not change. The extraction stops at the first cube over
+the limit (the error is the cube error, as before, without computing the rest of the cover), and
+with a node error when it needs more than the budget (the pipeline reports it as
+`TaskTooLarge`). The garbage of the extraction, often millions of nodes for a violation of a few
+hundred thousand, stays in the cover manager and is collected there, so the task's manager only
+holds what the task computes, and the extraction works in a manager that holds the violation and
+the live intermediate results rather than everything the task has built.
 
 Never OR violation BDDs of different instances together.
 
@@ -987,7 +1067,8 @@ nothing; the CLI uses the hook to write the SMT-LIB file and to count the rules 
 `analyze` reports unsafe instances instead of failing, so that callers can show all of them;
 `synthesize` turns a non-empty list into `Error::Unsafe`. `Error` implements `Display` given a
 `Network` for names (`error.describe(&net)`). `Stats` has counters only (tasks, labels, heap
-pushes, pruned pushes, BDD nodes created, peak nodes, cache lookups and hits, cubes, clauses before
+pushes, pruned pushes, BDD nodes created, peak nodes (also of the cover managers alone), cache
+lookups and hits, collections during cover extraction, cubes, clauses before
 and after normalization, levels, and for BGP: classes, collapsed classes, RMG nodes and edges,
 nodes visited, pushes, candidates, sweeps, cost tiers, IGP runs and how many of them were run
 towards property sources; for the lazy pipeline below: deferred and covered instances, relaxed
@@ -1006,14 +1087,37 @@ or on the number of threads.
 
 ### The node budget
 
-`max_bdd_nodes` bounds what one task may hold. `igp::run` checks it once per label (section 7).
+`max_bdd_nodes` bounds what one task may hold: its live nodes are at most the budget, and no
+manager of a worker ever holds more than twice the budget, in any phase.
+
+The soft checks bound the live nodes. `igp::run` checks the budget once per label (section 7).
 The pipeline checks it again after every finished instance, in every task kind, because the
-dynamic programs, the conjunctions with route guards and the cover extraction that follow a run
-create nodes as well (before this check a task was measured at 57 million nodes against a budget
-of 33.5 million). A BGP task over the budget fails with `TaskTooLarge`: it holds route guards and
-label DAGs that are still needed, so nothing can be collected. A connectivity or IGP task holds
-only the label DAG of its current run at that point: it first collects garbage with that DAG as
-the roots and fails only if the live nodes still take more than seven eighths of the budget.
+dynamic programs and the conjunctions with route guards that follow a run create nodes as well.
+A BGP task over the budget fails with `TaskTooLarge`: it holds route guards and label DAGs that
+are still needed, so nothing can be collected. A connectivity or IGP task holds only the label
+DAG of its current run at that point: it first collects garbage with that DAG as the roots and
+fails only if the live nodes still take more than seven eighths of the budget. Cover extraction
+runs in a separate manager with the same rule (section 8).
+
+The hard limit bounds every phase between the checks. Each worker's two managers get the node
+limit `2 * max_bdd_nodes` (saturating, `Ctx::set_node_budget`). A manager that reaches it stops
+creating nodes and enters the overflow state (section 3), in which every operation returns at
+once with a meaningless result; before this limit a task was measured at 57 million nodes
+against a budget of 33.5 million, most of them garbage of the cover extraction. The overflow is
+checked wherever a BDD result leaves the task's manager or decides something visible outside:
+once per label in the IGP run and once at its end (so a label DAG, also one a BGP task caches,
+is never built from overflowed guards), once per RMG node in the BGP propagation (next to the
+budget check), at the start of `finish_instance` (before the corner checks, the emptiness test
+and the cover), in `fit_budget` and in the BGP task's budget check (before a deferred
+instance's relaxed violation is used), and in `Ctx::emit_clauses`. An overflow is reported as
+`TaskTooLarge`, with the wording of the budget errors of the same task; so is a cover that needs
+more nodes than the budget. A relaxed cover (section 10, "Skipping covered waypoint instances")
+over the node budget counts as not covered, like one over the cube limit.
+
+`Stats` sums the kernel counters of both managers of every worker (`bdd_nodes_created`,
+`cache_lookups`, `cache_hits`); `peak_nodes` is the maximum over all managers, and
+`cover_peak_nodes` that over the cover managers alone. `cover_collections` counts the
+collections during cover extraction.
 
 ### Skipping covered waypoint instances
 

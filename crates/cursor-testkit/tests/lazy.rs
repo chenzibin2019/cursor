@@ -378,9 +378,10 @@ fn targeted_label_dags_give_the_same_violations() {
     );
 }
 
-/// A BGP task whose propagation stays within the budget but whose property phase (violations
-/// and cover extraction, without any IGP run) passes it now fails with `TaskTooLarge`, for 1
-/// and 4 threads alike; with the budget at the task's final size it succeeds.
+/// A BGP task whose propagation stays within the budget but whose property phase (violations,
+/// without any IGP run; cover extraction has its own manager) passes it now fails with
+/// `TaskTooLarge`, for 1 and 4 threads alike; with the budget at the task's final size it
+/// succeeds.
 #[test]
 fn node_budget_holds_after_the_run_bgp() {
     const INSTANCES: usize = 6000;

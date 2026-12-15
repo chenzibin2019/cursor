@@ -38,7 +38,7 @@ use crate::bgp::{self, BgpEnv, BgpScratch, BgpSlice, BgpStats, Rmg};
 use crate::blocks::{plan_igp_task, BlockCut, IgpPlan};
 use crate::fwd::{multipath_violation, waypoint_violation, FwdScratch};
 use crate::igp::{self, connectivity, Connectivity, Graph, IgpOptions, IgpScratch, LabelDag};
-use crate::sym::{Ctx, TaskStats};
+use crate::sym::{CoverError, Ctx, TaskStats};
 
 /// Stack size of the pool's workers. BDD recursion depth is the number of variables on a path;
 /// the stack is only reserved address space until it is touched.
@@ -53,7 +53,8 @@ pub struct Options {
     pub ecmp: bool,
     /// Largest number of cubes the cover of one property instance's violation may have.
     pub max_cubes_per_property: usize,
-    /// Largest number of BDD nodes one task may hold.
+    /// Largest number of live BDD nodes one task may hold; no manager of a worker ever holds
+    /// more than twice this (design.md, section 10, "The node budget").
     pub max_bdd_nodes: usize,
     /// [`synthesize`] skips the waypoint instances towards prefixes that other instances
     /// already cover ([`analyze_for_synthesis`]). [`analyze`] ignores it.
@@ -134,14 +135,19 @@ pub struct Stats {
     pub heap_pushes: u64,
     /// Pushes skipped by the cost bounds.
     pub pruned_pushes: u64,
-    /// BDD nodes created, over all workers.
+    /// BDD nodes created, over all workers, in their main and their cover managers.
     pub bdd_nodes_created: u64,
-    /// Largest number of nodes one worker's manager held at once.
+    /// Largest number of nodes one manager held at once: the maximum over every worker's main
+    /// and cover manager.
     pub peak_nodes: usize,
-    /// BDD operation-cache lookups.
+    /// Largest number of nodes one cover manager held at once (included in `peak_nodes`).
+    pub cover_peak_nodes: usize,
+    /// BDD operation-cache lookups, main and cover managers.
     pub cache_lookups: u64,
-    /// BDD operation-cache hits.
+    /// BDD operation-cache hits, main and cover managers.
     pub cache_hits: u64,
+    /// Garbage collections of the cover managers during cover extraction.
+    pub cover_collections: u64,
     /// Cubes extracted from violations.
     pub cubes: u64,
     /// Waypoint instances deferred in the first round of [`analyze_for_synthesis`].
@@ -739,14 +745,30 @@ impl Worker {
     }
 }
 
-/// Corner checks and cover extraction for one instance (design.md, section 8).
+/// Fails if the main manager has overflowed its hard node limit ([`Ctx::set_node_budget`]):
+/// every result computed since then is meaningless and must not leave the task.
+fn check_overflow(ctx: &Ctx) -> Result<(), igp::TaskTooLarge> {
+    if ctx.mgr.overflowed() {
+        return Err(igp::TaskTooLarge {
+            nodes: ctx.mgr.num_nodes(),
+            limit: ctx.node_budget(),
+        });
+    }
+    Ok(())
+}
+
+/// Corner checks and cover extraction for one instance (design.md, section 8). `too_large`
+/// names the task when the node budget is exceeded: by an overflow of the main manager before
+/// the violation is read, or by the cover extraction.
 fn finish_instance(
     ctx: &mut Ctx,
     instance: u32,
     viol: Bdd,
     opts: &Options,
     out: &mut TaskOutput,
+    too_large: &dyn Fn(igp::TaskTooLarge) -> Error,
 ) -> Result<(), Error> {
+    check_overflow(ctx).map_err(too_large)?;
     let initial = ctx.mgr.eval_uniform(viol, false);
     let target = ctx.mgr.eval_uniform(viol, true);
     if initial || target {
@@ -770,9 +792,15 @@ fn finish_instance(
         opts.max_cubes_per_property,
         &mut out.clauses,
     )
-    .map_err(|e| Error::TooManyCubes {
-        instance: instance as usize,
-        limit: e.limit,
+    .map_err(|e| match e {
+        CoverError::TooManyCubes { limit, .. } => Error::TooManyCubes {
+            instance: instance as usize,
+            limit,
+        },
+        CoverError::TooManyNodes { limit } => too_large(igp::TaskTooLarge {
+            nodes: ctx.cover_nodes(),
+            limit,
+        }),
     })?;
     out.spans.push((instance, start, out.clauses.len() as u32));
     Ok(())
@@ -791,6 +819,7 @@ fn fit_budget(
     fwd: &mut FwdScratch,
     max: usize,
 ) -> Result<(), igp::TaskTooLarge> {
+    check_overflow(ctx)?;
     if ctx.mgr.num_nodes() <= max {
         return Ok(());
     }
@@ -820,6 +849,7 @@ fn run_task(
         plan,
     } = w;
     ctx.reset();
+    ctx.set_node_budget(env.opts.max_bdd_nodes);
     let net = env.net;
     // The connectivity and IGP tasks below hold no guard besides the run's own output while a
     // run is in progress, so their runs may collect garbage. A BGP task holds route guards and
@@ -860,7 +890,7 @@ fn run_task(
                 let src = conn.comp_of[net.properties[i as usize].src as usize];
                 // Reachability: violated where the source's component is not settled.
                 let viol = !dag.settled[src as usize];
-                finish_instance(ctx, i, viol, env.opts, &mut out)?;
+                finish_instance(ctx, i, viol, env.opts, &mut out, &too_large)?;
                 fit_budget(ctx, dag, fwd, env.opts.max_bdd_nodes).map_err(too_large)?;
             }
         }
@@ -885,7 +915,7 @@ fn run_task(
                 // Constant violations create no node, so the budget cannot be passed here
                 // (and `dag` still belongs to an earlier task: it must not be a root).
                 let viol = if always { Bdd::TRUE } else { Bdd::FALSE };
-                finish_instance(ctx, i, viol, env.opts, &mut out)?;
+                finish_instance(ctx, i, viol, env.opts, &mut out, &too_large)?;
             }
             for run in &plan.runs {
                 // Every run starts from an empty manager; the task's counters add up.
@@ -913,7 +943,7 @@ fn run_task(
                             multipath_violation(&mut ctx.mgr, dag, p.src, min_paths, fwd)
                         }
                     };
-                    finish_instance(ctx, i, viol, env.opts, &mut out)?;
+                    finish_instance(ctx, i, viol, env.opts, &mut out, &too_large)?;
                     fit_budget(ctx, dag, fwd, env.opts.max_bdd_nodes).map_err(too_large)?;
                 }
             }
@@ -983,6 +1013,7 @@ fn run_task(
             let defer = matches!(mode, Mode::Defer) && env.dynamic;
             let max = env.opts.max_bdd_nodes;
             let budget = |ctx: &Ctx| {
+                check_overflow(ctx).map_err(too_large)?;
                 let nodes = ctx.mgr.num_nodes();
                 if nodes > max {
                     Err(too_large(igp::TaskTooLarge { nodes, limit: max }))
@@ -1004,14 +1035,17 @@ fn run_task(
                     if by_egress(class, &p) {
                         // Needs no label DAG, so deferring it would gain nothing.
                         let viol = bgp::egress_waypoint(ctx, class, bscratch, &p);
-                        finish_instance(ctx, i, viol, env.opts, &mut out)?;
+                        finish_instance(ctx, i, viol, env.opts, &mut out, &too_large)?;
                         budget(ctx)?;
                         continue;
                     }
                     if defer {
                         if let Some(relaxed) = bgp::relaxed_waypoint(ctx, class, bscratch, &p) {
+                            budget(ctx)?;
                             let start = out.relaxed.len() as u32;
                             let cubes = ctx.stats.cubes;
+                            // A cover over the cube limit or over the node budget leaves the
+                            // instance not covered: the second round computes it exactly.
                             let fits = ctx
                                 .emit_clauses(
                                     relaxed,
@@ -1032,13 +1066,20 @@ fn run_task(
                     }
                     let viol =
                         bgp::violation(ctx, &benv, class, bscratch, &p).map_err(too_large)?;
-                    finish_instance(ctx, i, viol, env.opts, &mut out)?;
+                    finish_instance(ctx, i, viol, env.opts, &mut out, &too_large)?;
                     budget(ctx)?;
                 }
             }
             out.bgp_stats = bscratch.stats;
         }
     }
+    // Every result above was checked for an overflow before it was read (`finish_instance`,
+    // `fit_budget`, the BGP budget check). This guards the invariant against later changes: an
+    // overflowed manager returns FALSE, which would read as "no violation".
+    assert!(
+        !ctx.mgr.overflowed(),
+        "a task ended with an overflowed BDD manager"
+    );
     out.stats = ctx.stats;
     Ok(out)
 }
@@ -1274,10 +1315,12 @@ fn run_pipeline(net: &Network, opts: &Options, lazy: bool) -> Result<Analysis, E
     for w in workers {
         if let Some(w) = w.into_inner().expect("worker lock poisoned") {
             let b = w.ctx.mgr.stats();
-            stats.bdd_nodes_created += b.nodes_created;
-            stats.peak_nodes = stats.peak_nodes.max(b.peak_nodes);
-            stats.cache_lookups += b.cache_lookups;
-            stats.cache_hits += b.cache_hits;
+            let c = w.ctx.cover_stats();
+            stats.bdd_nodes_created += b.nodes_created + c.nodes_created;
+            stats.peak_nodes = stats.peak_nodes.max(b.peak_nodes).max(c.peak_nodes);
+            stats.cover_peak_nodes = stats.cover_peak_nodes.max(c.peak_nodes);
+            stats.cache_lookups += b.cache_lookups + c.cache_lookups;
+            stats.cache_hits += b.cache_hits + c.cache_hits;
         }
     }
     stats.labels = ts.labels;
@@ -1286,6 +1329,7 @@ fn run_pipeline(net: &Network, opts: &Options, lazy: bool) -> Result<Analysis, E
     stats.cubes = ts.cubes;
     stats.relaxed_cubes = ts.relaxed_cubes;
     stats.budget_collections = ts.budget_collections;
+    stats.cover_collections = ts.cover_collections;
     stats.bgp_classes = bs.classes;
     stats.bgp_collapsed_classes = bs.collapsed_classes;
     stats.rmg_nodes_visited = bs.nodes_visited;

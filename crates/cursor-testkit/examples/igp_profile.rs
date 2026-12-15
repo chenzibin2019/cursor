@@ -11,17 +11,19 @@
 //! property instance (or only `ROUTER`), the symbolic Dijkstra towards it with the sources as
 //! targets on the whole graph (no restriction by the block-cut tree), then each instance's
 //! violation and its cover. The work is the pipeline's, one destination after the other on one
-//! thread, with a fresh context per destination so that the counters are per destination. The
-//! run may garbage-collect (`collect` set); after the run and after every instance the manager is
-//! collected down to the label DAG.
+//! thread, with a fresh context per destination so that the counters are per destination, and
+//! the pipeline's node budget (`Ctx::set_node_budget`). The run may garbage-collect (`collect`
+//! set); after the run and after every instance the manager is collected down to the label DAG.
 //!
 //! Per destination: targets, variables, labels, next hops, queue pushes and pruned pushes, time
 //! of the run, nodes in the manager after the run, the manager's peak, collections during the
 //! run, live nodes after a collection that keeps the label DAG. Per instance: labels of the
 //! source, time of the property's dynamic program, nodes and support of the violation, time of
-//! the cover (`Ctx::emit_clauses` into a fresh clause database), its cubes and literals, nodes in
-//! the manager. The last line sums the times; "over the node limit" counts the destinations
-//! whose run exceeded `--max-nodes`.
+//! the cover (`Ctx::emit_clauses` into a fresh clause database, in the context's cover manager),
+//! its cubes and literals, the cover manager's collections during the extraction, nodes in the
+//! main manager. The last line sums the times; "over the node limit" counts the destinations
+//! whose run, a property or a cover exceeded `--max-nodes`; the largest peak is over both
+//! managers.
 
 use std::collections::BTreeMap;
 use std::process::ExitCode;
@@ -30,7 +32,7 @@ use std::time::Instant;
 use cursor_core::fwd::{multipath_violation, waypoint_violation, FwdScratch};
 use cursor_core::igp::{self, Graph, IgpOptions, IgpScratch, LabelDag, VarOrder};
 use cursor_core::rules::ClauseDb;
-use cursor_core::sym::Ctx;
+use cursor_core::sym::{CoverError, Ctx};
 use cursor_model::{Network, Property, PropertyKind, Target};
 use cursor_scenarios::{generate, topology, Params, Scenario};
 
@@ -156,6 +158,7 @@ fn main() -> ExitCode {
         }
         dests += 1;
         let mut ctx = Ctx::new(nu);
+        ctx.set_node_budget(args.max_nodes);
         let mut targets: Vec<u32> = props.iter().map(|&(_, p)| p.src).collect();
         targets.sort_unstable();
         targets.dedup();
@@ -189,6 +192,7 @@ fn main() -> ExitCode {
         }
         igp::collect_keeping(&mut ctx, &mut dag);
         println!(", live {}", ctx.mgr.num_nodes());
+        let mut over = false;
         for &(i, p) in props {
             let t = Instant::now();
             let viol = match p.kind {
@@ -202,35 +206,54 @@ fn main() -> ExitCode {
             };
             let dp_s = t.elapsed().as_secs_f64();
             sum_dp += dp_s;
-            let nodes = ctx.mgr.node_count(viol);
-            let support = ctx.mgr.support(viol).len();
-            let t = Instant::now();
-            db.clear();
-            let cubes = ctx
-                .emit_clauses(viol, 0, usize::MAX, &mut db)
-                .expect("no cube limit");
-            let cover_s = t.elapsed().as_secs_f64();
-            sum_cover += cover_s;
-            println!(
-                "  instance {i} {} -> {} {}: labels of the source {}, property {:.3} s, \
-                 violation {} nodes over {} variables, cover {:.3} s, {} cubes, {} literals, \
-                 manager {} nodes",
+            print!(
+                "  instance {i} {} -> {} {}: labels of the source {}, property {:.3} s",
                 net.router_name(p.src),
                 net.router_name(dest),
                 describe(&net, &p),
                 dag.by_node[p.src as usize].len(),
                 dp_s,
-                nodes,
-                support,
-                cover_s,
-                cubes,
-                db.num_lits(),
-                ctx.mgr.num_nodes(),
             );
             peak_all = peak_all.max(ctx.mgr.stats().peak_nodes);
+            if ctx.mgr.overflowed() {
+                // Every handle is meaningless from here on: the pipeline fails the task.
+                println!(
+                    ", OVER THE NODE LIMIT ({} of {})",
+                    ctx.mgr.num_nodes(),
+                    args.max_nodes
+                );
+                over = true;
+                break;
+            }
+            let nodes = ctx.mgr.node_count(viol);
+            let support = ctx.mgr.support(viol).len();
+            let collections = ctx.stats.cover_collections;
+            let t = Instant::now();
+            db.clear();
+            let r = ctx.emit_clauses(viol, 0, usize::MAX, &mut db);
+            let cover_s = t.elapsed().as_secs_f64();
+            sum_cover += cover_s;
+            peak_all = peak_all.max(ctx.cover_stats().peak_nodes);
+            print!(", violation {nodes} nodes over {support} variables, cover {cover_s:.3} s");
+            match r {
+                Ok(cubes) => println!(
+                    ", {} cubes, {} literals, {} collections, manager {} nodes",
+                    cubes,
+                    db.num_lits(),
+                    ctx.stats.cover_collections - collections,
+                    ctx.mgr.num_nodes(),
+                ),
+                Err(CoverError::TooManyNodes { limit }) => {
+                    println!(", OVER THE NODE LIMIT ({} of {limit})", ctx.cover_nodes());
+                    over = true;
+                    break;
+                }
+                Err(e @ CoverError::TooManyCubes { .. }) => unreachable!("no cube limit: {e:?}"),
+            }
             fwd.forget_handles();
             igp::collect_keeping(&mut ctx, &mut dag);
         }
+        failed += usize::from(over);
     }
     println!(
         "total {:.3} s: runs {:.3} s, properties {:.3} s, covers {:.3} s; {} destinations, {} over \

@@ -71,8 +71,9 @@ pub struct SynthArgs {
     /// Largest number of cubes the violation of one property instance may have.
     #[arg(long, value_name = "N", default_value_t = Options::default().max_cubes_per_property)]
     pub max_cubes: usize,
-    /// Largest number of BDD nodes one task may hold (a task: the properties towards one IGP
-    /// destination, or the BGP prefixes announced by the same egress routers).
+    /// Largest number of live BDD nodes one task may hold (a task: the properties towards one
+    /// IGP destination, or the BGP prefixes announced by the same egress routers); no BDD
+    /// manager ever holds more than twice this.
     #[arg(long, value_name = "N", default_value_t = Options::default().max_bdd_nodes)]
     pub max_nodes: usize,
     /// Compute every waypoint instance towards a prefix exactly. By default such an instance
