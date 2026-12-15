@@ -77,9 +77,10 @@ pub struct Options {
     /// Conflict budget of the exact search; 0 means no limit. A count, not a time, so that the
     /// outcome does not depend on the machine ([`Error::SearchBudget`]).
     pub max_conflicts: u64,
-    /// Order of the BDD variables in every IGP run (connectivity, IGP and BGP tasks alike;
-    /// [`igp::VarOrder`]). The violations are the same functions under either order; time and
-    /// node counts are not.
+    /// Order of the BDD variables in the IGP runs (connectivity, IGP and BGP tasks alike;
+    /// [`igp::VarOrder`]). `Boundary` applies to runs with targets; a run without targets
+    /// allocates on first use under either value. The violations are the same functions under
+    /// either order; time and node counts are not.
     pub igp_order: igp::VarOrder,
     /// Runs of IGP tasks refine the update set ([`igp::run_refined`], design.md, section 7,
     /// "Refinement of the update set"): each run gets variables only for the updates whose
@@ -92,6 +93,10 @@ pub struct Options {
     /// with `Weight` a large violation can get another irredundant prime cover, so the number
     /// of rules can differ.
     pub cover_order: CoverOrder,
+    /// Covers of violations of at most six variables are computed on truth tables
+    /// ([`Ctx::set_small_covers`], design.md, section 6) instead of in the cover manager. The
+    /// cubes are the same either way; only the time differs.
+    pub small_covers: bool,
 }
 
 impl Default for Options {
@@ -108,6 +113,7 @@ impl Default for Options {
             igp_order: igp::VarOrder::Boundary,
             igp_refine: true,
             cover_order: CoverOrder::Weight,
+            small_covers: true,
         }
     }
 }
@@ -213,6 +219,9 @@ pub struct Stats {
     pub cover_rebuilds: u64,
     /// Of those, the ones whose cover was extracted in the weight order.
     pub cover_rebuilds_used: u64,
+    /// Violations whose cover was computed on truth tables, without the cover manager
+    /// ([`Options::small_covers`]).
+    pub small_covers: u64,
     /// Slicing.
     pub time_slice: Duration,
     /// Building and sorting the route multiplexing graph (part of `time_slice`).
@@ -872,6 +881,7 @@ fn run_task(
     ctx.reset();
     ctx.set_node_budget(env.opts.max_bdd_nodes);
     ctx.set_cover_order(env.opts.cover_order);
+    ctx.set_small_covers(env.opts.small_covers);
     let net = env.net;
     // The connectivity and IGP tasks below hold no guard besides the run's own output while a
     // run is in progress, so their runs may collect garbage. A BGP task holds route guards and
@@ -1382,6 +1392,7 @@ fn run_pipeline(net: &Network, opts: &Options, lazy: bool) -> Result<Analysis, E
     stats.igp_rounds = ts.igp_rounds;
     stats.cover_rebuilds = ts.cover_rebuilds;
     stats.cover_rebuilds_used = ts.cover_rebuilds_used;
+    stats.small_covers = ts.small_covers;
     stats.clauses_raw = clauses.len();
     Ok(Analysis {
         clauses,

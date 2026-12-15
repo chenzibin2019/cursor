@@ -2,10 +2,13 @@
 //!
 //! A [`Ctx`] owns the BDD manager of one worker thread and the map between update ids and the
 //! manager's local variables. It is reset between tasks, so every task starts with an empty
-//! manager and allocates variables only for the updates it meets (or, in an IGP run with the
-//! boundary order, for the updates the run predicts it will meet; see [`crate::igp::VarOrder`]).
+//! manager and allocates variables only for the updates it meets (or, in an IGP run with
+//! targets and the boundary order, for the updates the run predicts it will meet; see
+//! [`crate::igp::VarOrder`]).
 //! A second manager serves cover extraction only ([`Ctx::emit_clauses`]), so that the garbage
-//! of an extraction never enters the main manager.
+//! of an extraction never enters the main manager. A violation of at most six variables, the
+//! common case on BGP inputs, needs neither: its cover is computed on truth tables
+//! ([`Manager::isop_small`]).
 //!
 //! A variable goes on top of the order when it is allocated, so the sequence of first `lit`
 //! calls fixes the order. Nothing here depends on which variable is closer to the root. Cubes
@@ -17,7 +20,7 @@
 
 use std::time::{Duration, Instant};
 
-use cursor_bdd::{Bdd, CoverStop, Manager, OrderScratch, Var, Visit};
+use cursor_bdd::{Bdd, CoverStop, Manager, OrderScratch, Var, Visit, ISOP_SMALL_VARS};
 use cursor_model::{Presence, UpdateId};
 use cursor_rules::{ClauseDb, Lit};
 use serde::Serialize;
@@ -58,8 +61,12 @@ pub enum CoverOrder {
 /// What the last [`Ctx::emit_clauses`] did about the variable order.
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
 pub struct CoverReport {
-    /// Nodes of the violation, terminal included (0 with [`CoverOrder::Same`]: not counted).
+    /// Nodes of the violation, terminal included (0 when it was not counted: with
+    /// [`CoverOrder::Same`] for a violation of more than six variables).
     pub nodes: usize,
+    /// The cover was computed on truth tables ([`Manager::isop_small`], a violation of at most
+    /// six variables); the cover manager was not used.
+    pub small: bool,
     /// The violation was rebuilt in the weight order (it was large enough and not in that
     /// order already).
     pub rebuilt: bool,
@@ -185,6 +192,8 @@ pub struct TaskStats {
     /// others were too large, or their extraction ran out of nodes and the run's order was
     /// used).
     pub cover_rebuilds_used: u64,
+    /// Violations whose cover was computed on truth tables ([`Ctx::set_small_covers`]).
+    pub small_covers: u64,
 }
 
 impl TaskStats {
@@ -200,6 +209,7 @@ impl TaskStats {
         self.igp_rounds += other.igp_rounds;
         self.cover_rebuilds += other.cover_rebuilds;
         self.cover_rebuilds_used += other.cover_rebuilds_used;
+        self.small_covers += other.small_covers;
     }
 }
 
@@ -242,6 +252,8 @@ pub struct Ctx {
     cube_spans: Vec<(u32, u32)>,
     /// The variable order of cover extraction ([`Ctx::set_cover_order`]).
     cover_order: CoverOrder,
+    /// Covers of small violations on truth tables ([`Ctx::set_small_covers`]).
+    small_covers: bool,
     /// Buffers of the weights and of the rebuild.
     order_scratch: OrderScratch,
     /// `(variable, weight)` of the support of the violation, ascending by variable.
@@ -268,6 +280,7 @@ impl Ctx {
             cube_lits: Vec::new(),
             cube_spans: Vec::new(),
             cover_order: CoverOrder::default(),
+            small_covers: true,
             order_scratch: OrderScratch::new(),
             weights: Vec::new(),
             ranked: Vec::new(),
@@ -286,6 +299,19 @@ impl Ctx {
     /// The variable order of cover extraction.
     pub fn cover_order(&self) -> CoverOrder {
         self.cover_order
+    }
+
+    /// Computes the cover of a violation of at most six variables on truth tables
+    /// ([`Manager::isop_small`]) instead of in the cover manager (default on). The cubes are
+    /// the same either way, under either [`CoverOrder`]; only the time differs. Kept by
+    /// [`Ctx::reset`].
+    pub fn set_small_covers(&mut self, on: bool) {
+        self.small_covers = on;
+    }
+
+    /// Whether covers of small violations are computed on truth tables.
+    pub fn small_covers(&self) -> bool {
+        self.small_covers
     }
 
     /// What the last [`Ctx::emit_clauses`] did about the variable order.
@@ -377,9 +403,13 @@ impl Ctx {
     /// clauses of this call are sorted, so their order does not depend on the kernel. Returns
     /// the number of cubes.
     ///
-    /// The extraction runs in the context's cover manager, not in `mgr`: `viol` is imported into
-    /// it after [`Manager::reset_to_new`], and [`Manager::isop_bounded`] collects garbage there
-    /// as it goes, with the node budget as its bound. With [`CoverOrder::Same`] the cubes are
+    /// A violation of at most [`ISOP_SMALL_VARS`] variables gets the cover `mgr.isop(viol)`
+    /// would emit, computed on truth tables by [`Manager::isop_small`] without creating a node
+    /// (unless switched off with [`Ctx::set_small_covers`]); the cover manager is not used, and
+    /// the node budget cannot be exceeded. Every other extraction runs in the context's cover
+    /// manager, not in `mgr`: `viol` is imported into it after [`Manager::reset_to_new`]
+    /// ([`Manager::import_with`]), and [`Manager::isop_bounded`] collects garbage there as it
+    /// goes, with the node budget as its bound. With [`CoverOrder::Same`] the cubes are
     /// those `mgr.isop(viol)` would emit. With [`CoverOrder::Weight`] (the default) a violation
     /// of at least [`COVER_REORDER_MIN_NODES`] nodes is rebuilt in the cover manager in the
     /// order of decreasing variable weight ([`Manager::var_weights`], ties in the run's order)
@@ -407,14 +437,24 @@ impl Ctx {
             });
         }
         self.last_cover = CoverReport::default();
-        let r = match self.extract_reordered(viol, limit) {
+        let small = if self.small_covers {
+            self.extract_small(viol, limit)
+        } else {
+            None
+        };
+        let r = match small {
             Some(r) => r,
-            None => {
-                // A fresh state, so that the extraction does not depend on earlier ones.
-                self.cover.reset_to_new();
-                let f = self.cover.import(&self.mgr, viol);
-                self.extract(f, limit, false)
-            }
+            None => match self.extract_reordered(viol, limit) {
+                Some(r) => r,
+                None => {
+                    // A fresh state, so that the extraction does not depend on earlier ones.
+                    self.cover.reset_to_new();
+                    let f = self
+                        .cover
+                        .import_with(&self.mgr, viol, &mut self.order_scratch);
+                    self.extract(f, limit, false)
+                }
+            },
         };
         let count = match r {
             Ok(count) => count,
@@ -445,6 +485,39 @@ impl Ctx {
         Ok(count)
     }
 
+    /// The cover of `viol` on truth tables into `cube_lits` and `cube_spans` (cleared first),
+    /// if it depends on at most [`ISOP_SMALL_VARS`] variables; `None` otherwise. The cubes
+    /// past `limit` are counted but not kept, and a count over `limit` is `TooManyCubes`.
+    fn extract_small(&mut self, viol: Bdd, limit: usize) -> Option<Result<usize, CoverStop>> {
+        let Ctx {
+            mgr,
+            vars,
+            cube_lits,
+            cube_spans,
+            ..
+        } = self;
+        cube_lits.clear();
+        cube_spans.clear();
+        let (count, nodes) = mgr.isop_small(viol, |cube| {
+            debug_assert!(cube.len() <= ISOP_SMALL_VARS);
+            if cube_spans.len() >= limit {
+                return;
+            }
+            let start = cube_lits.len();
+            cube_into(vars, cube, cube_lits);
+            cube_lits[start..].sort_unstable();
+            cube_spans.push((start as u32, cube_lits.len() as u32));
+        })?;
+        self.last_cover.small = true;
+        self.last_cover.nodes = nodes;
+        self.stats.small_covers += 1;
+        Some(if count > limit {
+            Err(CoverStop::TooManyCubes)
+        } else {
+            Ok(count)
+        })
+    }
+
     /// The extraction in the weight order, if [`Ctx::emit_clauses`] uses it for `viol`: `None`
     /// when the run's order is to be used (with the cover manager in any state).
     fn extract_reordered(&mut self, viol: Bdd, limit: usize) -> Option<Result<usize, CoverStop>> {
@@ -452,13 +525,18 @@ impl Ctx {
             return None;
         }
         let start = Instant::now();
+        // The weights only for violations large enough to be reordered.
+        let small =
+            self.mgr
+                .node_count_capped(viol, COVER_REORDER_MIN_NODES, &mut self.order_scratch);
+        if small < COVER_REORDER_MIN_NODES {
+            self.last_cover.nodes = small;
+            return None;
+        }
         let n = self
             .mgr
             .var_weights(viol, &mut self.order_scratch, &mut self.weights);
         self.last_cover.nodes = n;
-        if n < COVER_REORDER_MIN_NODES {
-            return None;
-        }
         // Lightest at the bottom, heaviest on top; equal weights keep their relative order.
         let w = &self.weights;
         self.ranked.clear();
@@ -740,6 +818,81 @@ mod tests {
         assert_eq!(ctx.emit_clauses(f, 9, 10, &mut db2), Ok(2));
         assert_eq!(ctx.mgr.num_nodes(), nodes);
         assert_eq!(ctx.mgr.or(x, y), f);
+    }
+
+    #[test]
+    fn emit_clauses_small_covers() {
+        // Functions over 1 to 9 of 12 updates, from random truth tables; the variables are
+        // allocated in a scrambled order so that update ids and variables differ.
+        let mut ctx = Ctx::new(12);
+        for u in [7, 2, 11, 0, 5, 9, 1, 4, 10, 3, 8, 6] {
+            ctx.lit(u, true);
+        }
+        let mut seed = 0x1234_5678_9ABC_DEF0u64;
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        let (mut small, mut large) = (0, 0);
+        for round in 0..400 {
+            let k = 1 + round % 9;
+            let mut f = Bdd::FALSE;
+            for _ in 0..1 + next() % 6 {
+                let mut cube = Bdd::TRUE;
+                for u in 0..k as u32 {
+                    let l = match next() % 3 {
+                        0 => continue,
+                        1 => ctx.lit(u, true),
+                        _ => ctx.lit(u, false),
+                    };
+                    cube = ctx.mgr.and(cube, l);
+                }
+                f = ctx.mgr.or(f, cube);
+            }
+            let vars = ctx.mgr.support(f).len();
+            for order in [CoverOrder::Same, CoverOrder::Weight] {
+                ctx.set_cover_order(order);
+                ctx.set_small_covers(false);
+                let mut off = ClauseDb::new();
+                let k_off = ctx.emit_clauses(f, 3, usize::MAX, &mut off).unwrap();
+                ctx.set_small_covers(true);
+                let before = (ctx.stats, ctx.cover_stats());
+                let mut on = ClauseDb::new();
+                let k_on = ctx.emit_clauses(f, 3, usize::MAX, &mut on).unwrap();
+                assert_eq!((k_on, &on), (k_off, &off), "{order:?}, {vars} variables");
+                let rep = ctx.last_cover();
+                assert_eq!(rep.small, vars <= 6);
+                assert_eq!(
+                    ctx.stats.small_covers - before.0.small_covers,
+                    u64::from(vars <= 6)
+                );
+                assert_eq!(ctx.stats.cubes - before.0.cubes, k_on as u64);
+                if vars <= 6 {
+                    assert_eq!(rep.nodes, ctx.mgr.node_count(f));
+                    assert_eq!(ctx.cover_stats(), before.1, "the cover manager is not used");
+                    small += 1;
+                } else {
+                    large += 1;
+                }
+                // One cube fewer than the cover: the cube error, as without small covers.
+                if k_on > 0 {
+                    let cubes = ctx.stats.cubes;
+                    let mut db = ClauseDb::new();
+                    assert_eq!(
+                        ctx.emit_clauses(f, 3, k_on - 1, &mut db),
+                        Err(CoverError::TooManyCubes {
+                            cubes: k_on,
+                            limit: k_on - 1
+                        })
+                    );
+                    assert!(db.is_empty());
+                    assert_eq!(ctx.stats.cubes - cubes, k_on as u64);
+                }
+            }
+        }
+        assert!(small > 200 && large > 100, "{small}, {large}");
     }
 
     #[test]

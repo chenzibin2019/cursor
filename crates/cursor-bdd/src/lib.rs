@@ -211,6 +211,86 @@ pub const COVER_GC_MIN: usize = 1 << 16;
 /// comes when the manager holds `grow * live` nodes.
 pub const COVER_GC_GROW: usize = 2;
 
+/// Largest number of variables a function may depend on for [`Manager::isop_small`].
+pub const ISOP_SMALL_VARS: usize = 6;
+/// Inner nodes [`Manager::isop_small`] collects at most (a function of six variables has fewer).
+const ISOP_SMALL_NODES: usize = 63;
+/// Per bit `j` of a minterm index: the minterms in which the variable of bit `j` is 1.
+const TT_MASKS: [u64; ISOP_SMALL_VARS] = [
+    0xAAAA_AAAA_AAAA_AAAA,
+    0xCCCC_CCCC_CCCC_CCCC,
+    0xF0F0_F0F0_F0F0_F0F0,
+    0xFF00_FF00_FF00_FF00,
+    0xFFFF_0000_FFFF_0000,
+    0xFFFF_FFFF_0000_0000,
+];
+
+/// Cofactors `(t|x=0, t|x=1)` of the truth table `t` by the variable of bit `j`, as tables
+/// that do not depend on that bit.
+#[inline(always)]
+fn tt_cofactors(t: u64, j: usize) -> (u64, u64) {
+    let m = TT_MASKS[j];
+    let s = 1u32 << j;
+    let t0 = t & !m;
+    let t1 = t & m;
+    (t0 | (t0 << s), t1 | (t1 >> s))
+}
+
+/// Minato-Morreale on truth tables: the cover of the interval `[l, u]` (`l` implies `u`), with
+/// the steps and the emission order of `Manager::isop_rec`. `vars[j]` is the variable of bit
+/// `j`; `lits[..depth]` holds the literals of the enclosing branches. Returns the cover.
+fn isop_tt(
+    l: u64,
+    u: u64,
+    vars: &[Var],
+    lits: &mut [Lit; ISOP_SMALL_VARS],
+    depth: usize,
+    count: &mut usize,
+    emit: &mut impl FnMut(&[Lit]),
+) -> u64 {
+    if l == 0 {
+        return 0;
+    }
+    if u == u64::MAX {
+        *count += 1;
+        emit(&lits[..depth]);
+        return u64::MAX;
+    }
+    // The highest variable on which `l` or `u` depends: the top variable of the pair.
+    let mut j = vars.len();
+    let (l0, l1, u0, u1) = loop {
+        debug_assert!(j > 0, "a non-constant interval depends on some variable");
+        j -= 1;
+        let (l0, l1) = tt_cofactors(l, j);
+        let (u0, u1) = tt_cofactors(u, j);
+        if l0 != l1 || u0 != u1 {
+            break (l0, l1, u0, u1);
+        }
+    };
+    let var = vars[j];
+    lits[depth] = Lit {
+        var,
+        positive: false,
+    };
+    let c0 = isop_tt(l0 & !u1, u0, vars, lits, depth + 1, count, emit);
+    lits[depth] = Lit {
+        var,
+        positive: true,
+    };
+    let c1 = isop_tt(l1 & !u0, u1, vars, lits, depth + 1, count, emit);
+    let cd = isop_tt(
+        (l0 & !c0) | (l1 & !c1),
+        u0 & u1,
+        vars,
+        lits,
+        depth,
+        count,
+        emit,
+    );
+    let m = TT_MASKS[j];
+    (c0 & !m) | (c1 & m) | cd
+}
+
 /// Why [`Manager::isop_bounded`] stopped.
 #[derive(Copy, Clone, PartialEq, Eq, Hash, Debug)]
 pub enum CoverStop {
@@ -241,7 +321,8 @@ impl Default for CoverGc {
     }
 }
 
-/// Reusable buffers of [`Manager::var_weights`] and [`Manager::import_ordered`]. Their sizes
+/// Reusable buffers of [`Manager::var_weights`], [`Manager::import_ordered`],
+/// [`Manager::import_with`] and [`Manager::node_count_capped`]. Their sizes
 /// follow the functions passed, not the managers: a few words per node of the function.
 #[derive(Clone, Debug, Default)]
 pub struct OrderScratch {
@@ -263,6 +344,78 @@ pub struct OrderScratch {
     images: Vec<Bdd>,
     /// Lossy direct-mapped memo of the rebuild: `[level, then, else, result]`, level 0 empty.
     memo: Vec<[u32; 4]>,
+    /// Node set of [`Manager::node_count_capped`], empty between calls.
+    seen: NodeSet,
+}
+
+/// Open-addressing set of node indices that is emptied by clearing only the slots it filled,
+/// so that a use costs time proportional to the nodes inserted, not to the table.
+#[derive(Clone, Debug, Default)]
+struct NodeSet {
+    /// Slots (0: empty), a power-of-two length or empty.
+    keys: Vec<u32>,
+    /// The indices inserted, in insertion order.
+    items: Vec<u32>,
+}
+
+impl NodeSet {
+    /// Inserts `idx` (not 0); true if it was absent. Keeps the load at most one half.
+    #[inline]
+    fn insert(&mut self, idx: u32) -> bool {
+        if 2 * (self.items.len() + 1) > self.keys.len() {
+            self.grow();
+        }
+        let mask = self.keys.len() - 1;
+        let mut i = (u64::from(idx).wrapping_mul(K_MIX) >> 32) as usize;
+        loop {
+            i &= mask;
+            match self.keys[i] {
+                0 => {
+                    self.keys[i] = idx;
+                    self.items.push(idx);
+                    return true;
+                }
+                k if k == idx => return false,
+                _ => i += 1,
+            }
+        }
+    }
+
+    #[cold]
+    fn grow(&mut self) {
+        let size = (self.keys.len() * 2).max(64);
+        self.keys.clear();
+        self.keys.resize(size, 0);
+        let mask = size - 1;
+        for &idx in &self.items {
+            let mut i = (u64::from(idx).wrapping_mul(K_MIX) >> 32) as usize;
+            loop {
+                i &= mask;
+                if self.keys[i] == 0 {
+                    self.keys[i] = idx;
+                    break;
+                }
+                i += 1;
+            }
+        }
+    }
+
+    /// Empties the set, in time proportional to its items.
+    fn clear(&mut self) {
+        let mask = self.keys.len().wrapping_sub(1);
+        for &idx in &self.items {
+            let mut i = (u64::from(idx).wrapping_mul(K_MIX) >> 32) as usize;
+            loop {
+                i &= mask;
+                if self.keys[i] == idx {
+                    self.keys[i] = 0;
+                    break;
+                }
+                i += 1;
+            }
+        }
+        self.items.clear();
+    }
 }
 
 /// Smallest and largest number of entries of the rebuild memo of [`Manager::import_ordered`].
@@ -906,6 +1059,38 @@ impl Manager {
         count
     }
 
+    /// `min(node_count(f), cap)`: the number of nodes of `f`, terminal included, or `cap` as
+    /// soon as `f` is known to have at least `cap` nodes. Time O(min(nodes of `f`, `cap`)); no
+    /// allocation once `scratch` has grown to that size.
+    pub fn node_count_capped(&self, f: Bdd, cap: usize, scratch: &mut OrderScratch) -> usize {
+        let mut count = 1;
+        if count >= cap {
+            return cap;
+        }
+        let seen = &mut scratch.seen;
+        let stack = &mut scratch.stack;
+        stack.clear();
+        if f.index() != 0 {
+            seen.insert(f.index() as u32);
+            stack.push(f.index() as u32);
+            count += 1;
+        }
+        while let Some(i) = stack.pop() {
+            if count >= cap {
+                break;
+            }
+            let n = self.nodes[i as usize];
+            for c in [n.lo.index(), n.hi.index()] {
+                if c != 0 && seen.insert(c as u32) {
+                    stack.push(c as u32);
+                    count += 1;
+                }
+            }
+        }
+        seen.clear();
+        count.min(cap)
+    }
+
     /// Call `visit` once for every inner node reachable from `f`.
     fn visit_nodes(&self, f: Bdd, mut visit: impl FnMut(Node)) {
         let mut seen = HashSet::new();
@@ -930,6 +1115,102 @@ impl Manager {
     pub fn isop(&mut self, f: Bdd, mut emit: impl FnMut(&[Lit])) -> Bdd {
         let mut stack = Vec::new();
         self.isop_rec(f, f, &mut stack, &mut emit)
+    }
+
+    /// [`Manager::isop`] for a function of at most [`ISOP_SMALL_VARS`] variables, on truth
+    /// tables, without creating a node: emits exactly the cubes `isop(f)` emits, in the same
+    /// order and with the same literal order, and returns `Some((cubes, nodes))`, `nodes` being
+    /// the number of nodes of `f`, terminal included (as [`Manager::node_count`]). Returns
+    /// `None`, having emitted nothing, if `f` depends on more variables.
+    ///
+    /// The nodes of `f` are collected depth-first into a fixed-size array; the traversal stops
+    /// with `None` at the first node that carries a seventh distinct variable, or when more
+    /// than 63 inner nodes have been collected (a function of six variables has fewer), so on a
+    /// large function the answer costs a handful of node visits. The `j`-th smallest variable
+    /// of the support is bit `j` of a minterm index; a `u64` truth table per node is computed
+    /// bottom-up (children have smaller indices than their parents), and the Minato-Morreale
+    /// recursion of `isop` runs on the tables of the root. Touches no table of the manager and
+    /// allocates nothing.
+    pub fn isop_small(&self, f: Bdd, mut emit: impl FnMut(&[Lit])) -> Option<(usize, usize)> {
+        if f.is_const() {
+            if f.is_true() {
+                emit(&[]);
+                return Some((1, 1));
+            }
+            return Some((0, 1));
+        }
+        // Inner nodes of `f` (each pushed once), and the levels of its support.
+        let mut idx = [0u32; ISOP_SMALL_NODES];
+        let mut n = 1;
+        idx[0] = f.index() as u32;
+        let mut stack = [0u32; ISOP_SMALL_NODES];
+        stack[0] = idx[0];
+        let mut sp = 1;
+        let mut levels = [0u32; ISOP_SMALL_VARS];
+        let mut k = 0;
+        while sp > 0 {
+            sp -= 1;
+            let node = self.nodes[stack[sp] as usize];
+            if !levels[..k].contains(&node.level) {
+                if k == ISOP_SMALL_VARS {
+                    return None;
+                }
+                levels[k] = node.level;
+                k += 1;
+            }
+            for c in [node.lo.index() as u32, node.hi.index() as u32] {
+                if c != 0 && !idx[..n].contains(&c) {
+                    if n == ISOP_SMALL_NODES {
+                        return None;
+                    }
+                    idx[n] = c;
+                    n += 1;
+                    stack[sp] = c;
+                    sp += 1;
+                }
+            }
+        }
+        // Children first; the root, an ancestor of every other node, last.
+        idx[..n].sort_unstable();
+        levels[..k].sort_unstable();
+        let mut vars = [0 as Var; ISOP_SMALL_VARS];
+        for j in 0..k {
+            vars[j] = levels[j] - 1;
+        }
+        let mut tt = [0u64; ISOP_SMALL_NODES];
+        // The table of a child handle: the regular terminal is TRUE.
+        let child = |tt: &[u64], c: Bdd| -> u64 {
+            let t = if c.index() == 0 {
+                u64::MAX
+            } else {
+                let p = idx[..n]
+                    .binary_search(&(c.index() as u32))
+                    .expect("child collected");
+                tt[p]
+            };
+            if c.comp() == 1 {
+                !t
+            } else {
+                t
+            }
+        };
+        for p in 0..n {
+            let node = self.nodes[idx[p] as usize];
+            let j = levels[..k]
+                .binary_search(&node.level)
+                .expect("level collected");
+            let (lo, hi) = (child(&tt, node.lo), child(&tt, node.hi));
+            let m = TT_MASKS[j];
+            tt[p] = (hi & m) | (lo & !m);
+        }
+        let root = if f.comp() == 1 { !tt[n - 1] } else { tt[n - 1] };
+        let mut lits = [Lit {
+            var: 0,
+            positive: false,
+        }; ISOP_SMALL_VARS];
+        let mut count = 0;
+        isop_tt(root, root, &vars[..k], &mut lits, 0, &mut count, &mut emit);
+        Some((count, n + 1))
     }
 
     /// Cover of the interval `[l, u]`; `stack` holds the literals of the enclosing branches.
@@ -1128,42 +1409,39 @@ impl Manager {
     /// reduce-and-hash-cons step, so an empty manager afterwards holds exactly the nodes of `f`
     /// (no Boolean operation is needed, the order being the same). Variables of `src` that this
     /// manager has not allocated yet are allocated. Time and memory are O(nodes of `f`).
+    ///
+    /// [`Manager::import_with`] with buffers that live for this call only; callers that import
+    /// many functions keep an [`OrderScratch`] and call that instead.
     pub fn import(&mut self, src: &Manager, f: Bdd) -> Bdd {
+        self.import_with(src, f, &mut OrderScratch::new())
+    }
+
+    /// [`Manager::import`] with the node set, the sorted node order and the images kept in
+    /// `scratch`: no allocation once `scratch` has grown to the size of `f`. The nodes of `f`
+    /// are made in ascending source index (children first), so the result, and the nodes this
+    /// manager holds afterwards, are those of `import`.
+    pub fn import_with(&mut self, src: &Manager, f: Bdd, scratch: &mut OrderScratch) -> Bdd {
         self.num_vars = self.num_vars.max(src.num_vars);
         if f.is_const() {
             return f;
         }
-        // Source node index -> regular handle here.
-        let mut map: HashMap<u32, Bdd> = HashMap::new();
-        let mut order: Vec<u32> = Vec::new();
-        let mut stack = vec![f.index() as u32];
-        while let Some(i) = stack.pop() {
-            if i == 0 || map.contains_key(&i) {
-                continue;
-            }
-            map.insert(i, Bdd::FALSE);
-            order.push(i);
-            let n = src.nodes[i as usize];
-            stack.push(n.lo.index() as u32);
-            stack.push(n.hi.index() as u32);
-        }
-        // Children have smaller indices than their parents.
-        order.sort_unstable();
-        let translate = |map: &HashMap<u32, Bdd>, b: Bdd| {
-            if b.index() == 0 {
-                b
-            } else {
-                Bdd(map[&(b.index() as u32)].0 ^ b.comp())
-            }
-        };
-        for &i in &order {
-            let n = src.nodes[i as usize];
-            let lo = translate(&map, n.lo);
-            let hi = translate(&map, n.hi);
+        scratch.collect(src, f);
+        scratch.images.clear();
+        for p in 0..scratch.order.len() {
+            let n = src.nodes[scratch.order[p] as usize];
+            let image = |c: Bdd| {
+                if c.index() == 0 {
+                    c
+                } else {
+                    Bdd(scratch.images[scratch.pos(c.index() as u32)].0 ^ c.comp())
+                }
+            };
+            let (lo, hi) = (image(n.lo), image(n.hi));
             let r = self.mk_level(n.level, lo, hi);
-            map.insert(i, r);
+            scratch.images.push(r);
         }
-        translate(&map, f)
+        let root = scratch.images[scratch.order.len() - 1];
+        Bdd(root.0 ^ f.comp())
     }
 
     /// For every variable `x` in the support of `f`, its *weight*

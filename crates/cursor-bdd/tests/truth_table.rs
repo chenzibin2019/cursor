@@ -598,10 +598,22 @@ fn node_limit_overflows_and_reset_recovers() {
 /// Collect at nearly every call of the bounded extraction.
 const EAGER: CoverGc = CoverGc { min: 0, grow: 1 };
 
-/// Imports `f` of `src` into the empty `dst` and checks the copy; returns its handle.
+thread_local! {
+    /// The buffers of `import_with` in `import_checked`, reused across calls.
+    static IMPORT_SCRATCH: std::cell::RefCell<OrderScratch> =
+        std::cell::RefCell::new(OrderScratch::new());
+}
+
+/// Imports `f` of `src` into the empty `dst` and checks the copy; returns its handle. Imports
+/// it with `import_with` first and checks that `import` gives the same handle and nodes.
 fn import_checked(src: &Manager, dst: &mut Manager, n: u32, f: Bdd) -> Bdd {
     dst.reset();
+    let h = IMPORT_SCRATCH.with(|s| dst.import_with(src, f, &mut s.borrow_mut()));
+    let nodes = dst.num_nodes();
+    dst.reset();
     let g = dst.import(src, f);
+    assert_eq!(g, h, "import_with gives the handle of import");
+    assert_eq!(dst.num_nodes(), nodes);
     assert!(dst.num_vars() >= src.num_vars());
     assert_eq!(dst.num_nodes(), src.node_count(f), "exactly the nodes of f");
     assert_eq!(dst.node_count(g), src.node_count(f));
@@ -1179,4 +1191,278 @@ fn import_ordered_bounded() {
         .unwrap();
     assert_eq!(e.node_count(f2), size);
     assert_eq!(to_table(&e, 2 * PAIRS, f2), to_table(&m, 2 * PAIRS, f));
+}
+
+/// `isop_small` on `f` against `isop`: the same cubes in the same order with the same literal
+/// order, the cube and node counts, and no change to the manager. Returns the number of cubes.
+fn check_small(m: &mut Manager, f: Bdd) -> usize {
+    let (nodes, stats) = (m.num_nodes(), m.stats());
+    let mut got: Vec<Vec<Lit>> = Vec::new();
+    let r = m.isop_small(f, |c| got.push(c.to_vec()));
+    assert_eq!(m.num_nodes(), nodes, "isop_small creates no node");
+    assert_eq!(m.stats(), stats, "isop_small touches no table");
+    let mut expected: Vec<Vec<Lit>> = Vec::new();
+    m.isop(f, |c| expected.push(c.to_vec()));
+    assert_eq!(got, expected);
+    assert_eq!(r, Some((expected.len(), m.node_count(f))));
+    expected.len()
+}
+
+/// `isop_small` on `f`, which depends on more than six variables: `None`, nothing emitted, the
+/// manager unchanged.
+fn check_not_small(m: &Manager, f: Bdd) {
+    let (nodes, stats) = (m.num_nodes(), m.stats());
+    let mut emitted = 0;
+    assert_eq!(m.isop_small(f, |_| emitted += 1), None);
+    assert_eq!(emitted, 0);
+    assert_eq!(m.num_nodes(), nodes);
+    assert_eq!(m.stats(), stats);
+}
+
+/// `from_table` with bit `i` of a point standing for the variable `vars[i]` (ascending).
+fn from_table_on(m: &mut Manager, t: &[bool], vars: &[Var]) -> Bdd {
+    if t.len() == 1 {
+        return if t[0] { Bdd::TRUE } else { Bdd::FALSE };
+    }
+    let i = (t.len().trailing_zeros() - 1) as usize;
+    let (lo, hi) = t.split_at(t.len() / 2);
+    let lo = from_table_on(m, lo, vars);
+    let hi = from_table_on(m, hi, vars);
+    let x = m.lit(vars[i], true);
+    m.ite(x, hi, lo)
+}
+
+#[test]
+fn isop_small_all_functions_up_to_four_variables() {
+    let mut m = Manager::new();
+    let mut total = 0;
+    for n in 0..=4u32 {
+        for bits in 0..1u64 << (1 << n) {
+            if bits % 512 == 0 {
+                m.reset();
+                for _ in 0..n {
+                    m.new_var();
+                }
+            }
+            let t = table_of_index(n, bits);
+            let f = from_table(&mut m, &t);
+            total += check_small(&mut m, f);
+        }
+    }
+    assert!(total > 65_536, "{total}");
+    // The constants.
+    let mut cubes = Vec::new();
+    assert_eq!(
+        m.isop_small(Bdd::TRUE, |c| cubes.push(c.to_vec())),
+        Some((1, 1))
+    );
+    assert_eq!(cubes, vec![Vec::<Lit>::new()]);
+    assert_eq!(
+        m.isop_small(Bdd::FALSE, |_| panic!("a cube of FALSE")),
+        Some((0, 1))
+    );
+}
+
+#[test]
+fn isop_small_random_functions_of_five_and_six_variables() {
+    let mut rng = Rng(47);
+    let mut m = Manager::new();
+    for n in [5u32, 6] {
+        for k in 0..20_000 {
+            if k % 256 == 0 {
+                m.reset();
+                for _ in 0..n {
+                    m.new_var();
+                }
+            }
+            // Dense, sparse and balanced tables.
+            let bits = match k % 3 {
+                0 => rng.next(),
+                1 => rng.next() & rng.next() & rng.next(),
+                _ => rng.next() | rng.next() | rng.next(),
+            };
+            let t = table_of_index(n, bits);
+            let f = from_table(&mut m, &t);
+            check_small(&mut m, f);
+            check_small(&mut m, !f);
+        }
+    }
+}
+
+#[test]
+fn isop_small_structured_functions() {
+    let mut m = new_manager(6);
+    let lits: Vec<Bdd> = (0..6).map(|v| m.lit(v, true)).collect();
+    // Parity of 2 to 6 variables.
+    let mut parity = Bdd::FALSE;
+    for &x in &lits {
+        parity = m.xor(parity, x);
+        check_small(&mut m, parity);
+        check_small(&mut m, !parity);
+    }
+    assert_eq!(m.node_count(parity), 7);
+    // Thresholds "at least k of the six", by the table.
+    for k in 0..=7u32 {
+        let t: Table = (0..64usize).map(|p| p.count_ones() >= k).collect();
+        let f = from_table(&mut m, &t);
+        check_small(&mut m, f);
+        check_small(&mut m, !f);
+    }
+    // Every cube over the six variables (each variable absent, positive or negative).
+    for code in 0..729u32 {
+        let mut cube = Bdd::TRUE;
+        let mut c = code;
+        for &x in &lits {
+            let l = match c % 3 {
+                0 => Bdd::TRUE,
+                1 => x,
+                _ => !x,
+            };
+            cube = m.and(cube, l);
+            c /= 3;
+        }
+        assert_eq!(check_small(&mut m, cube), 1);
+        check_small(&mut m, !cube);
+    }
+}
+
+#[test]
+fn isop_small_scattered_support() {
+    // Six variables of 48 in a manager that holds other functions as well, so that the node
+    // indices of a function are not contiguous and the variable-to-bit mapping matters.
+    let mut rng = Rng(53);
+    let mut m = new_manager(48);
+    let supports: [&[Var]; 4] = [
+        &[3, 17, 18, 29, 40, 41],
+        &[0, 1, 2, 45, 46, 47],
+        &[5, 12, 33, 34, 39],
+        &[7, 44],
+    ];
+    for round in 0..3000 {
+        let vars = supports[round % supports.len()];
+        let t = table_of_index(vars.len() as u32, rng.next());
+        let f = from_table_on(&mut m, &t, vars);
+        // Unrelated nodes between the functions.
+        let a = m.lit(rng.below(48) as Var, true);
+        let b = m.lit(rng.below(48) as Var, false);
+        let _ = m.xor(a, b);
+        check_small(&mut m, f);
+        check_small(&mut m, !f);
+        assert!(m.support(f).iter().all(|v| vars.contains(v)));
+    }
+}
+
+#[test]
+fn isop_small_gives_up_above_six_variables() {
+    let mut rng = Rng(59);
+    let mut m = new_manager(48);
+    // Parity of seven and of 40 variables.
+    let mut parity = Bdd::FALSE;
+    for v in 0..40 {
+        let x = m.lit(v, true);
+        parity = m.xor(parity, x);
+        if v >= 6 {
+            check_not_small(&m, parity);
+            check_not_small(&m, !parity);
+        } else {
+            check_small(&mut m, parity);
+        }
+    }
+    // Random functions of seven scattered variables, each depending on all seven.
+    let vars: [Var; 7] = [2, 9, 10, 23, 30, 41, 47];
+    let mut checked = 0;
+    for _ in 0..2000 {
+        let t: Table = (0..128).map(|_| rng.bool()).collect();
+        let f = from_table_on(&mut m, &t, &vars);
+        if m.support(f).len() == 7 {
+            check_not_small(&m, f);
+            check_not_small(&m, !f);
+            checked += 1;
+        }
+    }
+    assert!(checked > 1900, "{checked}");
+    // A single cube of seven literals, and a function of hundreds of nodes.
+    let mut cube = Bdd::TRUE;
+    for &v in &vars {
+        let x = m.lit(v, v % 2 == 0);
+        cube = m.and(cube, x);
+    }
+    check_not_small(&m, cube);
+    let mut big = new_manager(12);
+    let t: Table = (0..1usize << 12).map(|_| rng.bool()).collect();
+    let f = from_table(&mut big, &t);
+    assert!(big.node_count(f) > 300, "{}", big.node_count(f));
+    check_not_small(&big, f);
+}
+
+#[test]
+fn node_count_capped_against_node_count() {
+    let mut rng = Rng(61);
+    let mut m = Manager::new();
+    let mut scratch = OrderScratch::new();
+    let mut weights = Vec::new();
+    for round in 0..200 {
+        let n = 1 + (round % 12) as u32;
+        m.reset();
+        for _ in 0..n {
+            m.new_var();
+        }
+        let t: Table = (0..1usize << n).map(|_| rng.bool()).collect();
+        let f = from_table(&mut m, &t);
+        let size = m.node_count(f);
+        for cap in [
+            0,
+            1,
+            2,
+            size / 2,
+            size - 1,
+            size,
+            size + 1,
+            2 * size,
+            usize::MAX,
+        ] {
+            assert_eq!(m.node_count_capped(f, cap, &mut scratch), size.min(cap));
+            assert_eq!(m.node_count_capped(!f, cap, &mut scratch), size.min(cap));
+        }
+        // The same buffers serve the weights in between.
+        assert_eq!(m.var_weights(f, &mut scratch, &mut weights), size);
+    }
+    for f in [Bdd::TRUE, Bdd::FALSE] {
+        assert_eq!(m.node_count_capped(f, 0, &mut scratch), 0);
+        assert_eq!(m.node_count_capped(f, 1, &mut scratch), 1);
+        assert_eq!(m.node_count_capped(f, 5, &mut scratch), 1);
+    }
+}
+
+#[test]
+fn import_with_reuses_its_buffers() {
+    // Two managers fed the same sequence of imports, one with `import`, one with `import_with`
+    // and one scratch for all calls, hold the same nodes and give the same handles, also when
+    // the destination holds earlier functions.
+    let mut rng = Rng(67);
+    let mut m = Manager::new();
+    let mut a = Manager::new();
+    let mut b = Manager::new();
+    let mut scratch = OrderScratch::new();
+    for round in 0..300 {
+        let n = 1 + (round % 12) as u32;
+        m.reset();
+        for _ in 0..n {
+            m.new_var();
+        }
+        if round % 50 == 0 {
+            a.reset();
+            b.reset();
+        }
+        let (f, t) = random_expr(&mut m, &mut rng, n, 6);
+        let fa = a.import(&m, f);
+        let fb = b.import_with(&m, f, &mut scratch);
+        assert_eq!(fa, fb);
+        assert_eq!(a.num_nodes(), b.num_nodes());
+        assert_eq!(a.num_vars(), b.num_vars());
+        assert_eq!(to_table(&b, n, fb), t);
+        assert_eq!(b.import_with(&m, !f, &mut scratch), !fb);
+    }
+    assert_eq!(b.import_with(&m, Bdd::TRUE, &mut scratch), Bdd::TRUE);
+    assert_eq!(b.import_with(&m, Bdd::FALSE, &mut scratch), Bdd::FALSE);
 }

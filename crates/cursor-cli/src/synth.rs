@@ -98,6 +98,8 @@ pub struct SynthArgs {
     #[arg(long, value_name = "N", default_value_t = Options::default().max_conflicts)]
     pub max_conflicts: u64,
     /// Order of the BDD variables in the IGP runs; the rules describe the same states either way.
+    /// `boundary` applies to the runs with targets (the label DAGs of properties); runs
+    /// without targets allocate on first use under either value.
     #[arg(long, value_name = "ORDER", value_enum, default_value_t = IgpOrder::Boundary)]
     pub igp_order: IgpOrder,
     /// Run every IGP run on all the updates in its cost corridor, without refining the update
@@ -110,6 +112,11 @@ pub struct SynthArgs {
     /// rules describe the same states either way, their number can differ.
     #[arg(long, value_name = "ORDER", value_enum, default_value_t = CoverOrderArg::Weight)]
     pub cover_order: CoverOrderArg,
+    /// Extract the cover of every violation in the cover manager, also when it depends on at
+    /// most six variables (whose cover is computed on truth tables by default); the cubes are
+    /// the same either way, only the time differs.
+    #[arg(long)]
+    pub no_small_covers: bool,
     /// Write the order rules as an SMT-LIB 2 script (QF_IDL, satisfiable iff a safe order
     /// exists) to FILE, whenever the rules were derived, whatever the ordering then gives.
     #[arg(long, value_name = "FILE")]
@@ -138,7 +145,7 @@ pub struct SynthArgs {
 pub enum IgpOrder {
     /// Allocated when the run first meets the update, newest on top
     FirstUse,
-    /// Computed before each run from the updates it can meet
+    /// Computed before each run with targets from the updates it can meet
     Boundary,
 }
 
@@ -262,6 +269,7 @@ fn run_inner(args: &SynthArgs, summary: &mut Summary) -> Result<(), Failure> {
         igp_order: args.igp_order.into(),
         igp_refine: !args.no_igp_refine,
         cover_order: args.cover_order.into(),
+        small_covers: !args.no_small_covers,
     };
     let mut rules = None;
     let mut smt2_result = Ok(());

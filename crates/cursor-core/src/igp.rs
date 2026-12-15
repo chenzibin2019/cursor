@@ -10,10 +10,13 @@
 //! [`connectivity`] is a contracted graph for questions that only ask whether a node can reach
 //! another.
 //!
-//! Before a run on a dynamic graph, [`VarOrder::Boundary`] (the default) allocates the variables
-//! of the updates the run is predicted to meet in the boundary order of [`crate::order`], so
-//! that the guards are built under a static order chosen for the destination; with
-//! [`VarOrder::FirstUse`] variables are allocated as the run meets them.
+//! Before a run with targets on a dynamic graph, [`VarOrder::Boundary`] (the default) allocates
+//! the variables of the updates the run is predicted to meet in the boundary order of
+//! [`crate::order`], so that the guards are built under a static order chosen for the
+//! destination; with [`VarOrder::FirstUse`], and in every run without targets, variables are
+//! allocated as the run meets them. Runs without targets (the connectivity runs and the egress
+//! selection of a BGP task, several destinations in one manager) were measured smaller under
+//! first use (design.md, section 7, "Variable order").
 
 use std::cmp::{Ordering, Reverse};
 use std::collections::BinaryHeap;
@@ -425,10 +428,12 @@ pub enum VarOrder {
     /// A variable is allocated when the run first meets its update, and goes on top of the
     /// order (the kernel puts the newest variable on top).
     FirstUse,
-    /// Before the run, the updates it can meet are predicted from the cost bounds and their
-    /// variables allocated in the boundary order of [`crate::order`], so that the destination's
-    /// updates end up on top. Updates the prediction misses are allocated on first use. Only
-    /// for graphs with a dynamic link and at least two predicted updates without a variable.
+    /// Before a run with targets, the updates it can meet are predicted from the cost bounds
+    /// and their variables allocated in the boundary order of [`crate::order`], so that the
+    /// destination's updates end up on top. Updates the prediction misses are allocated on
+    /// first use. Only for runs with at least one target on graphs with a dynamic link, and
+    /// at least two predicted updates without a variable; a run without targets allocates on
+    /// first use, as with `FirstUse` (measured smaller there: design.md, section 7).
     #[default]
     Boundary,
 }
@@ -759,7 +764,8 @@ fn plan_boundary_order(
 /// The updates a [`run`] towards `dest` with these targets and [`VarOrder::Boundary`] predicts
 /// and allocates before it starts, in allocation order (the last one ends up on top of the BDD
 /// order); updates that already have a variable in `ctx` are left out. The run skips the
-/// allocation when this has fewer than two updates. For tests and measurements.
+/// allocation when this has fewer than two updates, and always when `targets` is empty (the
+/// order is still computed here, for measurements). For tests and measurements.
 pub fn boundary_order<'a>(
     ctx: &Ctx,
     g: &Graph,
@@ -1123,7 +1129,8 @@ fn run_impl(
     assert!((dest as usize) < n, "destination outside the graph");
     out.clear(n, dest);
     compute_bounds(g, dest, targets, mask, scratch);
-    if opts.order == VarOrder::Boundary && g.is_dynamic() {
+    // Runs without targets allocate on first use (design.md, section 7, "Variable order").
+    if opts.order == VarOrder::Boundary && !targets.is_empty() && g.is_dynamic() {
         plan_boundary_order(ctx, g, dest, mask, scratch);
         if scratch.alloc.len() >= 2 {
             for &u in &scratch.alloc {
@@ -1376,6 +1383,72 @@ mod tests {
         assert!(dag.settled.iter().all(|s| s.is_true()));
         assert_eq!(dag.labels[0].cost, 0);
         assert_eq!(dag.labels[0].guard, Bdd::TRUE);
+    }
+
+    /// A ring of six nodes, each link changing weight with its own update, numbered so that
+    /// the boundary order differs from the order of first use: destination 0, update `i` on
+    /// link `{i, i + 1}`, the closing link `{5, 0}` with update 5.
+    fn ring() -> Graph {
+        use Presence::*;
+        let mut links = Vec::new();
+        for i in 0..6u32 {
+            let j = (i + 1) % 6;
+            let w = [(3, Before(i)), (1 + i % 2, After(i))];
+            links.push(link(i, j, &w));
+            links.push(link(j, i, &w));
+        }
+        Graph::new(6, links)
+    }
+
+    /// `(variable, update)` in allocation order after a run on `g` towards `dest`.
+    fn allocation(
+        g: &Graph,
+        dest: u32,
+        targets: &[u32],
+        order: VarOrder,
+    ) -> Vec<(cursor_bdd::Var, u32)> {
+        let mut ctx = Ctx::new(6);
+        let opts = IgpOptions {
+            order,
+            ..IgpOptions::default()
+        };
+        run(
+            &mut ctx,
+            g,
+            dest,
+            targets,
+            &opts,
+            &mut IgpScratch::new(),
+            &mut LabelDag::new(),
+        )
+        .unwrap();
+        ctx.vars.allocated().collect()
+    }
+
+    #[test]
+    fn boundary_order_only_with_targets() {
+        let g = ring();
+        let first = allocation(&g, 0, &[], VarOrder::FirstUse);
+        assert_eq!(first.len(), 6);
+        // Without targets the boundary order is not applied: first use under either option.
+        assert_eq!(allocation(&g, 0, &[], VarOrder::Boundary), first);
+        // The order it would have given differs, so the equality above is not a coincidence.
+        let mut scratch = IgpScratch::new();
+        let predicted = boundary_order(&Ctx::new(6), &g, 0, &[], &mut scratch).to_vec();
+        assert!(predicted.len() >= 2);
+        let first_updates: Vec<u32> = first.iter().map(|&(_, u)| u).collect();
+        assert_ne!(predicted[..], first_updates[..predicted.len()]);
+        // With a target the predicted updates are allocated first, in the boundary order.
+        for target in [2u32, 3] {
+            let predicted = boundary_order(&Ctx::new(6), &g, 0, &[target], &mut scratch).to_vec();
+            assert!(predicted.len() >= 2);
+            let boundary = allocation(&g, 0, &[target], VarOrder::Boundary);
+            let updates: Vec<u32> = boundary.iter().map(|&(_, u)| u).collect();
+            assert_eq!(updates[..predicted.len()], predicted[..], "target {target}");
+            let first = allocation(&g, 0, &[target], VarOrder::FirstUse);
+            let first: Vec<u32> = first.iter().map(|&(_, u)| u).collect();
+            assert_ne!(updates, first, "target {target}");
+        }
     }
 
     #[test]

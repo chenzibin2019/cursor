@@ -86,12 +86,18 @@ impl Manager {
     pub fn eval_uniform(&self, f: Bdd, value: bool) -> bool;   // every variable = value
     pub fn support(&self, f: Bdd) -> Vec<Var>;                 // ascending
     pub fn node_count(&self, f: Bdd) -> usize;
+    pub fn node_count_capped(&self, f: Bdd, cap: usize,
+                             scratch: &mut OrderScratch) -> usize;  // min(node_count, cap)
     pub fn isop(&mut self, f: Bdd, emit: impl FnMut(&[Lit])) -> Bdd;
+    pub fn isop_small(&self, f: Bdd, emit: impl FnMut(&[Lit]))
+        -> Option<(usize, usize)>;                            // (cubes, nodes); None above six variables
     pub fn isop_bounded(&mut self, f: Bdd, max_cubes: usize, max_nodes: usize,
                         emit: impl FnMut(&[Lit])) -> Result<usize, CoverStop>;
     pub fn isop_bounded_with(&mut self, f: Bdd, max_cubes: usize, max_nodes: usize, gc: CoverGc,
                              emit: impl FnMut(&[Lit])) -> Result<usize, CoverStop>;
     pub fn import(&mut self, src: &Manager, f: Bdd) -> Bdd;     // same variable numbering
+    pub fn import_with(&mut self, src: &Manager, f: Bdd,
+                       scratch: &mut OrderScratch) -> Bdd;      // import, buffers in scratch
     pub fn var_weights(&self, f: Bdd, scratch: &mut OrderScratch,
                        out: &mut Vec<(Var, f64)>) -> usize;     // weights of the support; nodes of f
     pub fn import_ordered(&mut self, src: &Manager, f: Bdd, var_map: &[Var], max_nodes: usize,
@@ -105,7 +111,8 @@ impl Manager {
 }
 pub enum CoverStop { TooManyCubes, TooManyNodes }
 pub struct CoverGc { pub min: usize, pub grow: usize }    // default: COVER_GC_MIN, COVER_GC_GROW
-pub struct OrderScratch;                                  // buffers of the two functions above
+pub struct OrderScratch;               // buffers of var_weights, import_ordered, import_with, node_count_capped
+pub const ISOP_SMALL_VARS: usize = 6;
 ```
 
 Requirements:
@@ -152,6 +159,27 @@ Requirements:
   them by index, which puts children first, and rebuilds each with the reduce-and-hash-cons
   step. No Boolean operation is needed because the order is the same, so an empty manager
   afterwards holds exactly the nodes of the function. Missing variables are allocated.
+  `import_with` does this with the node set, the sorted order and the positions of an
+  `OrderScratch` (the collection of `var_weights`) and allocates nothing once the scratch has
+  grown; `import` is `import_with` with a scratch of its own, for callers that import once.
+- **`isop_small`.** `isop` for a function of at most `ISOP_SMALL_VARS` = 6 variables, without
+  creating a node and with `&self`: it emits exactly the cubes of `isop(f)`, in the same order
+  with the same literal order, and returns the number of cubes and the nodes of `f` (terminal
+  included); `None`, having emitted nothing, for a function of more variables. The nodes of
+  `f` are collected depth-first into fixed-size arrays on the stack; the traversal stops at the
+  first node that carries a seventh distinct variable (and, as a guard, past 63 inner nodes,
+  more than a function of six variables can have), so on a large function the answer costs a
+  handful of node visits. The `j`-th smallest variable of the support is bit `j` of a minterm
+  index; a `u64` truth table per node is computed bottom-up in index order (children first;
+  the regular terminal is TRUE, a complemented edge negates the table), and the recursion of
+  `isop` runs on the tables: the variable of a call is the highest one on which `L` or `U`
+  depends, cofactors are masks (`0xAAAA…`, `0xCCCC…`, `0xF0F0…`, …) and shifts, and the three
+  calls come in the order of `isop`, so the cubes do too. A truth table is a representation of
+  the finished violation, not an evaluation of a configuration. No manager table is read or
+  written beyond the nodes of `f`, and nothing is allocated.
+- **`node_count_capped`.** `min(node_count(f), cap)`, by a depth-first walk that stops once
+  `cap` nodes are known, with a node set in the scratch that is emptied by clearing only the
+  slots it filled: time O(min(nodes, cap)), no allocation once the scratch has grown.
 - **Bounded cover extraction.** `isop_bounded(f, max_cubes, max_nodes, emit)` is `isop` for a
   manager that holds nothing else the caller needs (in practice: a reset manager into which `f`
   was imported). It emits exactly the cubes of `isop(f)`, in the same order with the same
@@ -227,7 +255,18 @@ Tests (a truth-table reference lives in the test code, not in the library):
   nearly every call, emits the cube sequence of `isop`; `TooManyCubes` exactly when the cover
   has more than `max_cubes` cubes, after emitting the first `max_cubes`; `TooManyNodes` for a
   function too large for `max_nodes` and on overflow; `import` preserves the function and its
-  node count.
+  node count. Every import of these tests runs through `import_with` (one scratch for all) as
+  well and gives the handle and the nodes of `import`; so do sequences of imports into managers
+  that hold earlier functions.
+- `isop_small`: cube for cube and literal for literal the sequence of `isop`, with the counts,
+  for every function of 0 to 4 variables, 20,000 random functions each of 5 and 6 variables and
+  their complements, parity, thresholds, all 729 cubes over six variables and their
+  complements, and supports scattered over 48 variables in a manager that holds other
+  functions; `None` and nothing emitted for parity of 7 to 40 variables, random functions of
+  seven scattered variables, a cube of seven literals and a function of hundreds of nodes; the
+  node count and the counters of the manager are unchanged by every call.
+- `node_count_capped`: equal to `min(node_count, cap)` for caps from 0 to above the size, with
+  the scratch shared with `var_weights` in between.
 - `var_weights`: on random functions of up to 10 variables (tables, expressions, monotone
   expressions and their complements), equal to the definition evaluated by brute force (the
   path of every assignment followed through the public cofactors, densities counted over the
@@ -613,12 +652,13 @@ impl Ctx {
     pub fn node_budget(&self) -> usize;                     // usize::MAX until set
     pub fn emit_clauses(&mut self, viol: Bdd, provenance: u32, limit: usize, db: &mut ClauseDb) -> Result<usize, CoverError>;
     pub fn set_cover_order(&mut self, order: CoverOrder);   // default Weight; kept by reset (section 8)
+    pub fn set_small_covers(&mut self, on: bool);           // default on; kept by reset
     pub fn last_cover(&self) -> CoverReport;                 // what the last emit_clauses did about the order
 }
 pub enum CoverError { TooManyCubes { cubes: usize, limit: usize }, TooManyNodes { limit: usize } }
 pub enum CoverOrder { Same, Weight }
-pub struct CoverReport { pub nodes: usize, pub rebuilt: bool, pub rebuilt_nodes: Option<usize>,
-                         pub used: bool, pub rebuild_time: Duration }
+pub struct CoverReport { pub nodes: usize, pub small: bool, pub rebuilt: bool,
+                         pub rebuilt_nodes: Option<usize>, pub used: bool, pub rebuild_time: Duration }
 pub struct Sym<V> { .. }     // SmallVec of (value, guard): values distinct, guards disjoint and never FALSE
 impl<V: Copy + Eq> Sym<V> {
     pub fn new() -> Self;  pub fn clear(&mut self);  pub fn is_empty(&self) -> bool;
@@ -633,10 +673,22 @@ pub fn sweep<K: Ord, V: Copy + Eq>(mgr: &mut Manager, cands: &mut [Cand<K, V>], 
 
 A variable is allocated by the first `lit` or `presence` call for its update and goes on top of
 the order (section 3). Whoever calls `lit` first therefore decides the order: without anything
-else it is the order of first use, the newest update on top. The IGP executor calls `lit` for
-the updates it predicts before it starts, in the boundary order of section 7, so that the order
+else it is the order of first use, the newest update on top. In a run with targets the IGP
+executor calls `lit` for the updates it predicts before it starts, in the boundary order of
+section 7, so that the order
 is static for the run; updates it meets without having predicted them are still allocated on
 first use, on top. Nothing in this module depends on the order; the clauses leave it sorted.
+
+`emit_clauses` first tries `Manager::isop_small` on the violation (unless `set_small_covers(false)`;
+`Options::small_covers`, `cursor synth --no-small-covers`), under either `CoverOrder`: a
+violation of at most six variables gets the cubes of `isop` in the run's order directly, the
+cubes past the cube limit are counted and dropped, a count over the limit is `TooManyCubes` with
+the same effects as on the other path (`stats.cubes` grows by `limit + 1`, nothing reaches the
+clause database), and the cover manager is not touched. `stats.small_covers` counts these
+violations and `CoverReport::small` marks them. On BGP inputs nearly every violation takes this
+path (generated `fm2msrr` on `ba:1000:3`: 99,397 violations of 3 to 9 nodes over 2 to 5
+variables), where an import into the cover manager and a bounded extraction there cost about
+1.4 and 1.3 microseconds per violation.
 
 Besides `mgr`, a context owns a second manager used only by `emit_clauses` (section 8). Its
 variables are numbered like those of `mgr`, so the cubes it emits translate through the same
@@ -775,7 +827,7 @@ properties and covers that read its guards). With first-use allocation (section 
 come in the order the run meets them, which on a large graph interleaves updates of distant parts
 of the network. `IgpOptions::order` selects between that order (`FirstUse`) and a static order
 computed before the run (`Boundary`, the default). Right after the cost bounds (`hi`, corridor)
-are known, and only if some link of the graph is dynamic:
+are known, and only if the run has at least one target and some link of the graph is dynamic:
 
 1. **Prediction.** `lo[y]` is the concrete distance from `y` to `d` with every link at its
    smallest weight, over the same graph (in `run_within`, links with an end outside the node set
@@ -819,6 +871,35 @@ covers, and with them the normalized rule lists, may differ, because a function 
 irredundant prime covers. Measured on generated `double-igp` inputs on `ba:100:3` with five
 flows, the peak of a task went from 46.1 to 6.1 million nodes (seed 0) and from 33.2 to 3.0
 million (seed 1).
+
+**Only runs with targets.** A run without targets (`targets = &[]`: in a BGP task, the runs on
+the connectivity graph and the runs of the egress selection, `reach` and `ensure_dag` in
+`bgp.rs`, where several destinations share one manager) allocates on first use under `Boundary`
+as well. The connectivity and IGP tasks of the pipeline always pass their sources as targets. Its
+guards serve every node of the graph, not the corridor of a few sources, and in a BGP task the
+runs towards different destinations share one manager, whose order the first run's boundary
+order would fix for all of them. Measured with the build before this rule, all with the default
+node budget, on generated inputs, `--igp-order boundary` against `first-use`:
+
+- Runs without targets, egress selection: `fm2msrr --shared-prefix` on `ba:60:2`, `ba:70:2`,
+  `ba:80:2`, `ba:90:2`, `ba:100:2`, `ba:80:3`, `ba:90:3`, `ba:100:3`, seeds 0 to 2, with the
+  property of the shared prefix replaced by "at least one path" so that the selection by IGP
+  cost is exact (6 to 10 runs per task). 22 of the 24 inputs finish under both orders (two
+  exceed the node budget under both). First use has the smaller peak in 16 of the 22; the peaks
+  sum to 40.8 million nodes with first use and 57.4 million with the boundary order; the largest
+  difference is `ba:80:3` seed 1 with 5.5 against 16.6 million nodes (1.4 s against 5.4 s).
+  With `--max-nodes 134217728`, `ba:100:3` seed 0 finishes in 24 s with first use (peak 83.0
+  million nodes) and exceeds that budget after 57 s with the boundary order.
+- Runs without targets, connectivity: `acquisition` on `ba:450:3` (45 runs): 1.62 million nodes
+  created with first use, 2.98 million with the boundary order.
+- Runs with targets: `fm2msrr --primary-prefix --no-skip-covered` on `ba:450:3` (one targeted
+  run): 3.9 s and a peak of 5.6 million nodes with the boundary order, 10.0 s and 8.3 million
+  with first use.
+
+So the boundary order is applied where it was measured to pay off, the runs with targets (the
+label DAGs of IGP tasks and of BGP properties), and `FirstUse` and `Boundary` give the same
+guards, node for node, in every run without targets. `boundary_order()` still computes the
+prediction of a run without targets, for measurements.
 
 The run is not the only place where nodes are created: the dynamic programs of section 8 and the
 conjunctions with route guards follow it (cover extraction runs in a separate manager). The
@@ -977,8 +1058,11 @@ Every property instance yields one violation BDD `viol`. Then:
 2. `isop(viol)`; each cube becomes one clause (through `Ctx::cube_to_clause`) with the property
    instance's index as provenance. More cubes than `Options::max_cubes_per_property` is an error.
 
-The cover is extracted in the context's cover manager, not in the task's manager:
-`Ctx::emit_clauses` resets it to its initial state (`reset_to_new`), imports `viol` and runs
+A violation of at most six variables gets its cover on truth tables (`Manager::isop_small`,
+section 6), the cubes of `isop` in the task's manager, without any manager. Every other cover
+is extracted in the context's cover manager, not in the task's manager:
+`Ctx::emit_clauses` resets it to its initial state (`reset_to_new`), imports `viol`
+(`import_with`, with the context's scratch buffers) and runs
 `isop_bounded` with the cube limit and the node budget. In the run's order (always with
 `CoverOrder::Same`, and for most violations with `Weight`, below) the cubes are exactly those
 of `isop` in the task's manager. The extraction stops at the first cube over
@@ -1012,8 +1096,12 @@ size of the function in the new order or the time of the extraction there.
 **The decision rule** (`CoverOrder::Weight`, the default; `Ctx::set_cover_order`,
 `Options::cover_order`), in `Ctx::emit_clauses`:
 
+0. A violation of at most six variables takes the truth-table path of section 6 and none of
+   the steps below.
 1. A violation of fewer than `COVER_REORDER_MIN_NODES` = 1,024 nodes is extracted in the run's
-   order. Their extraction takes milliseconds in any order.
+   order. Their extraction takes milliseconds in any order. The size is decided by
+   `node_count_capped` with the threshold as the cap, so the weights are computed only for
+   violations at or above it.
 2. Otherwise the weights are computed and the support ordered ascending by
    `(weight, position in the run's order)` from the bottom (`f64::total_cmp`): the heaviest
    variable on top, equal weights in their relative order. If that is the run's order, the
@@ -1267,9 +1355,10 @@ pub struct Options { pub threads: usize /* 0 = all cores */, pub ecmp: bool,
                      pub egress_waypoints: bool /* default false; section 9, "Egress reading" */,
                      pub fallback: bool /* default true; only synthesize reads it */,
                      pub max_conflicts: u64 /* default 1,000,000; 0 = no limit */,
-                     pub igp_order: igp::VarOrder /* default Boundary; every IGP run, section 7 */,
+                     pub igp_order: igp::VarOrder /* default Boundary; IGP runs with targets, section 7 */,
                      pub igp_refine: bool /* default true; runs of IGP tasks, section 7 */,
-                     pub cover_order: CoverOrder /* default Weight; every cover, section 8 */ }
+                     pub cover_order: CoverOrder /* default Weight; every cover, section 8 */,
+                     pub small_covers: bool /* default true; covers on truth tables, section 6 */ }
 pub enum Corner { Initial, Target }
 pub struct UnsafeInstance { pub instance: usize, pub corner: Corner }
 pub struct Analysis { pub clauses: ClauseDb,                 // raw: instance order, provenance = index into net.properties
@@ -1333,7 +1422,8 @@ and after normalization, levels, and for BGP: classes, collapsed classes, RMG no
 nodes visited, pushes, candidates, sweeps, cost tiers, IGP runs and how many of them were run
 towards property sources; `igp_rounds`, the runs of the executor made by IGP tasks, rounds of the
 refinement included; `cover_rebuilds` and `cover_rebuilds_used`, the violations rebuilt in the
-weight order for their cover and those whose cover was extracted there (section 8); for the lazy pipeline below: deferred and covered instances, relaxed
+weight order for their cover and those whose cover was extracted there (section 8);
+`small_covers`, the violations whose cover was computed on truth tables (section 6); for the lazy pipeline below: deferred and covered instances, relaxed
 cubes, second-round tasks; instances read by egress; collections made to stay within the budget)
 plus wall time per phase. `time_levels` is the level-based attempt (also when it finds a cycle),
 `time_synth` everything after merging, the fallback included. `Stats::fallback` is `Some` iff the
@@ -1578,7 +1668,8 @@ cursor gen <scenario> --topology <spec> [--seed N] [--weight-max W] [--egresses 
 cursor synth <FILE | -> [--threads N] [--no-ecmp] [--max-cubes N] [--max-nodes N]
                         [--no-skip-covered] [--egress-waypoints]
                         [--no-fallback] [--max-conflicts N] [--igp-order first-use|boundary]
-                        [--no-igp-refine] [--cover-order same|weight] [--smt2 FILE]
+                        [--no-igp-refine] [--cover-order same|weight] [--no-small-covers]
+                        [--smt2 FILE]
                         [--stats] [--rules] [--summary] [-o FILE]
 ```
 
@@ -1627,8 +1718,9 @@ fails. `scripts/sweep.sh` and `scripts/scale.sh` read the first seven fields int
 whenever the rules were derived, whatever the ordering then gives, and not when an end
 configuration is unsafe. An I/O error on it is a failure with exit code 1.
 
-`--igp-order` selects the variable order of every IGP run (`Options::igp_order`, section 7,
-"Variable order"): `boundary` (the default) or `first-use`. The rules describe the same functions
+`--igp-order` selects the variable order of the IGP runs (`Options::igp_order`, section 7,
+"Variable order"): `boundary` (the default) or `first-use`. `boundary` applies to the runs with
+targets only; a run without targets allocates on first use under either value. The rules describe the same functions
 either way; their number after normalization can differ. `--no-igp-refine` turns
 `Options::igp_refine` off (section 7, "Refinement of the update set"): every run of an IGP task
 then has a variable for every update of its corridor. Again the functions are the same and the
@@ -1636,7 +1728,10 @@ covers can differ; `stats.igp_rounds` counts the runs made. `--cover-order` sele
 variable order of cover extraction (`Options::cover_order`, section 8, "Variable order of the
 extraction"): `weight` (the default) or `same`, the order of the task's run. The rules describe
 the same functions either way; `stats.cover_rebuilds` and `stats.cover_rebuilds_used` count the
-violations rebuilt and those extracted in the weight order.
+violations rebuilt and those extracted in the weight order. `--no-small-covers` turns
+`Options::small_covers` off: the cover of a violation of at most six variables is then
+extracted in the cover manager too, with the same cubes (section 6); `stats.small_covers`
+counts the violations whose cover was computed on truth tables.
 
 `--max-cubes` and `--max-nodes` are the two budgets of section 10 (`max_cubes_per_property`,
 `max_bdd_nodes`); a run that exceeds one says which option raises it. `--no-skip-covered` turns
@@ -1758,7 +1853,11 @@ Test-only. Contains the one place where configuration states are enumerated.
   instance, the same violation, compared as BDD handles after rebuilding each instance's
   clauses as an OR of cubes in one fresh manager; `synthesize` succeeds or fails the same way and
   each order found passes `check_sequence` and the concrete walk; and the updates predicted for a
-  run contain every update a first-use run meets (equal on all 54 runs of the test).
+  run contain every update a first-use run meets (equal on all 54 runs of the test). A unit
+  test of `igp` on a ring of six nodes with one update per link: a run without targets under
+  `Boundary` allocates its variables exactly as under `FirstUse` (the prediction it skips
+  differs), and a run with a target still allocates the predicted updates first, in the
+  boundary order.
   `examples/igp_profile.rs` (run by hand) prints, per destination and per instance, the run's,
   the property's and the cover's time and node counts under either order.
 - **Refinement of the update set** (`cursor-core` unit tests of `igp`, and `tests/refine.rs`).
@@ -1797,6 +1896,11 @@ Test-only. Contains the one place where configuration states are enumerated.
   of `tests/fallback.rs` changed with the weight order: `double-igp ba:50:2` with 20 flows,
   seed 3, and `halve-igp ba:50:2` with 20 flows, seed 3, from 4,010 to 4,013; `double-igp
   ba:50:2` with 50 flows, seed 0, from 40,401 to 40,403, and seed 2 from 2,541 to 2,569.
+  A unit test of `sym` (`emit_clauses_small_covers`) compares, under both orders of the
+  extraction, the clauses of 400 functions of 1 to 9 updates with and without small covers
+  (identical), checks that exactly the violations of at most six variables take the
+  truth-table path, with their node count and without touching the cover manager, and that a
+  cube limit one below the cover is the cube error with the same count.
 - **Concrete walk of larger orders** (`examples/walk.rs`, run by hand, not by the test suite):
   generates a scenario instance, runs `synthesize`, then builds each of the `n + 1`
   configurations along the returned sequence concretely and checks every property instance in
