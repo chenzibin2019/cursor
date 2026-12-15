@@ -3,7 +3,10 @@
 use std::path::PathBuf;
 
 use clap::Args;
-use cursor_scenarios::{generate, layout, topology, Params, Scenario};
+use cursor_scenarios::{
+    generate, generate_clos, layout, topology, ClosLayout, ClosParams, ClosShape, Params, Scenario,
+    CLOS_REFRESH,
+};
 
 use crate::{io, Failure};
 
@@ -21,6 +24,9 @@ Scenarios (BGP ones ask for reachability from every router to every egress prefi
   fm2mcrr-rehome  as fm2mcrr, and the eBGP session of every egress router moves to a
                router of its cluster: brought up there (up-<new>-<old>), shut down at the
                old one (down-<old>-<new>); not with --shared-prefix or --primary-prefix
+  clos-refresh hardware refresh of a Clos fabric (--topology clos:...): old spines and fabric
+               switches are replaced by new ones, one cable move per update, while every
+               pair of racks keeps --min-paths equal-cost paths (racks in one pod: planes - 1)
 
 Topologies (--topology):
   abilene         the 11-router, 14-link Abilene backbone
@@ -29,6 +35,10 @@ Topologies (--topology):
   ba:<n>:<m>      Barabasi-Albert: a clique on m + 1 routers, then each new router attaches
                   to m existing ones chosen by degree; n routers in total; uses --seed
   gml:<path>      a Topology Zoo GML file (largest connected component)
+  clos:<pods>[:<planes>:<spines>:<tors>]
+                  only for clos-refresh: a Clos fabric with <pods> pods, each with <tors> ToRs
+                  and one fabric switch per plane, and <planes> spine planes of <spines> spines
+                  (defaults 4, 4, 4)
 
 The instance goes to standard output (or -o FILE); a one-line summary goes to standard error.
 Exit codes: 0 success, 1 failure (unknown scenario or topology, invalid parameter, unwritable
@@ -39,9 +49,10 @@ output), 2 usage error.";
 #[command(after_help = SCENARIOS)]
 pub struct GenArgs {
     /// Scenario: fm2scrr, scrr2fm, fm2mcrr, mcrr2fm, fm2msrr, double-igp, halve-igp,
-    /// acquisition, split or fm2mcrr-rehome (described below).
+    /// acquisition, split, fm2mcrr-rehome or clos-refresh (described below).
     pub scenario: String,
-    /// Topology spec: abilene, ring:<n>, grid:<w>x<h>, ba:<n>:<m> or gml:<path>.
+    /// Topology spec: abilene, ring:<n>, grid:<w>x<h>, ba:<n>:<m>, gml:<path>; clos:<pods>[...]
+    /// for clos-refresh.
     #[arg(long, value_name = "SPEC")]
     pub topology: String,
     /// Seed of every random choice (link weights, egress routers, waypoint flows, ba topology).
@@ -74,6 +85,24 @@ pub struct GenArgs {
     /// Weight changes are two directed updates per link instead of one.
     #[arg(long)]
     pub directed_updates: bool,
+    /// clos-refresh: planes 0..K have spines replaced (default planes / 2).
+    #[arg(long, value_name = "K")]
+    pub spine_planes: Option<usize>,
+    /// clos-refresh: spines replaced in each of those planes (default 1).
+    #[arg(long, value_name = "R")]
+    pub spine_swaps: Option<usize>,
+    /// clos-refresh: every M-th pod has a fabric switch replaced, in a plane without spine
+    /// replacements; 0 for none (default 4).
+    #[arg(long, value_name = "M")]
+    pub fabric_every: Option<usize>,
+    /// clos-refresh: equal-cost paths that every pair of racks in different pods keeps
+    /// (default planes * spines - ceil(spines / 2)).
+    #[arg(long, value_name = "K")]
+    pub min_paths: Option<usize>,
+    /// clos-refresh: switches have spare ports, so every cable move becomes two updates (add
+    /// the new link, remove the old one).
+    #[arg(long)]
+    pub free_ports: bool,
     /// Indented JSON instead of compact.
     #[arg(long)]
     pub pretty: bool,
@@ -97,8 +126,125 @@ fn list(names: &[&str]) -> String {
     format!(" ({s})")
 }
 
+/// The flags of the nine paper scenarios that are set, by their command-line names.
+fn paper_flags_set(args: &GenArgs) -> Vec<&'static str> {
+    let d = Params::default();
+    let mut set = Vec::new();
+    if args.weight_max != d.weight_max {
+        set.push("--weight-max");
+    }
+    if args.egresses.is_some() {
+        set.push("--egresses");
+    }
+    if args.clusters.is_some() {
+        set.push("--clusters");
+    }
+    if args.flows != d.flows {
+        set.push("--flows");
+    }
+    for (on, name) in [
+        (args.shared_prefix, "--shared-prefix"),
+        (args.primary_prefix, "--primary-prefix"),
+        (args.waypoints_only, "--waypoints-only"),
+        (args.directed_updates, "--directed-updates"),
+    ] {
+        if on {
+            set.push(name);
+        }
+    }
+    set
+}
+
+/// The flags of clos-refresh that are set.
+fn clos_flags_set(args: &GenArgs) -> Vec<&'static str> {
+    let mut set = Vec::new();
+    for (on, name) in [
+        (args.spine_planes.is_some(), "--spine-planes"),
+        (args.spine_swaps.is_some(), "--spine-swaps"),
+        (args.fabric_every.is_some(), "--fabric-every"),
+        (args.min_paths.is_some(), "--min-paths"),
+        (args.free_ports, "--free-ports"),
+    ] {
+        if on {
+            set.push(name);
+        }
+    }
+    set
+}
+
+/// Runs `cursor gen clos-refresh`.
+fn run_clos(args: &GenArgs) -> Result<(), Failure> {
+    let unused = paper_flags_set(args);
+    if !unused.is_empty() {
+        return Err(Failure::other(format!(
+            "{} {} not apply to {CLOS_REFRESH}",
+            unused.join(", "),
+            if unused.len() == 1 { "does" } else { "do" }
+        )));
+    }
+    let shape = ClosShape::parse(&args.topology).map_err(|e| Failure::other(e.to_string()))?;
+    let mut params = ClosParams::new(shape);
+    if let Some(k) = args.spine_planes {
+        params.spine_planes = k;
+    }
+    if let Some(r) = args.spine_swaps {
+        params.spine_swaps = r;
+    }
+    if let Some(m) = args.fabric_every {
+        params.fabric_every = m;
+    }
+    if let Some(k) = args.min_paths {
+        params.min_paths = k;
+    }
+    params.free_ports = args.free_ports;
+    let spec = generate_clos(&params).map_err(|e| Failure::other(e.to_string()))?;
+    let lay = ClosLayout::new(&params);
+    let mut json = if args.pretty {
+        spec.to_json_pretty()
+    } else {
+        spec.to_json()
+    };
+    json.push('\n');
+    io::write_output(args.output.as_deref(), json.as_bytes())?;
+    eprintln!(
+        "{CLOS_REFRESH} on {shape}: {} routers, {} links, {} updates, {} property entries, \
+         {} spines replaced (planes 0..{}), {} fabric switches replaced, at least {} of {} \
+         paths between pods{}",
+        spec.routers.len(),
+        spec.links.len(),
+        spec.updates.len(),
+        spec.properties.len(),
+        lay.spine_swaps(),
+        lay.spine_planes,
+        lay.fabric_swaps.len(),
+        params.min_paths,
+        shape.inter_pod_paths(),
+        if params.free_ports {
+            ", free ports"
+        } else {
+            ""
+        },
+    );
+    Ok(())
+}
+
 /// Runs `cursor gen`.
 pub fn run(args: &GenArgs) -> Result<(), Failure> {
+    if args.scenario == CLOS_REFRESH {
+        return run_clos(args);
+    }
+    let unused = clos_flags_set(args);
+    if !unused.is_empty() {
+        return Err(Failure::other(format!(
+            "{} only {} to {CLOS_REFRESH}",
+            unused.join(", "),
+            if unused.len() == 1 {
+                "applies"
+            } else {
+                "apply"
+            }
+        )));
+    }
     let scenario: Scenario = args
         .scenario
         .parse()

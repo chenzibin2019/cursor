@@ -36,7 +36,7 @@ Order Rules".
 | `cursor-model` | JSON spec, lowered IR with guarded facts, validation (section 4) | serde, serde_json, smallvec, rustc-hash |
 | `cursor-rules` | clause database, A-B rules, stringent rules, levels, sequence check (section 5) | nothing |
 | `cursor-core` | `sym`, `igp`, `fwd`, `bgp`, `pipeline` (sections 6 to 10) | bdd, model, rules, smallvec, rustc-hash, rayon, serde |
-| `cursor-scenarios` | PRNG, topologies, the nine scenario generators and `fm2mcrr-rehome` (section 11) | model, serde_json |
+| `cursor-scenarios` | PRNG, topologies, the nine scenario generators, `fm2mcrr-rehome` and the Clos refresh (section 11) | model, serde_json |
 | `cursor-cli` | `cursor gen`, `cursor synth` (section 12) | core, model, scenarios, clap, serde, serde_json, mimalloc (default feature) |
 | `cursor-testkit` | test-only references and brute force (section 13) | bdd, model, rules, core |
 
@@ -1700,6 +1700,74 @@ takes eBGP off the reflector. `shared_prefix` and `primary_prefix` are rejected 
 
 The paper does not pin these details down; `acquisition` and `split` in particular are this
 project's reading. Every choice is a parameter.
+
+### The Clos refresh (`clos-refresh`)
+
+Not one of the paper's scenarios: a data-center change added to this repository, in its own
+module (`clos.rs`, `generate_clos`, `ClosParams`, `ClosLayout`), outside `Scenario::ALL` because
+it builds its own fabric instead of taking a `Topology`.
+
+**Fabric**, from `clos:<pods>[:<planes>:<spines>:<tors>]` (defaults 4, 4, 4): `planes` spine
+planes of `spines` spines each (`s<p>.<j>`); `pods` pods, each with `tors` ToRs (`t<q>.<i>`) and one
+fabric switch per plane (`f<q>.<p>`). Every ToR is linked to every fabric switch of its pod, and
+`f<q>.<p>` to every spine of plane `p`. All links have weight 1, so ECMP spreads traffic between
+two ToRs over `planes * spines` shortest paths (4 hops) when they are in different pods and over
+`planes` (2 hops) inside a pod.
+
+**Refresh.** New switches replace old ones at two tiers. A new switch is in the instance from
+the start without links; an old one ends without links.
+
+- Spines: in planes `0..spine_planes` (default `planes / 2`), spines `0..spine_swaps` (default
+  1; at most `spines - 1`) are replaced by `ns<p>.<j>`.
+- Fabric switches: pods `0, fabric_every, 2 fabric_every, ...` (default every 4th pod; 0 for
+  none) replace one fabric switch by `nf<q>.<p>`, in plane `spine_planes + k mod (planes -
+  spine_planes)` for the `k`-th such pod: only planes without spine replacements, rotating.
+
+Every port of the switches that stay is in use, so a new switch is cabled by moving the cables of
+the switch it replaces, one at a time. One update per cable, removing the old link and adding the
+new one on the same port of the switch that keeps it:
+
+| Update | Moves | Count |
+|---|---|---|
+| `up-f<q>.<p>-ns<p>.<j>` | uplink of `f<q>.<p>` from `s<p>.<j>` to `ns<p>.<j>` | `spine_planes * spine_swaps * pods` |
+| `dn-s<p>.<j>-nf<q>.<p>` | downlink of `s<p>.<j>` to pod `q` from `f<q>.<p>` to `nf<q>.<p>` | `spines` per swapped fabric switch |
+| `tor-t<q>.<i>-nf<q>.<p>` | plane-`p` uplink of `t<q>.<i>` from `f<q>.<p>` to `nf<q>.<p>` | `tors` per swapped fabric switch |
+
+Order in the file: `up-` by plane, spine, pod; then per swapped fabric switch its `dn-` (by
+spine), then its `tor-` (by ToR). With `free_ports` (switches with spare ports) every move is
+two updates instead, `add-<keeper>-<new>` and `rm-<keeper>-<old>`.
+
+**Properties**: `multipath` for every pair of ToRs: at least `min_paths` paths (default `planes *
+spines - ceil(spines / 2)`, 14 of 16) between pods, `planes - 1` (3 of 4) inside a pod.
+
+What a move does to the path counts (all paths are 4-hop up-down paths, because every plane
+keeps an old spine and every pod keeps its other fabric switches):
+
+- `up-` in pod `q` for spine position `(p, j)`: racks of `q` and of a pod that has not made the
+  same move share no spine at that position: one path less for every rack pair between the two
+  pods. Two pods lose one path per position on which they differ.
+- A fabric swap with `m` of its `spines` spine-side cables moved: a ToR still on the old switch
+  has `spines - m` paths through that plane, a ToR on the new one `m`. A ToR on the new switch
+  and one on the old switch of the same pod share `planes - 1` fabric switches.
+
+Feasibility of the defaults: a swap done "half-and-half" (`ceil(spines / 2)` spine-side cables,
+then every ToR, then the rest) never costs a rack pair more than `ceil(spines / 2)` paths, which
+is the default slack, if no other change is under way for that pair; swaps one at a time, each
+while no spine position is half moved, then the spine moves, are therefore safe. The tests check
+the verdict against the exhaustive search on tiny fabrics and walk the returned orders
+concretely.
+
+The stringent rules of a fabric swap are cyclic: a rack on the old switch gives the rule "the
+ToR's move before the last of any `ceil(spines / 2) + 1` spine-side moves", a rack on the new
+one "some of any such set of spine-side moves before the ToR's move", and the stringent forms
+put the ToR's move before and after the same spine-side moves. Every instance with a fabric swap
+therefore goes to the exact search on the A-B rules (section 5).
+
+Fabric swaps are kept out of planes with spine replacements on purpose. In such a plane the
+cable between an old fabric switch and a retired spine becomes one between two new switches, and
+a pod in the middle of its swap must agree with every other pod on which of the two spines it
+uses. With the default slack, a hand-built variant of that layout had a safe order with two
+swapped pods in the plane and none with three (the exact search proved it).
 
 ## 12. `cursor-cli`
 

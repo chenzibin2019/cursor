@@ -23,7 +23,7 @@ pub enum GenError {
     /// A [`crate::Topology`] that violates its invariants (connected, simple, sorted, at least
     /// three uniquely named routers).
     InvalidTopology(String),
-    /// A scenario name not in [`crate::Scenario::ALL`].
+    /// A scenario name not in [`crate::Scenario::ALL`] and not [`crate::CLOS_REFRESH`].
     UnknownScenario(String),
     /// A parameter outside its allowed range, or one that the scenario does not use.
     InvalidParam {
@@ -52,7 +52,8 @@ impl fmt::Display for GenError {
             GenError::Gml { path, reason } => write!(f, "GML file {path:?}: {reason}"),
             GenError::InvalidTopology(m) => write!(f, "invalid topology: {m}"),
             GenError::UnknownScenario(s) => {
-                let names: Vec<&str> = crate::Scenario::ALL.iter().map(|s| s.name()).collect();
+                let mut names: Vec<&str> = crate::Scenario::ALL.iter().map(|s| s.name()).collect();
+                names.push(crate::clos::CLOS_REFRESH);
                 write!(
                     f,
                     "unknown scenario {s:?} (expected one of {})",

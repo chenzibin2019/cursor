@@ -25,7 +25,8 @@ reachability of every prefix is preserved):
 | 1,000 | 500,234 | 121 ms | 551 ms |
 
 [Results](#results) has the tables for the other scenarios (among them `fm2mcrr-rehome`, which moves
-eBGP sessions during the same iBGP migration) and for the fallback, and
+eBGP sessions during the same iBGP migration), for the fallback and for a data-center change (a
+hardware refresh of a Clos fabric under an ECMP redundancy requirement), and
 [Limits](#limits) says where the tool stops: IGP weight changes are the hard case, and a waypoint
 flow whose rules number in the hundreds of thousands is where it ends.
 
@@ -615,6 +616,123 @@ to the solver, at most 316 for one input; the solver needed 1,179 conflicts in t
 in total on the plain formulas and at most 11.3 s on one, and agrees with the fallback on every
 one of the 363 inputs.
 
+### A data-center change: hardware refresh of a Clos fabric (`clos-refresh`)
+
+Not one of the paper's scenarios; added to this repository as a realistic data-center change.
+`cursor gen clos-refresh --topology clos:<pods>` builds it (docs/design.md, section 11, "The Clos
+refresh").
+
+**The fabric.** A three-tier Clos with 4 spine planes of 4 spines each. Every pod has 4 ToRs and
+4 fabric switches, one per plane; every ToR is linked to the 4 fabric switches of its pod, and
+the fabric switch of plane `p` to the 4 spines of plane `p`. All links have the same IGP weight,
+so ECMP spreads the traffic between two racks over every shortest path: 16 paths between racks in
+different pods (one per spine), 4 inside a pod (one per fabric switch). The size is the number of
+pods; the spines have one port per pod.
+
+**The change.** Old switches are replaced by new ones at two tiers and at different places:
+
+- in planes 0 and 1 the first spine is retired and replaced by a new spine;
+- in every fourth pod (0, 4, 8, ...) one fabric switch is retired and replaced, in plane 2 or 3
+  (alternating from pod to pod).
+
+Every port of the switches that stay is in use, so a new switch can only be cabled by moving the
+cables of the switch it replaces, one at a time. Each update moves one cable: it removes the link
+to the old switch and adds the link to the new one on the same port. A spine replacement is one
+`up-` move per pod (the fabric switch's uplink); a fabric switch replacement is 4 `dn-` moves (the
+spines' downlinks) and 4 `tor-` moves (the racks' uplinks). New switches start without links and
+old ones end without links, ready to be pulled.
+
+**The requirement.** Every pair of racks in different pods keeps at least 14 of its 16 ECMP paths
+at every step, and every pair in the same pod 3 of its 4: no more than half a plane of capacity
+between any two racks may be in maintenance at once (`--min-paths` changes the 14).
+
+**Why the order matters.** A cable move costs paths in two ways:
+
+- After pod A has moved its uplink to a new spine, its racks share no spine at that position with
+  the racks of a pod B that has not: every rack pair between A and B loses one path until B moves
+  too.
+- While a fabric switch is being replaced, a rack still on the old switch reaches the spines whose
+  cables are still on the old switch, and a rack on the new switch those already moved. With `m`
+  of the 4 spine-side cables moved, the first kind of rack keeps `4 - m` of its 4 paths in that
+  plane and the second `m`. The only way through is "half and half": two spine-side cables, then
+  every rack, then the other two. Each rack then loses 2 paths at most, the whole slack.
+
+Orders an operator might write down, walked concretely on 64 pods (`walk --order`, every
+configuration rebuilt and every rack pair counted):
+
+| Order | First unsafe configuration |
+|---|---|
+| As the generator lists the updates: spine moves, then per fabric switch its spine-side cables before its racks | after 131 updates: the third spine-side cable of pod 0 leaves its racks on the old switch with 1 path in plane 2, 13 in total |
+| Racks first ("re-home the racks, then move the spine side") | after 129 updates: the first rack on the new switch has no path through it, 12 in total |
+| Pod by pod, each pod's fabric switch done half and half | after 3 updates: pod 0 is ahead of every other pod on both new spines (2 paths lost), and its first spine-side cable costs a third |
+| The two tiers in parallel (two crews) | after 3 updates, 13 paths |
+| Every fabric switch at the same time, each half and half (one crew per pod) | after 17 updates: racks of pods 0 and 4 lose 2 and 1 paths, 13 in total |
+| Fabric switches one at a time, half and half, then the spines | safe |
+
+Of 2,000 random orders, all 2,000 break a rule, on 16 pods and on 64 (the rules are exact, so
+each of them passes through an unsafe configuration). The safe orders interleave the two tiers:
+a fabric switch may only be half done while every other pod agrees with its pod on both spine
+positions, so the spine moves have to happen in complete waves between fabric swaps, and fabric
+swaps one at a time. The fabric tier needs its half-and-half order even alone; the spine tier
+alone is safe in any order (below), but the two interfere: each fits in the slack, both together
+do not.
+
+The stringent rules of a fabric swap are cyclic: for a rack on the old switch "its move before
+the last of three spine-side moves", for a rack on the new switch "one of three spine-side moves
+before its move", and the stringent forms put the rack's move both before and after the same
+spine-side moves. The level-based synthesis therefore finds no order for any of these instances
+(`--no-fallback` stops with exit code 4, on 64 pods after 0.9 s), and every order below is found by
+the exact search on the A-B rules, by its solver step.
+
+| Pods | Switches (of which new) | Links | Updates | Rack pairs | Rules | Engine | Whole run | Peak memory |
+|---|---|---|---|---|---|---|---|---|
+| 8 | 84 (4) | 256 | 32 | 496 | 952 | 13 ms | 19 ms | 48 MB |
+| 16 | 150 (6) | 512 | 64 | 2,016 | 5,216 | 41 ms | 49 ms | 72 MB |
+| 32 | 282 (10) | 1,024 | 128 | 8,128 | 23,680 | 200 ms | 208 ms | 142 MB |
+| 48 | 414 (14) | 1,536 | 192 | 18,336 | 55,392 | 579 ms | 592 ms | 198 MB |
+| 64 | 546 (18) | 2,048 | 256 | 32,640 | 100,352 | 1.08 s | 1.10 s | 260 MB |
+| 96 | 810 (26) | 3,072 | 384 | 73,536 | 230,016 | 3.65 s | 3.69 s | 427 MB |
+| 128 | 1,074 (34) | 4,096 | 512 | 130,816 | 412,672 | 6.62 s | 6.67 s | 685 MB |
+| 192 | 1,602 (50) | 6,144 | 768 | 294,528 | 936,960 | 25.5 s | 25.6 s | 1.53 GB |
+| 256 | 2,130 (66) | 8,192 | 1,024 | 523,776 | 1,673,216 | 60.0 s | 60.1 s | 2.01 GB |
+
+Best of three runs, 4 threads. Rack pairs are the property instances, one per pair of ToRs. At 256
+pods the engine spends 34.9 s on the symbolic execution and the covers (20.8 million cubes before
+deduplication: the rack pairs of two pods without a fabric swap give the same rules), 4.4 s
+normalizing and 20.1 s in the exact search. The returned orders were walked concretely on 64, 128
+and 256 pods without a violation (Tests).
+
+With two spines replaced in each of planes 0 and 1 (`--spine-swaps 2`), the spine tier alone is no
+longer safe in any order (a pod may be at most two spine positions ahead of another), and the
+rules grow by about a factor of three:
+
+| Pods | Updates | Rules | Engine | Whole run | Peak memory |
+|---|---|---|---|---|---|
+| 8 | 48 | 4,008 | 26 ms | 31 ms | 50 MB |
+| 16 | 96 | 18,464 | 99 ms | 106 ms | 110 MB |
+| 32 | 192 | 78,720 | 487 ms | 497 ms | 260 MB |
+| 48 | 288 | 180,768 | 1.31 s | 1.32 s | 422 MB |
+| 64 | 384 | 324,608 | 2.51 s | 2.53 s | 628 MB |
+| 96 | 576 | 737,664 | 7.44 s | 7.47 s | 1.24 GB |
+| 128 | 768 | 1,317,888 | 17.2 s | 17.3 s | 2.11 GB |
+| 192 | 1,152 | 2,979,840 | 63.3 s | 63.4 s | 4.49 GB |
+
+The row of 192 pods is a single run. Each tier alone, on 64 pods: the default spine replacements
+give no rule at all (two pods differ in at most two spine positions, which the slack absorbs); two
+spines per plane give 64,512 rules, which the greedy step of the exact search settles (engine
+0.75 s); the fabric swaps alone give 37,376 rules and need its solver (engine 0.60 s).
+
+What the scenario leaves out, by choice: fabric swaps only in planes without spine replacements.
+In a plane with both, the cable between an old fabric switch and the retired spine becomes one
+between two new switches, and a pod in the middle of its fabric swap must agree with every other
+pod on which of the two spines it uses. With the default requirement a hand-built instance of that
+layout on 16 pods had a safe order with two swapped pods in the plane, and none with three: the
+exact search proved it in 0.8 s. With spare ports (`--free-ports`, every move split into adding the
+new link and removing the old one) the stringent rules are acyclic and the level-based synthesis
+gives two levels (every addition, then every removal), but a rack pair with both cables of a move
+counts extra paths, and the covers grow too fast: 1.58 million rules and 13 s at 8 pods with
+`--max-cubes` raised; at 16 pods a violation exceeds the default limit of 100,000 cubes.
+
 ### What the main techniques bought
 
 Each row compares the tool with one technique missing: switched off where there is a switch,
@@ -801,7 +919,8 @@ intermediate configuration.
 
 ## Scenarios and topologies
 
-`cursor gen` builds the nine scenarios of the paper's evaluation, and one that adds eBGP changes:
+`cursor gen` builds the nine scenarios of the paper's evaluation, one that adds eBGP changes, and
+one data-center change of this repository (`clos-refresh`, Results):
 
 | Name | From | To |
 |---|---|---|
@@ -811,10 +930,13 @@ intermediate configuration.
 | `double-igp` / `halve-igp` | IGP weights | all doubled / all halved; waypoint properties |
 | `acquisition` / `split` | two networks | merged into one cluster (and back) |
 | `fm2mcrr-rehome` | full iBGP mesh; eBGP sessions at the egress routers | several clusters, and every egress router's eBGP session moved to a router of its cluster (Results, "iBGP and eBGP changes together") |
+| `clos-refresh` | a three-tier Clos fabric (`--topology clos:<pods>`) | new spines and fabric switches in place of old ones, one cable move per update; ECMP path counts between racks |
 
 Topologies: `abilene` (built in), `ring:<n>`, `grid:<w>x<h>`, `ba:<n>:<m>` (Barabasi-Albert, a
 power-law degree distribution as in the paper's synthesized networks) and `gml:<path>` for a
-Topology Zoo file. Topology Zoo files are not bundled.
+Topology Zoo file. Topology Zoo files are not bundled. `clos-refresh` takes
+`clos:<pods>[:<planes>:<spines>:<tors>]` (defaults 4, 4, 4) and the flags `--spine-planes`,
+`--spine-swaps`, `--fabric-every`, `--min-paths` and `--free-ports`.
 
 The route reflectors are the routers of highest degree, as in the paper. Everything the paper leaves
 open is a flag with a default: the weight range, the number of egress routers, the number of
@@ -892,6 +1014,9 @@ point to always be chosen"; `--waypoints-only` then drops the reachability prope
 - `synth` has exit codes of its own for an unsafe end configuration (3), for "no safe order exists"
   (5) and, with `--no-fallback`, for cyclic stringent rules (4); the plan only had the error
   messages.
+- `clos-refresh`, a data-center change (Results), is not in the plan or the paper. It builds its
+  own Clos fabric and lives next to the nine scenarios, outside `Scenario::ALL`; the `walk`
+  example takes it and can walk an order from a file (`--order`).
 - The plan's scope left out an exact search for cyclic stringent rules. It was added afterwards as
   the paper's fallback on the A-B rules, with a built-in solver in place of an SMT solver (Results,
   "The fallback on the A-B rules").
@@ -902,7 +1027,7 @@ point to always be chosen"; `--waypoints-only` then drops the reachability prope
 ./ci.sh
 ```
 
-runs formatting, lints and `cargo test --workspace --release` (213 tests). The layers:
+runs formatting, lints and `cargo test --workspace --release` (222 tests). The layers:
 
 1. **BDD kernel against truth tables**: every operation, exhaustively for small functions and on
    random expressions; covers are checked to equal the function, with every cube prime and none
@@ -943,6 +1068,12 @@ runs formatting, lints and `cargo test --workspace --release` (213 tests). The l
    variable order of the runs and of the extraction the synthesis ends the same way, and every
    order found is walked concretely. A run without sources allocates its variables on first use
    under either setting.
+10. **The Clos refresh**: counts, names and both end fabrics of generated instances; on 25 tiny
+    fabrics (at most 16 updates, requirements around the default) the verdict, order or no order,
+    is compared with the exhaustive search; larger ones are walked concretely and must need the
+    exact search; the order in which the generator lists the updates is unsafe. End to end, the
+    binary finds an order at 8 pods, reports none with one more required path, and rejects the Clos
+    flags on other scenarios.
 
 Beyond the test suite, the test kit has an example that checks the order of a larger instance end to
 end. It generates the instance, synthesizes, then builds each of the n + 1 configurations along the
@@ -960,8 +1091,10 @@ cargo run -p cursor-testkit --release --example walk -- fm2msrr ba:100:3
 | `fm2msrr` on `ba:200:3` with `--primary-prefix` (20,226 updates) | 20,227 | 88,654,941 | 0 |
 | `fm2mcrr-rehome` on `ba:100:3` (4,960 updates) | 4,961 | 4,961,000 | 0 |
 | control: `fm2msrr` on `ba:100:3` with the order walked backwards (`--reversed`) | 5,107 | 5,107,000 | 2,244,845 |
+| `clos-refresh` on `clos:64`, `clos:128` and `clos:256`; with `--spine-swaps 2` on `clos:64` and `clos:128`; a hand-written safe order on `clos:64` (fabric switches one at a time, half and half, then the spines) | 3,206 | 733,919,872 | 0 |
+| control: five hand-written operator orders on `clos:64` (Results, "A data-center change") | 1,285 | 41,942,400 | 357,824 |
 
-In total 17 orders, 78,891 configurations and 136,068,626 property checks without a violation. This
+In total 23 orders, 82,097 configurations and 869,988,498 property checks without a violation. This
 is test code: it walks one order, and the tool does not link it. Every configuration is evaluated
 from scratch, so it is practical up to some tens of thousands of updates.
 
@@ -1076,6 +1209,33 @@ scripts/rehome.sh
 cargo run -p cursor-testkit --release --example rehome_plans -- ba:450:3
 ```
 
+The tables of the Clos refresh (engine time, best of `REPS` runs, 3 by default; the whole-run
+times and peak memory of the README come from the same commands run under a timer):
+
+```bash
+scripts/clos.sh
+```
+
+One size by hand, its order walked concretely, and an operator's order checked:
+
+```bash
+./target/release/cursor gen clos-refresh --topology clos:64 -o clos.json
+```
+
+```bash
+./target/release/cursor synth clos.json --stats --summary -o clos.out.json
+```
+
+```bash
+cargo run -p cursor-testkit --release --example walk -- clos-refresh clos:64
+```
+
+```bash
+cargo run -p cursor-testkit --release --example walk -- clos-refresh clos:64 --order my-order.txt
+```
+
+`my-order.txt` holds update names separated by white space (or a `cursor synth` output).
+
 The other tables:
 
 ```bash
@@ -1107,7 +1267,8 @@ crates/
   cursor-rules/      clause database, normalization, stringent levels, sequence check; the fallback:
                      exact search on the A-B rules (SAT core, acyclicity theory), SMT-LIB export
   cursor-core/       symbolic execution: sym, igp, blocks, fwd, bgp, pipeline
-  cursor-scenarios/  topologies, the nine scenario generators and fm2mcrr-rehome
+  cursor-scenarios/  topologies, the nine scenario generators, fm2mcrr-rehome and the Clos refresh
+                     (clos.rs)
   cursor-cli/        the `cursor` binary: gen, synth
   cursor-testkit/    test-only: paper-literal references, brute force, stress, walk and
                      rehome_plans examples
@@ -1119,4 +1280,5 @@ scripts/sweep.sh     every scenario on a list of topologies, one table
 scripts/fallback.sh  the fallback's tables: what settles each input, what reaches the solver
 scripts/igp.sh       generated IGP inputs with several waypoint flows: how many are decided, how fast
 scripts/rehome.sh    the table of fm2mcrr-rehome
+scripts/clos.sh      the tables of the Clos refresh
 ```
