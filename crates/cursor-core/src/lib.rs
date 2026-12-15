@@ -13,7 +13,8 @@
 //! - [`bgp`]: the route multiplexing graph, prefix classes and BGP selection (Eq. 6, Eq. 9).
 //! - [`fwd`]: waypoint and multi-path violations as dynamic programs over a label DAG.
 //! - [`blocks`]: biconnected components of the IGP graph and the reductions they allow.
-//! - [`pipeline`]: slicing into tasks, the parallel run, merging, synthesis.
+//! - [`pipeline`]: slicing into tasks, the parallel run, merging, synthesis (level-based, with
+//!   the exact search on the A-B rules as the fallback).
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
@@ -30,6 +31,6 @@ pub use cursor_model as model;
 pub use cursor_rules as rules;
 
 pub use pipeline::{
-    analyze, analyze_for_synthesis, synthesize, Analysis, Corner, Error, Options, Output, Stats,
-    UnsafeInstance,
+    analyze, analyze_for_synthesis, synthesize, synthesize_with, Analysis, Corner, Error,
+    FallbackStats, Options, Output, Stats, UnsafeInstance,
 };

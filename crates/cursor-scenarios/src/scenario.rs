@@ -146,7 +146,9 @@ pub struct Params {
     /// Number of route reflectors of the multi-cluster scenarios. Default `max(2, n / 20)`.
     pub clusters: Option<usize>,
     /// Number of waypoint flows of the IGP scenarios. Default 1: the stringent rules of different
-    /// flows often contradict each other, so more flows make cyclic instances much more likely.
+    /// flows often contradict each other, so more flows make cyclic stringent rules much more
+    /// likely. `cursor synth` then searches exactly on the A-B rules, which finds an order or
+    /// shows that none exists; with enough flows some instances have no safe order at all.
     pub flows: usize,
     /// Every egress also announces the prefix `shared`.
     pub shared_prefix: bool,

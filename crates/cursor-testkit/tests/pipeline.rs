@@ -18,6 +18,8 @@ fn opts(threads: usize, ecmp: bool) -> Options {
     Options {
         threads,
         ecmp,
+        // Random networks: cyclic stringent rules are counted, not handed to the exact search.
+        fallback: false,
         ..Options::default()
     }
 }
@@ -277,7 +279,13 @@ fn cyclic_rules_are_reported() {
             (vec![Lit::pos(0), Lit::neg(1)], 1)
         ]
     );
-    match synthesize(&net, &Options::default()) {
+    // The level-based synthesis only: this hand-written network is not handed to the exact
+    // search (tests of the fallback use generated networks).
+    let level_based = Options {
+        fallback: false,
+        ..Options::default()
+    };
+    match synthesize(&net, &level_based) {
         Err(Error::NoStringentOrder {
             updates,
             clauses,
@@ -288,7 +296,7 @@ fn cyclic_rules_are_reported() {
             let mut inst = instances.clone();
             inst.sort_unstable();
             assert_eq!(inst, vec![0, 1]);
-            let e = synthesize(&net, &Options::default()).unwrap_err();
+            let e = synthesize(&net, &level_based).unwrap_err();
             let text = e.describe(&net).to_string();
             assert!(text.contains("a before b"), "{text}");
         }

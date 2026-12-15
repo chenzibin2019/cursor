@@ -27,8 +27,10 @@ pub mod exit {
     pub const FAILURE: u8 = 1;
     /// The initial or the target configuration violates a property.
     pub const UNSAFE: u8 = 3;
-    /// The stringent rules are cyclic.
+    /// The stringent rules are cyclic and the exact search is off (`--no-fallback`).
     pub const CYCLIC: u8 = 4;
+    /// No order of the updates keeps every intermediate configuration safe.
+    pub const NO_ORDER: u8 = 5;
 }
 
 const EXIT_CODES: &str = "\
@@ -38,8 +40,9 @@ Exit codes:
      scenario or topology, invalid generator parameter, unsupported input, budget exceeded
   2  usage error (malformed command line)
   3  synth: the initial or the target configuration violates a property
-  4  synth: the stringent rules are cyclic, so the level-based synthesis finds no order
-     (a safe order may still exist; the heuristic cannot tell)";
+  4  synth --no-fallback: the stringent rules are cyclic, so the level-based synthesis finds
+     no order (a safe order may still exist)
+  5  synth: no order of the updates keeps every intermediate configuration safe";
 
 /// Synthesizes safe orders of network configuration updates (CURSOR: Configuration Update
 /// Synthesis Through Order Rules).

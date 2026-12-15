@@ -239,6 +239,8 @@ fn opts(threads: usize, ecmp: bool) -> Options {
     Options {
         threads,
         ecmp,
+        // Random networks: cyclic stringent rules are counted, not handed to the exact search.
+        fallback: false,
         ..Options::default()
     }
 }

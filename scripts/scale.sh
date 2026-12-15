@@ -10,7 +10,8 @@
 #
 # Columns: routers, updates, then for each set of properties the synthesis wall time in seconds
 # (the engine call only) and the number of rules. A cell whose run does not exit with 0 shows
-# `exit:<code>`. Instances and outputs live in a temporary directory that is removed on exit.
+# `exit:<code>` (`exit:5`: no safe order exists; `exit:1`: a failure such as a budget).
+# Instances and outputs live in a temporary directory that is removed on exit.
 set -euo pipefail
 
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -66,7 +67,7 @@ cell() {
             2>"$tmp/synth.err" || code=$?
         line="$(grep '^summary' "$tmp/synth.err" || true)"
         if [ -n "$line" ]; then
-            IFS=$'\t' read -r _ _ updates rules _ _ s <<<"$line"
+            IFS=$'\t' read -r _ _ updates rules _ _ s _ <<<"$line"
         fi
         if [ "$code" -ne 0 ] || [ -z "$line" ]; then
             secs="exit:$code"

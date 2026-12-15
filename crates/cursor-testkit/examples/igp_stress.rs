@@ -217,8 +217,10 @@ fn main() -> ExitCode {
         println!("  property: {}", net.describe_property(p));
     }
 
-    // `analyze`, then the synthesis steps of `synthesize` on its clauses: the counters of the
-    // symbolic phase are then available whatever the outcome, without a second run.
+    // `analyze`, then the level-based synthesis steps of `synthesize` on its clauses: the
+    // counters of the symbolic phase are then available whatever the outcome, without a second
+    // run. The inputs are random, so cyclic stringent rules are reported as such and not handed
+    // to the exact search on the A-B rules (which is measured on generated scenarios only).
     let opts = Options {
         threads,
         ..Options::default()

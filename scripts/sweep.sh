@@ -7,8 +7,12 @@
 #   SEED (environment, default 0) is passed to `cursor gen --seed`.
 #
 # Columns: topology, scenario, routers, updates, rules, levels, exit code of synth, synthesis
-# wall time in seconds (the engine call only). A generator failure shows as `gen:<code>` in the
-# exit column. Instances and outputs live in a temporary directory that is removed on exit.
+# wall time in seconds (the engine call only). Exit codes of synth: 0 an order, 1 a failure (a
+# budget, for instance), 3 an unsafe end configuration, 5 no safe order exists (cyclic stringent
+# rules and the exact search proved that no order satisfies the rules). A generator failure
+# shows as `gen:<code>` in the exit column. The summary line has more fields (what the fallback
+# did); this table reads the first seven. Instances and outputs live in a temporary directory
+# that is removed on exit.
 set -euo pipefail
 
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -59,7 +63,7 @@ for topo in "${topologies[@]}"; do
             # Usage errors (exit 2) stop before the summary is printed.
             line="summary	-	-	-	-	$code	-"
         fi
-        IFS=$'\t' read -r _ routers updates rules levels exit_code secs <<<"$line"
+        IFS=$'\t' read -r _ routers updates rules levels exit_code secs _ <<<"$line"
         # shellcheck disable=SC2059
         printf "$fmt" "$topo" "$sc" "$routers" "$updates" "$rules" "$levels" "$exit_code" "$secs"
     done

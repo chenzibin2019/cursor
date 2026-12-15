@@ -6,7 +6,9 @@
 //! 2. **Run** the tasks on a rayon pool created for the call, one [`Ctx`] per worker, reset at
 //!    the start of every task. Results are collected in task order.
 //! 3. **Merge** the clauses into one database in instance order. [`synthesize`] then
-//!    normalizes, layers the stringent rules and checks the sequence.
+//!    normalizes, layers the stringent rules and checks the sequence. When the stringent rules
+//!    are cyclic it runs the exact search on the A-B rules (`cursor_rules::synthesize_ab`,
+//!    [`Options::fallback`]), which finds an order or names rules that admit none.
 //!
 //! [`synthesize`] (with [`Options::skip_covered`]) runs step 2 lazily for waypoint instances
 //! towards prefixes: an instance whose relaxed violation (without the IGP factor) is covered by
@@ -26,7 +28,8 @@ use std::time::{Duration, Instant};
 use cursor_bdd::Bdd;
 use cursor_model::{Network, PropertyKind, RouterId, Target, UpdateId};
 use cursor_rules::{
-    check_sequence, sequence, synthesize_levels, ClauseDb, Lit, SubsumptionIndex, SynthError,
+    check_sequence, sequence, synthesize_ab, synthesize_levels, AbError, AbOptions, AbStats,
+    ClauseDb, Lit, SubsumptionIndex, SynthError,
 };
 use rayon::prelude::*;
 use serde::Serialize;
@@ -65,6 +68,14 @@ pub struct Options {
     /// Other instances are unaffected. Unlike `skip_covered` this changes what an instance
     /// means, so [`analyze`] honours it as well.
     pub egress_waypoints: bool,
+    /// When the stringent rules are cyclic, [`synthesize`] searches exactly on the A-B rules
+    /// (`cursor_rules::synthesize_ab`): it finds an order or proves that none exists
+    /// ([`Error::NoSafeOrder`]). Off, a cycle is [`Error::NoStringentOrder`]. [`analyze`]
+    /// ignores it.
+    pub fallback: bool,
+    /// Conflict budget of the exact search; 0 means no limit. A count, not a time, so that the
+    /// outcome does not depend on the machine ([`Error::SearchBudget`]).
+    pub max_conflicts: u64,
 }
 
 impl Default for Options {
@@ -76,6 +87,8 @@ impl Default for Options {
             max_bdd_nodes: 1 << 25,
             skip_covered: true,
             egress_waypoints: false,
+            fallback: true,
+            max_conflicts: 1_000_000,
         }
     }
 }
@@ -180,14 +193,92 @@ pub struct Stats {
     pub time_rerun: Duration,
     /// Merging the task results.
     pub time_merge: Duration,
-    /// Normalization, levels and the sequence check.
+    /// Normalization, levels, the exact search if it ran, and the sequence check.
     pub time_synth: Duration,
     /// Normalization (part of `time_synth`).
     pub time_normalize: Duration,
-    /// Layering the stringent rules into levels (part of `time_synth`).
+    /// Layering the stringent rules into levels, the attempt that fails on cyclic rules
+    /// included (part of `time_synth`).
     pub time_levels: Duration,
     /// The sequence and its check against the clauses (part of `time_synth`).
     pub time_check: Duration,
+    /// The exact search on the A-B rules, when the stringent rules were cyclic and it found
+    /// the order. Not serialized when absent.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fallback: Option<FallbackStats>,
+}
+
+/// Counters of the exact search on the A-B rules (design.md, section 5), from the input to what
+/// the solver saw, and its time. Everything but `time` is deterministic.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Serialize)]
+pub struct FallbackStats {
+    /// Updates that occur in some rule.
+    pub rule_updates: u64,
+    /// Decomposition passes: the deepest nesting of components that had to be decomposed again.
+    pub passes: u32,
+    /// Irreducible cyclic components left by the decomposition.
+    pub components: u32,
+    /// Updates in those components, summed.
+    pub component_updates: u64,
+    /// Rules in those components, summed.
+    pub component_rules: u64,
+    /// Updates of the largest component (by rules).
+    pub largest_updates: u64,
+    /// Rules of the largest component.
+    pub largest_rules: u64,
+    /// Components settled by the greedy order.
+    pub greedy_components: u32,
+    /// Components on which the solver ran.
+    pub solver_components: u32,
+    /// Solver runs, summed over those components (one per lazy round).
+    pub solver_rounds: u64,
+    /// Rules handed to the solver, each counted once per component, summed.
+    pub solver_rules: u64,
+    /// Distinct updates of those rules, summed over components.
+    pub solver_updates: u64,
+    /// Solver decisions.
+    pub decisions: u64,
+    /// Literals propagated by the solver.
+    pub propagations: u64,
+    /// Solver conflicts, Boolean and theory.
+    pub conflicts: u64,
+    /// Conflicts found by the acyclicity theory.
+    pub theory_conflicts: u64,
+    /// Solver restarts.
+    pub restarts: u64,
+    /// Learnt clauses.
+    pub learnt_clauses: u64,
+    /// Learnt clauses removed again.
+    pub deleted_clauses: u64,
+    /// Wall time of the search, shrinking a conflicting subset included.
+    pub time: Duration,
+}
+
+impl FallbackStats {
+    fn new(s: &AbStats, time: Duration) -> FallbackStats {
+        FallbackStats {
+            rule_updates: s.rule_updates,
+            passes: s.rounds,
+            components: s.components,
+            component_updates: s.component_updates,
+            component_rules: s.component_clauses,
+            largest_updates: s.largest_updates,
+            largest_rules: s.largest_clauses,
+            greedy_components: s.initial_order_valid,
+            solver_components: s.solver_components,
+            solver_rounds: s.solver_rounds,
+            solver_rules: s.solver_rules,
+            solver_updates: s.solver_updates,
+            decisions: s.decisions,
+            propagations: s.propagations,
+            conflicts: s.conflicts,
+            theory_conflicts: s.theory_conflicts,
+            restarts: s.restarts,
+            learnt_clauses: s.learnt_clauses,
+            deleted_clauses: s.deleted_clauses,
+            time,
+        }
+    }
 }
 
 /// The result of [`analyze`] and [`analyze_for_synthesis`].
@@ -239,8 +330,9 @@ pub enum Error {
         /// The limit.
         limit: usize,
     },
-    /// The stringent rules are cyclic: `updates[i]` must precede `updates[(i + 1) % len]`
-    /// because of the clause `clauses[i]` of instance `instances[i]`.
+    /// The stringent rules are cyclic and [`Options::fallback`] is off: `updates[i]` must
+    /// precede `updates[(i + 1) % len]` because of the clause `clauses[i]` of instance
+    /// `instances[i]`.
     NoStringentOrder {
         /// The updates on the cycle.
         updates: Vec<UpdateId>,
@@ -248,6 +340,27 @@ pub enum Error {
         clauses: Vec<Vec<Lit>>,
         /// For each step, the instance that produced the clause.
         instances: Vec<u32>,
+    },
+    /// No order of the updates keeps every intermediate configuration safe: the exact search
+    /// on the A-B rules found a subset of the rules that no order satisfies.
+    NoSafeOrder {
+        /// The rules of the subset, in database order of the normalized rules.
+        clauses: Vec<Vec<Lit>>,
+        /// For each rule, the instance that produced it.
+        instances: Vec<u32>,
+        /// Every subset with one rule less has an order. When false, the subset was not
+        /// shrunk to a minimal one within the search's bounds.
+        minimal: bool,
+        /// Counters of the search.
+        fallback: Box<FallbackStats>,
+    },
+    /// The exact search on the A-B rules spent its conflict budget
+    /// ([`Options::max_conflicts`]) without a verdict.
+    SearchBudget {
+        /// The budget.
+        limit: u64,
+        /// Counters of the search up to that point.
+        fallback: Box<FallbackStats>,
     },
     /// The route multiplexing graph has a cycle: the client relation of the two configurations
     /// taken together is cyclic (design.md, section 9).
@@ -351,6 +464,35 @@ impl fmt::Display for Describe<'_> {
                 }
                 Ok(())
             }
+            Error::NoSafeOrder {
+                clauses,
+                instances,
+                minimal,
+                ..
+            } => {
+                if *minimal {
+                    write!(
+                        f,
+                        "no update order is safe; these {} rules exclude each other:",
+                        clauses.len()
+                    )?;
+                } else {
+                    write!(
+                        f,
+                        "no update order is safe; these {} rules admit no order (not shrunk to a \
+                         minimal set):",
+                        clauses.len()
+                    )?;
+                }
+                for (c, &i) in clauses.iter().zip(instances) {
+                    write!(f, " clause {} of instance {};", clause(c), inst(i as usize))?;
+                }
+                Ok(())
+            }
+            Error::SearchBudget { limit, .. } => write!(
+                f,
+                "the exact search on the A-B rules exceeded the budget of {limit} conflicts"
+            ),
             Error::RmgCycle { routers } => {
                 let names: Vec<String> = routers
                     .iter()
@@ -1159,8 +1301,23 @@ fn run_pipeline(net: &Network, opts: &Options, lazy: bool) -> Result<Analysis, E
 /// instance (design.md, section 10, step 3).
 ///
 /// The clauses come from [`analyze_for_synthesis`]: with [`Options::skip_covered`] (the
-/// default), covered waypoint instances contribute none.
+/// default), covered waypoint instances contribute none. The level-based synthesis on the
+/// stringent rules runs first; when they are cyclic and [`Options::fallback`] is on, the exact
+/// search on the A-B rules decides.
 pub fn synthesize(net: &Network, opts: &Options) -> Result<Output, Error> {
+    synthesize_with(net, opts, &mut |_| {})
+}
+
+/// [`synthesize`], handing the normalized rules to `on_rules` on the way.
+///
+/// `on_rules` is called exactly once, after the check of the end configurations and before any
+/// ordering, so also when the ordering then fails. It is not called when an end configuration
+/// is unsafe or the analysis fails.
+pub fn synthesize_with(
+    net: &Network,
+    opts: &Options,
+    on_rules: &mut dyn FnMut(&ClauseDb),
+) -> Result<Output, Error> {
     let a = analyze_for_synthesis(net, opts)?;
     if !a.unsafe_instances.is_empty() {
         return Err(Error::Unsafe {
@@ -1172,25 +1329,66 @@ pub fn synthesize(net: &Network, opts: &Options) -> Result<Output, Error> {
     let mut clauses = a.clauses;
     clauses.normalize();
     stats.time_normalize = t.elapsed();
+    on_rules(&clauses);
     let tl = Instant::now();
     let n = net.num_updates();
-    let levels = match synthesize_levels(&clauses, n) {
+    let attempt = synthesize_levels(&clauses, n);
+    stats.time_levels = tl.elapsed();
+    let levels = match attempt {
         Ok(l) => l,
         Err(SynthError::Cycle {
             updates,
             clauses: cs,
         }) => {
-            return Err(Error::NoStringentOrder {
-                updates,
-                clauses: cs.iter().map(|&c| clauses.clause(c).to_vec()).collect(),
-                instances: cs.iter().map(|&c| clauses.provenance(c)).collect(),
-            })
+            if !opts.fallback {
+                return Err(Error::NoStringentOrder {
+                    updates,
+                    clauses: cs.iter().map(|&c| clauses.clause(c).to_vec()).collect(),
+                    instances: cs.iter().map(|&c| clauses.provenance(c)).collect(),
+                });
+            }
+            let tf = Instant::now();
+            let ab = synthesize_ab(
+                &clauses,
+                n,
+                &AbOptions {
+                    max_conflicts: opts.max_conflicts,
+                },
+            );
+            let time = tf.elapsed();
+            match ab {
+                Ok(o) => {
+                    stats.fallback = Some(FallbackStats::new(&o.stats, time));
+                    o.levels
+                }
+                Err(AbError::Unsatisfiable {
+                    clauses: cs,
+                    minimal,
+                    stats: s,
+                }) => {
+                    return Err(Error::NoSafeOrder {
+                        clauses: cs.iter().map(|&c| clauses.clause(c).to_vec()).collect(),
+                        instances: cs.iter().map(|&c| clauses.provenance(c)).collect(),
+                        minimal,
+                        fallback: Box::new(FallbackStats::new(&s, time)),
+                    })
+                }
+                Err(AbError::Budget { stats: s }) => {
+                    return Err(Error::SearchBudget {
+                        limit: opts.max_conflicts,
+                        fallback: Box::new(FallbackStats::new(&s, time)),
+                    })
+                }
+                // The same input checks as `synthesize_levels`, which accepted the clauses.
+                Err(e) => {
+                    panic!("clauses passed the corner checks but the search rejects them: {e}")
+                }
+            }
         }
         // Corner checks guarantee a positive and a negative literal in every clause, and
         // literals come from update ids of this network.
         Err(e) => panic!("clauses passed the corner checks but synthesis rejects them: {e}"),
     };
-    stats.time_levels = tl.elapsed();
     let tc = Instant::now();
     let seq = sequence(&levels);
     if let Err(e) = check_sequence(&clauses, &seq, n) {

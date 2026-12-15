@@ -117,12 +117,12 @@ pub enum AbError {
         /// Removing any one of `clauses` leaves a set that has an order.
         minimal: bool,
         /// Counters of the search that proved it (shrinking `clauses` is not counted).
-        stats: AbStats,
+        stats: Box<AbStats>,
     },
     /// The conflict budget ran out first.
     Budget {
         /// Counters up to that point.
-        stats: AbStats,
+        stats: Box<AbStats>,
     },
 }
 
@@ -189,10 +189,19 @@ pub struct AbTuning {
     pub lazy: bool,
     /// Violated rules added per lazy round (at least one).
     pub lazy_batch: u32,
+    /// Solver: conflicts per unit of the Luby restart sequence.
+    pub restart_unit: u64,
+    /// Solver: conflicts before the first removal of learnt clauses.
+    pub reduce_first: u64,
+    /// Solver: growth of the interval between removals of learnt clauses.
+    pub reduce_inc: u64,
+    /// Solver: compact the clause arena after every removal that deleted something.
+    pub compact_always: bool,
 }
 
 impl Default for AbTuning {
     fn default() -> Self {
+        let params = sat::Params::default();
         AbTuning {
             decompose: true,
             guided: true,
@@ -201,6 +210,10 @@ impl Default for AbTuning {
             prop_limit: 64,
             lazy: true,
             lazy_batch: 8,
+            restart_unit: params.restart_unit,
+            reduce_first: params.reduce_first,
+            reduce_inc: params.reduce_inc,
+            compact_always: params.compact_always,
         }
     }
 }
@@ -215,8 +228,6 @@ struct Rules {
 }
 
 impl Rules {
-    // The error is `synthesize_ab`'s own, built at most once per call.
-    #[allow(clippy::result_large_err)]
     fn build(db: &ClauseDb, n: usize) -> Result<Rules, AbError> {
         let m = db.len();
         let mut start = Vec::with_capacity(m + 1);
@@ -781,9 +792,9 @@ impl<'a> Engine<'a> {
         // Hub encoding: one edge variable per literal occurrence, a hub node per clause, and two
         // Boolean clauses (some in-edge `u -> hub`, some out-edge `hub -> w`). A clause with a
         // single `N` or a single `P` update, or with few pairs (`|N| * |P|` at most
-        // `pair_limit`), is encoded by its pairs instead, as in Eq. (ab_smt): one Boolean clause
-        // over the edges `u -> w`. Pair edges are shared by every clause that has the pair, so
-        // what is learnt about a pair holds for all of them, and the cycles are shorter.
+        // `pair_limit`), is encoded by its pairs instead, as in the paper's formula: one Boolean
+        // clause over the edges `u -> w`. Pair edges are shared by every clause that has the
+        // pair, so what is learnt about a pair holds for all of them, and the cycles are shorter.
         // With a candidate, the edges from the earliest `N` update and to the latest `P` update
         // start true and every other edge starts false.
         let mut edges: Vec<(u32, u32)> = Vec::new();
@@ -872,7 +883,13 @@ impl<'a> Engine<'a> {
         );
         drop(edges);
         drop(initial);
-        let mut solver = Solver::new(nvars, theory, sat::Params::default());
+        let params = sat::Params {
+            restart_unit: self.tuning.restart_unit,
+            reduce_first: self.tuning.reduce_first,
+            reduce_inc: self.tuning.reduce_inc,
+            compact_always: self.tuning.compact_always,
+        };
+        let mut solver = Solver::new(nvars, theory, params);
         // Deciding the likely edges first satisfies every Boolean clause after about one
         // decision per clause when the candidate is valid; the rest stay unassigned (false).
         for &v in &phase_true {
@@ -1091,9 +1108,6 @@ fn greedy(k: usize, var_start: &[u32], nsplit: &[u32], local: &[u32]) -> (Vec<u3
 /// unsatisfiable rule set the error names a subset of the rules given to the solver for the
 /// first unsatisfiable component that is unsatisfiable on its own, shrunk by chunked deletion
 /// within a bounded number of further conflicts.
-// `AbError` carries the counters like `AbOrder` does, so the error is no larger than the
-// result it replaces, and it is returned once per call.
-#[allow(clippy::result_large_err)]
 pub fn synthesize_ab(
     db: &ClauseDb,
     num_updates: usize,
@@ -1104,9 +1118,6 @@ pub fn synthesize_ab(
 
 /// [`synthesize_ab`] with internal settings, for tests and measurements.
 #[doc(hidden)]
-// `AbError` carries the counters like `AbOrder` does, so the error is no larger than the
-// result it replaces, and it is returned once per call.
-#[allow(clippy::result_large_err)]
 pub fn synthesize_ab_tuned(
     db: &ClauseDb,
     num_updates: usize,
@@ -1146,7 +1157,7 @@ pub fn synthesize_ab_tuned(
             })
         }
         Solved::Budget => Err(AbError::Budget {
-            stats: engine.stats,
+            stats: Box::new(engine.stats),
         }),
         Solved::Unsat { updates, clauses } => {
             let used = engine.stats.conflicts;
@@ -1165,7 +1176,7 @@ pub fn synthesize_ab_tuned(
             Err(AbError::Unsatisfiable {
                 clauses: clauses.into_iter().map(|c| c as usize).collect(),
                 minimal,
-                stats: engine.stats,
+                stats: Box::new(engine.stats),
             })
         }
     }

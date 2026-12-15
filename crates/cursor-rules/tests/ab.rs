@@ -141,7 +141,7 @@ fn input_handling() {
     let e = AbError::Unsatisfiable {
         clauses: vec![0, 3],
         minimal: true,
-        stats: AbStats::default(),
+        stats: Box::default(),
     };
     assert_eq!(
         e.to_string(),
@@ -174,8 +174,8 @@ fn smt2_golden() {
     let mut out = Vec::new();
     write_smt2(&db, 10, &name, &mut out).unwrap();
     let want = "\
-; A-B rules of a clause database (Eq. ab_smt): x<i> is the position of update i in
-; the order, and each rule asks that some update of N comes before some update of P.
+; A-B rules as an order problem: x<i> is the position of update i in the order,
+; and each rule asks that some update of N comes before some update of P.
 ; updates declared: 6
 ; rules: 2
 (set-logic QF_IDL)

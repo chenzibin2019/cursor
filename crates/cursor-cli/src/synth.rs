@@ -2,12 +2,16 @@
 //! (design.md, sections 10 and 12).
 
 use std::fmt::Write as _;
-use std::path::PathBuf;
+use std::fs::File;
+use std::io::{BufWriter, Write as _};
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use clap::Args;
-use cursor_core::pipeline::{synthesize, Corner, Error, Options, Output, UnsafeInstance};
-use cursor_core::rules::Lit;
+use cursor_core::pipeline::{
+    synthesize_with, Corner, Error, FallbackStats, Options, Output, UnsafeInstance,
+};
+use cursor_core::rules::{write_smt2, ClauseDb, Lit};
 use cursor_model::{Network, Spec};
 use serde::Serialize;
 use serde_json::{Map, Value};
@@ -15,25 +19,39 @@ use serde_json::{Map, Value};
 use crate::{exit, io, Failure};
 
 const AFTER_HELP: &str = "\
+Ordering: the level-based synthesis on the stringent rules first; when those are cyclic, an
+exact search on the order rules themselves (the fallback), which finds an order or proves that
+none exists.
+
 Output (one JSON object, compact):
   updates     number of updates
   rules       number of normalized order rules
   levels      the updates grouped into levels; apply level 0 first, any order inside a level
+              (with the fallback: the layers of the order the exact search found, with the
+              same guarantee)
   sequence    the levels concatenated: one safe order
+  fallback    only when the fallback found the order: its deterministic counters, from the
+              rules to what the solver was given (rule_updates, components, component_updates,
+              component_rules, greedy_components, solver_components, solver_updates,
+              solver_rules, solver_rounds, conflicts)
   rule_list   with --rules: each rule says one of `one_of` must be applied before the last
               of `before_last_of`, with the property instance behind it
-  stats       with --stats: engine counters and phase times, and the times of the CLI's own
-              phases (read, parse, lower, synthesize, write), all times in seconds
+  stats       with --stats: engine counters and phase times (`fallback` with all counters of
+              the exact search and its time), and the times of the CLI's own phases (read,
+              parse, lower, synthesize, write), all times in seconds
 Everything except `stats` is identical for any --threads.
 
 Exit codes:
   0  success
   1  any other failure: unreadable input, invalid JSON, invalid model, unsupported input,
-     cube or BDD node budget exceeded (--max-cubes, --max-nodes), unwritable output
+     cube, BDD node or conflict budget exceeded (--max-cubes, --max-nodes, --max-conflicts),
+     unwritable output or --smt2 file
   2  usage error (malformed command line)
   3  the initial or the target configuration violates a property
-  4  the stringent rules are cyclic, so the level-based synthesis finds no order (a safe
-     order may still exist; the heuristic cannot tell)";
+  4  with --no-fallback: the stringent rules are cyclic, so the level-based synthesis finds
+     no order (a safe order may still exist)
+  5  no order of the updates keeps every intermediate configuration safe; the message names
+     order rules that exclude each other";
 
 /// Synthesize a safe update order for an instance (a JSON network model, as written by `cursor
 /// gen`).
@@ -69,6 +87,17 @@ pub struct SynthArgs {
     /// but a property can be violated at an end (exit code 3) where the default reading is not.
     #[arg(long)]
     pub egress_waypoints: bool,
+    /// Level-based synthesis only: when the stringent rules are cyclic, stop with exit code 4
+    /// instead of searching exactly on the order rules.
+    #[arg(long)]
+    pub no_fallback: bool,
+    /// Largest number of solver conflicts the exact search may spend; 0 means no limit.
+    #[arg(long, value_name = "N", default_value_t = Options::default().max_conflicts)]
+    pub max_conflicts: u64,
+    /// Write the order rules as an SMT-LIB 2 script (QF_IDL, satisfiable iff a safe order
+    /// exists) to FILE, whenever the rules were derived, whatever the ordering then gives.
+    #[arg(long, value_name = "FILE")]
+    pub smt2: Option<PathBuf>,
     /// Add a `stats` object with counters and phase times.
     #[arg(long)]
     pub stats: bool,
@@ -76,7 +105,11 @@ pub struct SynthArgs {
     #[arg(long)]
     pub rules: bool,
     /// Also print one tab-separated line to standard error: `summary`, routers, updates,
-    /// rules, levels, exit code, synthesis wall time in seconds (`-` where unknown).
+    /// rules, levels, exit code, synthesis wall time in seconds; then what the fallback did
+    /// (`-` it did not run, `decomposition`, `greedy` or `solver`: the step that settled the
+    /// order, `none`: no safe order, `budget`), and its rule_updates, component_updates,
+    /// component_rules, solver_updates, solver_rules, conflicts and time in seconds. `-` where
+    /// unknown or not applicable.
     #[arg(long)]
     pub summary: bool,
     /// Write the result to FILE instead of standard output.
@@ -92,6 +125,19 @@ struct Summary {
     rules: Option<usize>,
     levels: Option<usize>,
     synthesize: Option<Duration>,
+    /// What the fallback did, and its counters, when it ran.
+    fallback: Option<(&'static str, FallbackStats)>,
+}
+
+/// The step that settled an order found by the fallback.
+fn settled_by(f: &FallbackStats) -> &'static str {
+    if f.components == 0 {
+        "decomposition"
+    } else if f.solver_components == 0 {
+        "greedy"
+    } else {
+        "solver"
+    }
 }
 
 /// Runs `cursor synth`.
@@ -100,17 +146,32 @@ pub fn run(args: &SynthArgs) -> Result<(), Failure> {
     let result = run_inner(args, &mut summary);
     if args.summary {
         let opt = |v: Option<usize>| v.map_or_else(|| "-".to_string(), |v| v.to_string());
+        let secs = |d: Option<Duration>| {
+            d.map_or_else(|| "-".to_string(), |d| format!("{:.6}", d.as_secs_f64()))
+        };
         let code = result.as_ref().map_or_else(|f| f.code, |_| exit::OK);
+        let fallback = match &summary.fallback {
+            None => vec!["-".to_string(); 8],
+            Some((what, f)) => vec![
+                what.to_string(),
+                f.rule_updates.to_string(),
+                f.component_updates.to_string(),
+                f.component_rules.to_string(),
+                f.solver_updates.to_string(),
+                f.solver_rules.to_string(),
+                f.conflicts.to_string(),
+                secs(Some(f.time)),
+            ],
+        };
         eprintln!(
-            "summary\t{}\t{}\t{}\t{}\t{}\t{}",
+            "summary\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
             opt(summary.routers),
             opt(summary.updates),
             opt(summary.rules),
             opt(summary.levels),
             code,
-            summary
-                .synthesize
-                .map_or_else(|| "-".to_string(), |d| format!("{:.6}", d.as_secs_f64())),
+            secs(summary.synthesize),
+            fallback.join("\t"),
         );
     }
     result
@@ -144,13 +205,29 @@ fn run_inner(args: &SynthArgs, summary: &mut Summary) -> Result<(), Failure> {
         max_bdd_nodes: args.max_nodes,
         skip_covered: !args.no_skip_covered,
         egress_waypoints: args.egress_waypoints,
+        fallback: !args.no_fallback,
+        max_conflicts: args.max_conflicts,
     };
+    let mut rules = None;
+    let mut smt2_result = Ok(());
     let t = Instant::now();
-    let result = synthesize(&net, &opts);
+    let result = synthesize_with(&net, &opts, &mut |db| {
+        rules = Some(db.len());
+        if let Some(path) = &args.smt2 {
+            smt2_result = write_rules_smt2(&net, db, path);
+        }
+    });
     let time_synthesize = t.elapsed();
     summary.synthesize = Some(time_synthesize);
+    summary.rules = rules;
+    summary.fallback = match &result {
+        Ok(out) => out.stats.fallback.map(|f| (settled_by(&f), f)),
+        Err(Error::NoSafeOrder { fallback, .. }) => Some(("none", **fallback)),
+        Err(Error::SearchBudget { fallback, .. }) => Some(("budget", **fallback)),
+        Err(_) => None,
+    };
+    smt2_result?;
     let out = result.map_err(|e| failure(&net, &e))?;
-    summary.rules = Some(out.clauses.len());
     summary.levels = Some(out.levels.len());
 
     let t = Instant::now();
@@ -181,6 +258,21 @@ fn run_inner(args: &SynthArgs, summary: &mut Summary) -> Result<(), Failure> {
     io::write_output(args.output.as_deref(), &bytes)
 }
 
+/// Writes the normalized rules as an SMT-LIB 2 script with update names in the comments.
+fn write_rules_smt2(net: &Network, db: &ClauseDb, path: &Path) -> Result<(), Failure> {
+    let name = io::display_name(path, "standard output");
+    let fail = |e: std::io::Error| Failure::other(format!("cannot write {name}: {e}"));
+    let mut out = BufWriter::new(File::create(path).map_err(fail)?);
+    write_smt2(
+        db,
+        net.num_updates(),
+        &|u| net.update_name(u).to_string(),
+        &mut out,
+    )
+    .map_err(fail)?;
+    out.flush().map_err(fail)
+}
+
 #[derive(Serialize)]
 struct Report<'a> {
     updates: usize,
@@ -188,7 +280,42 @@ struct Report<'a> {
     levels: Vec<Vec<&'a str>>,
     sequence: Vec<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    fallback: Option<FallbackReport>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     rule_list: Option<Vec<Rule<'a>>>,
+}
+
+/// The deterministic counters of the fallback, in funnel order; the time and the solver's
+/// work counters stay in `stats`, so that the result is the same for any thread count.
+#[derive(Serialize)]
+struct FallbackReport {
+    rule_updates: u64,
+    components: u32,
+    component_updates: u64,
+    component_rules: u64,
+    greedy_components: u32,
+    solver_components: u32,
+    solver_updates: u64,
+    solver_rules: u64,
+    solver_rounds: u64,
+    conflicts: u64,
+}
+
+impl From<&FallbackStats> for FallbackReport {
+    fn from(f: &FallbackStats) -> Self {
+        FallbackReport {
+            rule_updates: f.rule_updates,
+            components: f.components,
+            component_updates: f.component_updates,
+            component_rules: f.component_rules,
+            greedy_components: f.greedy_components,
+            solver_components: f.solver_components,
+            solver_updates: f.solver_updates,
+            solver_rules: f.solver_rules,
+            solver_rounds: f.solver_rounds,
+            conflicts: f.conflicts,
+        }
+    }
 }
 
 #[derive(Serialize)]
@@ -239,6 +366,7 @@ fn render(net: &Network, out: &Output, with_rules: bool) -> Vec<u8> {
         rules: out.clauses.len(),
         levels: out.levels.iter().map(|l| names(l)).collect(),
         sequence: names(&out.sequence),
+        fallback: out.stats.fallback.as_ref().map(FallbackReport::from),
         rule_list,
     };
     serde_json::to_vec(&report).expect("report serialize")
@@ -318,6 +446,47 @@ fn failure(net: &Network, e: &Error) -> Failure {
                 message: m,
             }
         }
+        Error::NoSafeOrder {
+            clauses,
+            instances,
+            minimal,
+            ..
+        } => {
+            let mut m = String::from(
+                "no order of the updates keeps every intermediate configuration safe: ",
+            );
+            if *minimal {
+                let _ = write!(m, "these {} rules exclude each other:", clauses.len());
+            } else {
+                let _ = write!(
+                    m,
+                    "these {} rules admit no order (a subset that was not shrunk to a minimal \
+                     one):",
+                    clauses.len()
+                );
+            }
+            for (c, &i) in clauses.iter().zip(instances).take(MAX_RULES_LISTED) {
+                let (one_of, before_last_of) = split_clause(net, c);
+                let _ = write!(
+                    m,
+                    "\n  rule \"one of [{}] before the last of [{}]\" for {}",
+                    one_of.join(", "),
+                    before_last_of.join(", "),
+                    describe_instance(net, i as usize),
+                );
+            }
+            if clauses.len() > MAX_RULES_LISTED {
+                let _ = write!(m, "\n  ... and {} more", clauses.len() - MAX_RULES_LISTED);
+            }
+            Failure {
+                code: exit::NO_ORDER,
+                message: m,
+            }
+        }
+        Error::SearchBudget { limit, .. } => Failure::other(format!(
+            "the exact search on the order rules reached its conflict budget ({limit}) without \
+             a verdict (raise --max-conflicts; 0 means no limit)"
+        )),
         Error::TooManyCubes { instance, limit } => Failure::other(format!(
             "the violation of {} has more than {limit} cubes (raise --max-cubes)",
             describe_instance(net, *instance)
@@ -335,6 +504,9 @@ fn describe_instance(net: &Network, i: usize) -> String {
         |p| net.describe_property(p),
     )
 }
+
+/// At most this many rules of a conflicting subset are listed.
+const MAX_RULES_LISTED: usize = 20;
 
 /// At most this many violated instances are listed; a broken model can violate every one of
 /// its properties, and thousands of lines would bury the message.

@@ -9,11 +9,16 @@
 //! over all configurations; reported conflicting rules are checked by a search over orders of
 //! the updates they involve. With `CURSOR_Z3` naming an SMT solver binary, the verdicts are also
 //! compared with that solver on the output of `write_smt2`.
+//!
+//! `pipeline_runs_the_fallback` checks the wiring in `cursor_core::synthesize`: on a subset of
+//! the inputs the pipeline gives what `synthesize_ab` gives on the same rules.
 
 use std::sync::OnceLock;
 
 use cursor_core::igp::Graph;
-use cursor_core::{analyze_for_synthesis, Options};
+use cursor_core::{
+    analyze_for_synthesis, synthesize, synthesize_with, Error, FallbackStats, Options,
+};
 use cursor_model::Network;
 use cursor_rules::{
     check_sequence, sequence, synthesize_ab, synthesize_ab_tuned, synthesize_levels, write_smt2,
@@ -161,7 +166,7 @@ fn opts() -> AbOptions {
 fn stats_of(r: &Result<AbOrder, AbError>) -> AbStats {
     match r {
         Ok(o) => o.stats,
-        Err(AbError::Unsatisfiable { stats, .. } | AbError::Budget { stats }) => *stats,
+        Err(AbError::Unsatisfiable { stats, .. } | AbError::Budget { stats }) => **stats,
         Err(e) => panic!("unexpected error {e}"),
     }
 }
@@ -403,9 +408,23 @@ fn abilene_verdicts_match_the_exhaustive_search() {
 /// conflicting rules that have no order. With the decomposition off, the solver runs on whole
 /// rule sets. With all three off it needs seconds on the two largest (32,010 and 40,401
 /// rules; up to 6 s measured), so they are left out of that setting only.
+///
+/// With the default solver parameters the generated inputs never reach a restart late enough or
+/// a removal of learnt clauses (the first is after 2,000 conflicts). Two more settings combine
+/// eager parameters (a restart unit of one conflict, a removal after every conflict, compaction
+/// after every removal) with the settings in which the solver has the most conflicts, so that
+/// these paths run on realistic rule sets; the test fails if they stop being reached.
 #[test]
 fn every_setting_gives_the_same_verdict() {
     let base = AbTuning::default();
+    let eager = AbTuning {
+        restart_unit: 1,
+        reduce_first: 1,
+        reduce_inc: 1,
+        compact_always: true,
+        ..base
+    };
+    // (label, tuning, also on the inputs of more than 10,000 rules, eager parameters)
     let settings = [
         (
             "decompose off",
@@ -414,6 +433,7 @@ fn every_setting_gives_the_same_verdict() {
                 ..base
             },
             true,
+            false,
         ),
         (
             "guided off",
@@ -422,6 +442,7 @@ fn every_setting_gives_the_same_verdict() {
                 ..base
             },
             true,
+            false,
         ),
         (
             "lazy off",
@@ -430,6 +451,7 @@ fn every_setting_gives_the_same_verdict() {
                 ..base
             },
             true,
+            false,
         ),
         (
             "lazy batch 1",
@@ -438,6 +460,7 @@ fn every_setting_gives_the_same_verdict() {
                 ..base
             },
             true,
+            false,
         ),
         (
             "all three off",
@@ -448,18 +471,46 @@ fn every_setting_gives_the_same_verdict() {
                 ..base
             },
             false,
+            false,
+        ),
+        (
+            "lazy off, eager solver",
+            AbTuning {
+                lazy: false,
+                ..eager
+            },
+            true,
+            true,
+        ),
+        (
+            "all three off, eager solver",
+            AbTuning {
+                decompose: false,
+                guided: false,
+                lazy: false,
+                ..eager
+            },
+            false,
+            true,
         ),
     ];
     let mut solver_runs = 0;
+    let (mut restarts, mut deleted, mut eager_conflicts) = (0u64, 0u64, 0u64);
     for case in cases() {
         let n = case.net.num_updates();
         let want = case.input.path != X;
-        for (label, tuning, large) in &settings {
+        for (label, tuning, large, is_eager) in &settings {
             if !large && case.db.len() > 10_000 {
                 continue;
             }
             let r = synthesize_ab_tuned(&case.db, n, &opts(), tuning);
-            solver_runs += stats_of(&r).solver_components;
+            let s = stats_of(&r);
+            solver_runs += s.solver_components;
+            if *is_eager {
+                restarts += s.restarts;
+                deleted += s.deleted_clauses;
+                eager_conflicts += s.conflicts;
+            }
             match r {
                 Ok(o) => {
                     assert!(want, "{} ({label}): an order", case.name);
@@ -481,7 +532,154 @@ fn every_setting_gives_the_same_verdict() {
             }
         }
     }
+    eprintln!(
+        "eager solver parameters: {eager_conflicts} conflicts, {restarts} restarts, \
+         {deleted} learnt clauses removed"
+    );
     assert!(solver_runs > 0);
+    assert!(restarts > 0, "no restart with eager parameters");
+    assert!(
+        deleted > 0,
+        "no learnt clause removed with eager parameters"
+    );
+}
+
+/// The counters of the pipeline equal those of `synthesize_ab`, under the pipeline's names.
+fn same_counters(name: &str, f: &FallbackStats, s: &AbStats) {
+    let ours = [
+        f.rule_updates,
+        u64::from(f.passes),
+        u64::from(f.components),
+        f.component_updates,
+        f.component_rules,
+        f.largest_updates,
+        f.largest_rules,
+        u64::from(f.greedy_components),
+        u64::from(f.solver_components),
+        f.solver_rounds,
+        f.solver_rules,
+        f.solver_updates,
+        f.decisions,
+        f.propagations,
+        f.conflicts,
+        f.theory_conflicts,
+        f.restarts,
+        f.learnt_clauses,
+        f.deleted_clauses,
+    ];
+    let theirs = [
+        s.rule_updates,
+        u64::from(s.rounds),
+        u64::from(s.components),
+        s.component_updates,
+        s.component_clauses,
+        s.largest_updates,
+        s.largest_clauses,
+        u64::from(s.initial_order_valid),
+        u64::from(s.solver_components),
+        s.solver_rounds,
+        s.solver_rules,
+        s.solver_updates,
+        s.decisions,
+        s.propagations,
+        s.conflicts,
+        s.theory_conflicts,
+        s.restarts,
+        s.learnt_clauses,
+        s.deleted_clauses,
+    ];
+    assert_eq!(ours, theirs, "{name}: counters");
+}
+
+/// `cursor_core::synthesize` on the Abilene inputs and two `ba:50:2` ones: with the default
+/// options it returns the levels of `synthesize_ab` on the same rules and its counters in
+/// `stats.fallback`, or `Error::NoSafeOrder` with the same subset; with `fallback: false` it
+/// reports the cycle as before; `synthesize_with` hands out the normalized rules exactly once,
+/// also when no order follows.
+#[test]
+fn pipeline_runs_the_fallback() {
+    let picked = |c: &&Case| {
+        c.input.topo == "abilene"
+            || c.name == "double-igp ba:50:2 flows 50 seed 1"
+            || c.name == "double-igp ba:50:2 flows 20 seed 1"
+    };
+    let (mut ordered, mut none) = (0, 0);
+    for case in cases().iter().filter(picked) {
+        let (net, name) = (&case.net, &case.name);
+        let n = net.num_updates();
+        let mut calls = 0;
+        let r = synthesize_with(net, &Options::default(), &mut |db| {
+            calls += 1;
+            assert_eq!(db, &case.db, "{name}: rules handed to the hook");
+        });
+        assert_eq!(calls, 1, "{name}");
+        match (r, synthesize_ab(&case.db, n, &opts())) {
+            (Ok(out), Ok(o)) => {
+                assert_eq!(out.levels, o.levels.levels, "{name}");
+                assert_eq!(out.sequence, sequence(&o.levels), "{name}");
+                assert_eq!(out.clauses, case.db, "{name}");
+                assert_eq!(out.stats.levels, out.levels.len(), "{name}");
+                let f = out.stats.fallback.expect("fallback counters");
+                same_counters(name, &f, &o.stats);
+                ordered += 1;
+            }
+            (
+                Err(Error::NoSafeOrder {
+                    clauses,
+                    instances,
+                    minimal,
+                    fallback,
+                }),
+                Err(AbError::Unsatisfiable {
+                    clauses: want,
+                    minimal: want_minimal,
+                    stats,
+                }),
+            ) => {
+                let rules: Vec<Vec<_>> = want.iter().map(|&c| case.db.clause(c).to_vec()).collect();
+                let inst: Vec<u32> = want.iter().map(|&c| case.db.provenance(c)).collect();
+                assert_eq!(clauses, rules, "{name}");
+                assert_eq!(instances, inst, "{name}");
+                assert_eq!(minimal, want_minimal, "{name}");
+                same_counters(name, &fallback, &stats);
+                let text = Error::NoSafeOrder {
+                    clauses,
+                    instances,
+                    minimal,
+                    fallback,
+                }
+                .describe(net)
+                .to_string();
+                assert!(text.starts_with("no update order is safe"), "{text}");
+                none += 1;
+            }
+            (r, o) => panic!(
+                "{name}: the pipeline gives {:?}, the search {:?}",
+                r.map(|_| ()),
+                o.map(|_| ())
+            ),
+        }
+        let level_based = Options {
+            fallback: false,
+            ..Options::default()
+        };
+        let mut calls = 0;
+        let r = synthesize_with(net, &level_based, &mut |_| calls += 1);
+        assert_eq!(calls, 1, "{name}");
+        assert!(
+            matches!(r, Err(Error::NoStringentOrder { .. })),
+            "{name}: {:?}",
+            r.map(|_| ())
+        );
+    }
+    eprintln!("pipeline with the fallback: {ordered} orders, {none} without an order");
+    assert_eq!((ordered, none), (9, 5));
+    // `synthesize` is `synthesize_with` with a hook that does nothing.
+    let case = &cases()[0];
+    assert_eq!(
+        synthesize(&case.net, &Options::default()).map(|o| o.sequence),
+        synthesize_with(&case.net, &Options::default(), &mut |_| {}).map(|o| o.sequence)
+    );
 }
 
 /// With `CURSOR_Z3` naming an SMT solver binary that reads an SMT-LIB 2 file: its verdict on

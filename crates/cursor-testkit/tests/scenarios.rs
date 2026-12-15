@@ -3,8 +3,10 @@
 //! Dijkstra and plain BiNode) at each of its `n + 1` prefixes. This walks the sequence only,
 //! linear in `n`; it is test code (design.md, ground rule 1).
 //!
-//! Exception: `double-igp` and `halve-igp` with five flows may give cyclic stringent rules
-//! although a safe order exists (see `check`); with the default of one flow they must succeed.
+//! Exception: `double-igp` and `halve-igp` with five flows may give cyclic stringent rules (see
+//! `check`). The exact search on the A-B rules then decides: it finds an order, checked like any
+//! other, or reports that none exists. With the default of one flow the stringent rules must be
+//! acyclic.
 
 use cursor_core::igp::Graph;
 use cursor_core::{analyze, synthesize, Error, Options};
@@ -49,11 +51,17 @@ fn variants(sc: Scenario) -> Vec<(&'static str, Params)> {
 
 /// What one scenario instance gave.
 enum Outcome {
-    /// A sequence, checked at every prefix; the number of updates.
-    Checked(usize),
-    /// Cyclic stringent rules although a safe order exists (verified exhaustively when
+    /// A sequence, checked at every prefix: the number of updates, whether the stringent rules
+    /// were cyclic (the exact search found the order), and whether the verdict was compared with
+    /// the exhaustive search.
+    Checked {
+        updates: usize,
+        cyclic: bool,
+        verified: bool,
+    },
+    /// Cyclic stringent rules and no safe order (compared with the exhaustive search when
     /// `verified`).
-    CyclicButOrderable { verified: bool },
+    NoOrder { verified: bool },
 }
 
 fn check(sc: Scenario, topo_spec: &str, label: &str, params: &Params) -> Outcome {
@@ -73,6 +81,12 @@ fn check(sc: Scenario, topo_spec: &str, label: &str, params: &Params) -> Outcome
     );
     let nu = net.num_updates();
     let g = Graph::from_network(&net);
+    // The two IGP scenarios: the stringent rules (every negative literal before every positive
+    // one) are stronger than the A-B rules they stand for, and with several flows they are often
+    // cyclic. The exact search on the A-B rules then decides (design.md, section 5). For small
+    // instances its verdict is compared with an exhaustive search over the configurations, so
+    // that neither a lost order nor an unsafe network would pass unnoticed.
+    let verified = nu <= 14;
     match synthesize(&net, &opts) {
         Ok(out) => {
             for k in 0..=nu {
@@ -86,22 +100,26 @@ fn check(sc: Scenario, topo_spec: &str, label: &str, params: &Params) -> Outcome
                     );
                 }
             }
-            Outcome::Checked(nu)
+            let cyclic = out.stats.fallback.is_some();
+            assert!(!cyclic || sc.is_igp(), "{what}: cyclic stringent rules");
+            let verified = cyclic && verified;
+            if verified {
+                assert!(safe_order_exists(&net, &g, opts.ecmp), "{what}");
+            }
+            Outcome::Checked {
+                updates: nu,
+                cyclic,
+                verified,
+            }
         }
-        // The two IGP scenarios: the stringent rules (every negative literal before every
-        // positive one) are stronger than the A-B rules they stand for, and with several flows
-        // they are often cyclic. The paper's method has no fallback for that (design.md, section 5).
-        // A safe order does exist; for small instances that is checked here exhaustively, so
-        // that a cycle caused by an unsafe network would not pass unnoticed.
-        Err(Error::NoStringentOrder { .. }) if sc.is_igp() => {
-            let verified = nu <= 14;
+        Err(Error::NoSafeOrder { .. }) if sc.is_igp() => {
             if verified {
                 assert!(
-                    safe_order_exists(&net, &g, opts.ecmp),
-                    "{what}: cyclic rules and no safe order at all"
+                    !safe_order_exists(&net, &g, opts.ecmp),
+                    "{what}: no order found although a safe order exists"
                 );
             }
-            Outcome::CyclicButOrderable { verified }
+            Outcome::NoOrder { verified }
         }
         Err(e) => panic!("{what}: {}", e.describe(&net)),
     }
@@ -109,42 +127,63 @@ fn check(sc: Scenario, topo_spec: &str, label: &str, params: &Params) -> Outcome
 
 #[test]
 fn every_scenario_is_safe_and_its_sequence_checks() {
-    let (mut checked, mut updates, mut cyclic, mut verified) = (0usize, 0usize, 0usize, 0usize);
+    let (mut checked, mut updates, mut cyclic, mut ordered, mut none, mut verified) =
+        (0usize, 0usize, 0usize, 0usize, 0usize, 0usize);
     let mut cyclic_default = Vec::new();
     for sc in Scenario::ALL {
         for t in TOPOLOGIES {
             for (label, params) in variants(sc) {
-                match check(sc, t, label, &params) {
-                    Outcome::Checked(n) => {
+                let outcome = check(sc, t, label, &params);
+                let is_cyclic = match outcome {
+                    Outcome::Checked {
+                        updates: n,
+                        cyclic: c,
+                        verified: v,
+                    } => {
                         checked += 1;
                         updates += n;
-                    }
-                    Outcome::CyclicButOrderable { verified: v } => {
-                        cyclic += 1;
+                        ordered += usize::from(c);
                         verified += usize::from(v);
-                        if label == "default" {
-                            cyclic_default.push(format!("{sc} on {t}"));
-                        }
+                        c
+                    }
+                    Outcome::NoOrder { verified: v } => {
+                        none += 1;
+                        verified += usize::from(v);
+                        true
+                    }
+                };
+                if is_cyclic {
+                    cyclic += 1;
+                    if label == "default" {
+                        cyclic_default.push(format!("{sc} on {t}"));
                     }
                 }
             }
         }
     }
     eprintln!(
-        "scenarios: {checked} sequences checked at every prefix ({updates} updates in total); {cyclic} IGP instances with cyclic stringent rules, {verified} of them shown orderable by exhaustive search"
+        "scenarios: {checked} sequences checked at every prefix ({updates} updates in total); \
+         {cyclic} IGP instances with cyclic stringent rules: {ordered} ordered by the exact \
+         search, {none} without a safe order; {verified} verdicts compared with the exhaustive \
+         search"
     );
-    // With one flow, the IGP scenarios succeed on these topologies too.
+    // With one flow, the IGP scenarios have acyclic stringent rules on these topologies too.
     assert!(
         cyclic_default.is_empty(),
         "cyclic with one flow: {cyclic_default:?}"
     );
     // Every BGP scenario instance (7 scenarios, 4 topologies, 3 or 1 variants) succeeds, and so
     // does every one-flow IGP instance (2 scenarios, 4 topologies).
-    assert_eq!(checked + cyclic, 5 * 4 * 3 + 2 * 4 + 2 * 4 * 2);
-    // The five-flow instances keep the cyclic branch and its exhaustive check exercised.
+    assert_eq!(checked + none, 5 * 4 * 3 + 2 * 4 + 2 * 4 * 2);
+    // The five-flow instances keep the cyclic branch, the exact search and the exhaustive
+    // comparison exercised.
+    assert!(
+        ordered > 0,
+        "no cyclic instance ordered by the exact search"
+    );
     assert!(
         verified > 0,
-        "no cyclic instance verified by exhaustive search"
+        "no cyclic instance compared with the exhaustive search"
     );
 }
 
@@ -220,8 +259,8 @@ fn primary_prefix_placements_are_safe_and_check() {
             assert!(case.holds(&lay), "{sc} on {t} seed {seed}: not {case:?}");
             let label = format!("primary_prefix, {case:?}, seed {seed}");
             match check(sc, t, &label, &params) {
-                Outcome::Checked(_) => checked += 1,
-                Outcome::CyclicButOrderable { .. } => unreachable!("BGP scenarios are not cyclic"),
+                Outcome::Checked { cyclic: false, .. } => checked += 1,
+                _ => unreachable!("BGP scenarios are not cyclic"),
             }
         }
     }
@@ -332,9 +371,9 @@ fn primary_prefix_waypoints_are_covered() {
 /// topologies, and it is checked at each prefix under both readings.
 ///
 /// With the default reading the corners are safe too (its violations lie inside those of the
-/// egress reading); whether the stringent rules are acyclic is reported, not asserted, and a
-/// sequence found is checked in the same way. Both readings give the same output for 1, 4 and
-/// all threads.
+/// egress reading); whether the stringent rules are acyclic, and what the exact search then
+/// gives, is reported, not asserted, and a sequence found is checked in the same way. Both
+/// readings give the same output for 1, 4 and all threads.
 #[test]
 fn waypoints_only_with_both_readings() {
     let params = Params {
@@ -412,15 +451,20 @@ fn waypoints_only_with_both_readings() {
                         }
                     }
                     eprintln!(
-                        "{what}: {nu} updates, {} rules, {} levels; {} deferred, {} IGP runs",
+                        "{what}: {nu} updates, {} rules, {} levels{}; {} deferred, {} IGP runs",
                         out.clauses.len(),
                         out.levels.len(),
+                        if out.stats.fallback.is_some() {
+                            " (cyclic stringent rules, ordered by the exact search)"
+                        } else {
+                            ""
+                        },
                         out.stats.deferred_instances,
                         out.stats.bgp_igp_runs
                     );
                 }
-                Err(Error::NoStringentOrder { .. }) => {
-                    eprintln!("{what}: cyclic stringent rules");
+                Err(Error::NoSafeOrder { .. }) => {
+                    eprintln!("{what}: cyclic stringent rules, no safe order");
                 }
                 Err(e) => panic!("{what}: {}", e.describe(&net)),
             }

@@ -319,8 +319,8 @@ pub struct AbOrder { pub levels: Levels, pub stats: AbStats }
 pub enum AbError {
     Malformed { clause: usize },
     UpdateOutOfRange { clause: usize, update: UpdateId },
-    Unsatisfiable { clauses: Vec<usize>, minimal: bool, stats: AbStats },
-    Budget { stats: AbStats },
+    Unsatisfiable { clauses: Vec<usize>, minimal: bool, stats: Box<AbStats> },
+    Budget { stats: Box<AbStats> },
 }
 pub fn synthesize_ab(db: &ClauseDb, num_updates: usize, opts: &AbOptions) -> Result<AbOrder, AbError>;
 pub fn levels_from_order(db: &ClauseDb, order: &[UpdateId], num_updates: usize) -> Result<Levels, CheckError>;
@@ -335,9 +335,12 @@ graph is acyclic it returns the levels of `synthesize_levels`. The budget counts
 time, so the outcome does not depend on the machine. A conflict at decision level 0 completes a
 proof and is reported as `Unsatisfiable` even when it is one beyond the limit. The counters of
 `Unsatisfiable` are those of the search that found it; shrinking the subset is not counted.
+The error carries the counters in a box, so that a `Result` of it stays small.
 `AbTuning` and `synthesize_ab_tuned` are hidden from the documentation; they switch the steps
 below on and off (`decompose`, `guided`, `lazy`, `lazy_batch`, `collapse`, `pair_limit`,
-`prop_limit`) for the tests and measurements and give the same verdicts in every setting.
+`prop_limit`) and set the solver's parameters (`restart_unit`, `reduce_first`, `reduce_inc`,
+`compact_always`; the defaults are those below) for the tests and measurements, and give the
+same verdicts in every setting.
 
 The counters form a funnel, from the input to what the solver sees: `rule_updates` and `rules`
 (updates in some rule and rules, ignored clauses left out); `components`, `component_updates`
@@ -466,13 +469,18 @@ Tests use fixed hand-written cases and rule sets of generated networks only:
   (14 updates) the verdict equals an exhaustive search over all 2^14 configurations. Reported
   conflicting rules have no order by a search over orders of the updates they involve, and when
   `minimal`, every set with one rule less has one. Each step switched off in turn (and all three
-  of `decompose`, `guided` and `lazy`) gives the same verdicts. With `CURSOR_Z3` set to an SMT
-  solver binary, its verdicts on the output of `write_smt2` agree on every input.
+  of `decompose`, `guided` and `lazy`) gives the same verdicts. The generated inputs need at
+  most a few conflicts, so with the default parameters the solver never removes a learnt
+  clause. Two more settings therefore combine eager parameters (restart unit 1, a removal after
+  every conflict, compaction after every removal) with the settings in which the solver has
+  the most conflicts (`lazy` off; all three off on the inputs of at most 10,000 rules): the
+  same verdicts, and over these runs 485 conflicts, 192 restarts and 249 removed learnt clauses
+  (both asserted positive, so that the test fails if these paths stop being reached). With
+  `CURSOR_Z3` set to an SMT solver binary, its verdicts on the output of `write_smt2` agree on
+  every input. The same file checks the pipeline's use of the search (section 10).
 
-`crates/cursor-testkit/examples/ab_fallback.rs` runs the analysis on scenario files, applies
-`synthesize_ab` when `synthesize_levels` reports a cycle, checks the result with
-`check_sequence`, prints the funnel counters and the conflicting rules with the property
-instances they come from, and can export both the rules and the subset as SMT-LIB.
+`cursor synth --summary --stats --smt2 FILE` (section 12) prints the funnel counters and the
+conflicting rules with the property instances they come from, and writes the rules as SMT-LIB.
 
 ## 6. `cursor-core::sym`
 
@@ -854,7 +862,9 @@ decision process, and it is where this model differs from a network whose polici
 pub struct Options { pub threads: usize /* 0 = all cores */, pub ecmp: bool,
                      pub max_cubes_per_property: usize, pub max_bdd_nodes: usize,
                      pub skip_covered: bool /* default true; only synthesize reads it */,
-                     pub egress_waypoints: bool /* default false; section 9, "Egress reading" */ }
+                     pub egress_waypoints: bool /* default false; section 9, "Egress reading" */,
+                     pub fallback: bool /* default true; only synthesize reads it */,
+                     pub max_conflicts: u64 /* default 1,000,000; 0 = no limit */ }
 pub enum Corner { Initial, Target }
 pub struct UnsafeInstance { pub instance: usize, pub corner: Corner }
 pub struct Analysis { pub clauses: ClauseDb,                 // raw: instance order, provenance = index into net.properties
@@ -865,7 +875,10 @@ pub enum Error {
     Unsafe { instances: Vec<UnsafeInstance> },               // the initial or target configuration is unsafe
     TooManyCubes { instance: usize, limit: usize },
     TaskTooLarge { what: String, limit: usize },
-    NoStringentOrder { updates: Vec<UpdateId>, clauses: Vec<Vec<Lit>>, instances: Vec<u32> },   // one cycle
+    NoStringentOrder { updates: Vec<UpdateId>, clauses: Vec<Vec<Lit>>, instances: Vec<u32> },   // one cycle; fallback off
+    NoSafeOrder { clauses: Vec<Vec<Lit>>, instances: Vec<u32>, minimal: bool,
+                  fallback: Box<FallbackStats> },              // rules that admit no order
+    SearchBudget { limit: u64, fallback: Box<FallbackStats> },  // max_conflicts spent
     RmgCycle { routers: Vec<RouterId> },
     Unsupported { what: String },                            // kept for callers; no longer produced
     ThreadPool { message: String },
@@ -873,6 +886,9 @@ pub enum Error {
 pub fn analyze(net: &Network, opts: &Options) -> Result<Analysis, Error>;                // every instance exactly
 pub fn analyze_for_synthesis(net: &Network, opts: &Options) -> Result<Analysis, Error>;  // covered instances skipped
 pub fn synthesize(net: &Network, opts: &Options) -> Result<Output, Error>;
+pub fn synthesize_with(net: &Network, opts: &Options,
+                       on_rules: &mut dyn FnMut(&ClauseDb)) -> Result<Output, Error>;
+pub struct FallbackStats { /* the counters of AbStats under the CLI's names, and the time */ }
 ```
 
 1. **Slice** from the model alone. Group property instances into tasks:
@@ -887,8 +903,21 @@ pub fn synthesize(net: &Network, opts: &Options) -> Result<Output, Error>;
    own `Ctx` that is `reset` at the start of every task, and with a large stack (BDD recursion
    depth is the number of variables on a path). Collect per-task results in task order. The
    first failing task in task order is the one reported, whatever the thread count.
-3. **Merge** into one `ClauseDb` in instance order; `synthesize` then runs `normalize`,
-   `synthesize_levels`, `sequence` and `check_sequence` (a failing check is a bug and panics).
+3. **Merge** into one `ClauseDb` in instance order; `synthesize` then runs `normalize`.
+4. **Order** in two steps, as in the paper. First `synthesize_levels` on the stringent rules.
+   If they are cyclic and `fallback` is on, `synthesize_ab` on the same rules with
+   `max_conflicts` (section 5). Either step's levels go through `sequence` and
+   `check_sequence` (a failing check is a bug and panics). When the second step proves that
+   no order exists the result is `NoSafeOrder` with the rules of the reported subset and their
+   instances, in the subset's order; when the budget runs out it is `SearchBudget`. With
+   `fallback` off only the first step runs, and a cycle is `NoStringentOrder` with one cycle
+   of the stringent graph. Other errors of either step are excluded by the corner checks and
+   panic.
+
+`synthesize_with` hands the normalized rules to `on_rules` exactly once, after the check of the
+end configurations and before ordering, so also when ordering then fails; it is not called when
+an end is unsafe or the analysis fails. `synthesize` is `synthesize_with` with a hook that does
+nothing; the CLI uses the hook to write the SMT-LIB file and to count the rules of a failed run.
 
 `analyze` reports unsafe instances instead of failing, so that callers can show all of them;
 `synthesize` turns a non-empty list into `Error::Unsafe`. `Error` implements `Display` given a
@@ -898,9 +927,17 @@ and after normalization, levels, and for BGP: classes, collapsed classes, RMG no
 nodes visited, pushes, candidates, sweeps, cost tiers, IGP runs and how many of them were run
 towards property sources; for the lazy pipeline below: deferred and covered instances, relaxed
 cubes, second-round tasks; instances read by egress; collections made to stay within the budget)
-plus wall time per phase;
-nothing in `Output` or `Analysis` other than `stats` may depend on timing or on the number of
-threads.
+plus wall time per phase. `time_levels` is the level-based attempt (also when it finds a cycle),
+`time_synth` everything after merging, the fallback included. `Stats::fallback` is `Some` iff the
+fallback ran and found the order: `FallbackStats` has `rule_updates`, `passes` (`rounds`),
+`components`, `component_updates`, `component_rules`, `largest_updates`, `largest_rules`,
+`greedy_components` (`initial_order_valid`), `solver_components`, `solver_rounds`,
+`solver_rules`, `solver_updates`, the solver's `decisions`, `propagations`, `conflicts`,
+`theory_conflicts`, `restarts`, `learnt_clauses`, `deleted_clauses`, and `time` (shrinking a
+conflicting subset included). It is serialized only when present, so the stats of every other run
+keep their keys. `NoSafeOrder` and `SearchBudget` carry the same counters. Nothing in `Output`,
+`Analysis` or `Error` other than `stats` and the `time` of `FallbackStats` may depend on timing
+or on the number of threads.
 
 ### The node budget
 
@@ -1095,7 +1132,8 @@ sides get at least one egress (if `egresses` is 1, use 2).
   factor keeps every shortest path, so the target is safe as well. One flow by default because
   the stringent rules of different flows often contradict each other: over 20 seeds on six small
   topologies, 14 to 20 instances had acyclic stringent rules with one flow and 1 to 9 with five
-  (README, "Limits").
+  (README, "Limits"). Cyclic stringent rules go to the exact search on the A-B rules (sections
+  5 and 10).
 
 The paper does not pin these details down; `acquisition` and `split` in particular are this
 project's reading. Every choice is a parameter.
@@ -1108,6 +1146,7 @@ cursor gen <scenario> --topology <spec> [--seed N] [--weight-max W] [--egresses 
                       [--directed-updates] [--pretty] [-o FILE]
 cursor synth <FILE | -> [--threads N] [--no-ecmp] [--max-cubes N] [--max-nodes N]
                         [--no-skip-covered] [--egress-waypoints]
+                        [--no-fallback] [--max-conflicts N] [--smt2 FILE]
                         [--stats] [--rules] [--summary] [-o FILE]
 ```
 
@@ -1124,12 +1163,37 @@ cursor synth <FILE | -> [--threads N] [--no-ecmp] [--max-cubes N] [--max-nodes N
   "stats": { } }
 ```
 
-`rule_list` only with `--rules` (the normalized A-B rules: one of `one_of` must be applied before
-the last of `before_last_of`), `stats` only with `--stats` (the engine's counters and phase times
-plus the tool's own phases: read, parse, lower, synthesize, write; times in seconds). Everything
-except `stats` is byte-identical for any `--threads`. `--summary` adds one tab-separated line on
-stderr (`summary`, routers, updates, rules, levels, exit code, synthesis time), which
-`scripts/sweep.sh` and `scripts/scale.sh` turn into their tables.
+`levels[0]` is applied first, in any order inside a level. When the stringent rules are cyclic
+and the fallback (section 10) found the order, `levels` are the layers of that order
+(`levels_from_order`, section 5), with the same guarantee, and one more key follows `sequence`:
+
+```json
+"fallback": {"rule_updates": 13, "components": 2, "component_updates": 11, "component_rules": 23,
+             "greedy_components": 2, "solver_components": 0, "solver_updates": 0,
+             "solver_rules": 0, "solver_rounds": 0, "conflicts": 0}
+```
+
+These are deterministic counters only. When the fallback did not run the key is absent.
+`rule_list` only with `--rules` (the normalized A-B
+rules: one of `one_of` must be applied before the last of `before_last_of`), `stats` only with
+`--stats` (the engine's counters and phase times, `stats.fallback` with all of `FallbackStats`
+when present, plus the tool's own phases: read, parse, lower, synthesize, write; times in
+seconds). Everything except `stats` is byte-identical for any `--threads`.
+
+`--summary` adds one tab-separated line on stderr with fifteen fields: `summary`, routers,
+updates, rules, levels, exit code, synthesis time; then what the fallback did (`-`: it did not
+run; `decomposition`, `greedy` or `solver`: it found the order, and this step settled it;
+`none`: no safe order; `budget`), its `rule_updates`, `component_updates`, `component_rules`,
+`solver_updates`, `solver_rules`, `conflicts` and its time in seconds (these seven are `-` when
+the eighth is). The rules are filled whenever they were derived, also when ordering then
+fails. `scripts/sweep.sh` and `scripts/scale.sh` read the first seven fields into their tables.
+
+`--no-fallback` stops after the level-based synthesis (`Options::fallback` off).
+`--max-conflicts` is the conflict budget of the fallback (`Options::max_conflicts`, default
+1,000,000; 0 means no limit). `--smt2 FILE` writes the normalized rules as an SMT-LIB 2 script
+(`write_smt2`, section 5, update names in the comments) through the hook of `synthesize_with`:
+whenever the rules were derived, whatever the ordering then gives, and not when an end
+configuration is unsafe. An I/O error on it is a failure with exit code 1.
 
 `--max-cubes` and `--max-nodes` are the two budgets of section 10 (`max_cubes_per_property`,
 `max_bdd_nodes`); a run that exceeds one says which option raises it. `--no-skip-covered` turns
@@ -1141,11 +1205,17 @@ safe under the default reading; an instance can be unsafe at an end (exit code 3
 reading only.
 
 Failures go to stderr as readable text with names, never ids: for an unsafe end configuration the
-property instances and which end (the first 20, then a count); for cyclic stringent rules the
-cycle and the property behind each step. Exit codes: 0 success; 3 the initial or target
-configuration is unsafe; 4 the stringent rules are cyclic, so the level-based synthesis finds no
-order (a safe order may still exist); 2 a usage error (clap's default); 1 anything else
-(unreadable input, invalid model, a budget exceeded).
+property instances and which end (the first 20, then a count); for cyclic stringent rules with
+`--no-fallback` the cycle and the property behind each step; when no safe order exists the rules
+of the conflicting subset, one per line ("one of [...] before the last of [...]" and the
+property; the first 20, then a count), and whether the subset is minimal ("these N rules exclude
+each other") or was not shrunk to a minimal one. Exit codes: 0 success; 3 the initial or target
+configuration is unsafe; 4 with `--no-fallback`, the stringent rules are cyclic, so the
+level-based synthesis finds no order (a safe order may still exist); 5 no order of the updates
+keeps every intermediate configuration safe; 2 a usage error (clap's default); 1 anything else
+(unreadable input, invalid model, a budget exceeded, including the conflict budget, whose message
+names `--max-conflicts`). Exit codes 3, 4 and 5 write nothing to standard output and create no
+output file.
 
 **Allocator.** The `cursor` binary sets mimalloc as its global allocator (feature `mimalloc` of
 `cursor-cli`, on by default). Reading an instance allocates a string for every name in every
@@ -1181,16 +1251,31 @@ Test-only. Contains the one place where configuration states are enumerated.
 - **Determinism**: identical `Output` (apart from `stats`) for 1 and 4 threads.
 - **Scenario instances**: every scenario, in every parameter variant it accepts, on four small
   topologies. Each returned sequence is checked concretely at each of its `n + 1` prefixes (a
-  walk along the sequence, linear in `n`). The IGP scenarios must succeed with one flow; a
-  five-flow variant keeps the cyclic outcome exercised, and for small instances an exhaustive
-  search then confirms that a safe order exists, so that a cycle caused by an unsafe network
-  would not pass unnoticed. A separate test places the primary and the backup egress of
+  walk along the sequence, linear in `n`). The IGP scenarios must have acyclic stringent rules
+  with one flow; a five-flow variant keeps cyclic rules exercised, which the fallback then
+  decides (an order, walked like the others, or `NoSafeOrder`). For instances of at most 14
+  updates the fallback's verdict is compared with an exhaustive search over the
+  configurations. The run gives 84 sequences, 8 instances with cyclic stringent rules, all 8
+  ordered by the fallback and none without an order, and 6 verdicts compared with the
+  exhaustive search. A separate test places the primary and the backup egress of
   `primary_prefix` in each position relative to the reflectors that the source rule
   distinguishes, asserting that each placement really occurs. Another asserts what the lazy
   pipeline must do there: in `fm2msrr` every deferred instance is covered and no IGP run happens
   when the two egresses are in different clusters or the primary one is a reflector, and
   otherwise some instance goes to the second round and has a clause of its own; the scenarios
   without weight changes defer nothing.
+- **Random and hand-written networks** (`tests/pipeline.rs`, `bgp.rs`, `lazy.rs`,
+  `egress.rs`) run with `fallback: false`: where their stringent rules are cyclic they count
+  `NoStringentOrder`, and the fallback is tested on generated networks only
+  (section 5 and below). The counts: 80 of 20,000 IGP networks and 17 of 6,000 BGP networks
+  without a stringent order; 16 with skipping on and off in the lazy test, 42 in the egress
+  test.
+- **The fallback in the pipeline** (`tests/fallback.rs`, `pipeline_runs_the_fallback`), on the
+  twelve Abilene inputs of section 5 and two `ba:50:2` ones: `synthesize` with the default
+  options returns the levels of `synthesize_ab` on the same rules and its counters in
+  `stats.fallback`, or `NoSafeOrder` with the same subset, instances and counters (9 orders,
+  5 without an order); with `fallback: false` it returns `NoStringentOrder`; `synthesize_with`
+  calls its hook exactly once with the normalized rules in both cases.
 - **The lazy pipeline** (`tests/lazy.rs`), on random networks with a preferred and a backup
   egress (`BgpGenConfig::primary`) that mix session, route, weight and link updates. On 6,000 of
   them, `synthesize` with skipping on and off reports the same unsafe instances; where there are
@@ -1232,4 +1317,14 @@ Test-only. Contains the one place where configuration states are enumerated.
   `examples/`. `fig1.json` gives three rules and the two levels above. `triangle.json` (three
   routers, each update doubles one weight, waypoint R3 to R1 via R2) gives the levels `[c]`,
   `[a, b]`. `fig3.json`, the network of Fig. 3 with the waypoint R3 to R1 via R2, has that
-  waypoint violated in both end configurations and exits with code 3.
+  waypoint violated in both end configurations and exits with code 3. The fallback is run on
+  generated Abilene instances (`double-igp`): 5 flows, seed 0, exits with code 4 only with
+  `--no-fallback` and is otherwise ordered by the decomposition; 20 flows, seed 1, gives an
+  order and the `fallback` object with fixed counters (two components, both settled by the
+  greedy order), identical for 1 and 4 threads, with `stats.fallback` and its `time` under
+  `--stats`; 50 flows, seed 4, exits with code 5 and names its two rules, with nothing on
+  standard output and no output file; 50 flows, seed 0, needs 6 conflicts, so
+  `--max-conflicts 1` is exit code 1 naming the option and `--max-conflicts 6` reports a subset
+  that was not shrunk. `--smt2` writes the script for an order and for exit code 5, not for
+  exit code 3, and an unwritable path is exit code 1. The fifteen `--summary` fields are
+  checked without the fallback, with it, and for exit codes 3, 4, 5 and 1.

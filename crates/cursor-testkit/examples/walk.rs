@@ -7,7 +7,9 @@
 //!     [--egresses K] [--flows F] [--seed S] [--threads N] [--reversed]
 //! ```
 //!
-//! Generates the instance with `cursor-scenarios`, runs `synthesize`, and then builds each of
+//! Generates the instance with `cursor-scenarios`, runs `synthesize` (with the exact search on
+//! the A-B rules when the stringent rules are cyclic; the output says when it found the
+//! order), and then builds each of
 //! the `n + 1` configurations along the returned sequence concretely (plain Dijkstra and plain
 //! BiNode, `cursor_testkit::brute`) and checks every property instance in it. With
 //! `--egress-waypoints` the instances read by egress are also checked under that reading.
@@ -19,7 +21,8 @@
 //! `n + 1` times the size of the network: a few tens of thousands of updates are practical.
 //!
 //! Exit code 0 when no instance is violated anywhere, 1 when one is or when `synthesize` finds
-//! no order, 2 on a usage error.
+//! no order (also when no safe order exists or the conflict budget of the exact search runs
+//! out), 2 on a usage error.
 
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -27,7 +30,7 @@ use std::sync::Mutex;
 use std::time::Instant;
 
 use cursor_core::igp::Graph;
-use cursor_core::{synthesize, Options};
+use cursor_core::{synthesize, Error, Options};
 use cursor_model::{Network, Property, PropertyKind, Target};
 use cursor_scenarios::{generate, topology, Params, Scenario};
 use cursor_testkit::brute::{prefix_assignment, State};
@@ -131,7 +134,16 @@ fn main() -> ExitCode {
         Err(e) => {
             let text = e.describe(&net).to_string();
             let short: String = text.chars().take(600).collect();
-            println!("synthesize: no order: {short}");
+            let what = match &e {
+                Error::NoSafeOrder { clauses, .. } => {
+                    format!("no safe order exists ({} conflicting rules)", clauses.len())
+                }
+                Error::SearchBudget { limit, .. } => {
+                    format!("the exact search reached its budget of {limit} conflicts")
+                }
+                _ => "no order".to_string(),
+            };
+            println!("synthesize: {what}: {short}");
             return ExitCode::from(1);
         }
     };
@@ -141,6 +153,19 @@ fn main() -> ExitCode {
         out.levels.len(),
         t.elapsed()
     );
+    if let Some(f) = &out.stats.fallback {
+        println!(
+            "synthesize: cyclic stringent rules; the exact search found the order \
+             ({} components left by the decomposition, {} settled by the greedy order, \
+             solver on {} with {} rules, {} conflicts, {:.3?})",
+            f.components,
+            f.greedy_components,
+            f.solver_components,
+            f.solver_rules,
+            f.conflicts,
+            f.time
+        );
+    }
     let mut sorted = out.sequence.clone();
     sorted.sort_unstable();
     assert_eq!(

@@ -6,9 +6,10 @@ use std::io::{self, Write};
 use crate::clause::{ClauseDb, UpdateId};
 use crate::synth::contradictory;
 
-/// Writes Eq. (ab_smt) for `db`: one integer `x<i>` per update `i` that occurs in a rule (its
-/// position in the order), and per rule the disjunction of `x_u < x_w` over `u` in `N` and `w`
-/// in `P`. The script is satisfiable iff an order of the updates satisfies every A-B rule.
+/// Writes the A-B rules of `db` as an order problem, the formula of the paper's fallback: one
+/// integer `x<i>` per update `i` that occurs in a rule (its position in the order), and per
+/// rule the disjunction of `x_u < x_w` over `u` in `N` and `w` in `P`. The script is
+/// satisfiable iff an order of the updates satisfies every A-B rule.
 ///
 /// `name(i)` is written as a comment next to the declaration of `x<i>` (line breaks become
 /// spaces). Clauses holding both polarities of one update impose nothing and are skipped. A
@@ -50,11 +51,11 @@ pub fn write_smt2<W: Write>(
     let rules = active.iter().filter(|&&a| a).count();
     writeln!(
         out,
-        "; A-B rules of a clause database (Eq. ab_smt): x<i> is the position of update i in"
+        "; A-B rules as an order problem: x<i> is the position of update i in the order,"
     )?;
     writeln!(
         out,
-        "; the order, and each rule asks that some update of N comes before some update of P."
+        "; and each rule asks that some update of N comes before some update of P."
     )?;
     writeln!(out, "; updates declared: {declared}")?;
     writeln!(out, "; rules: {rules}")?;

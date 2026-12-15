@@ -30,6 +30,8 @@ fn opts(threads: usize, ecmp: bool, skip_covered: bool, egress_waypoints: bool) 
         ecmp,
         skip_covered,
         egress_waypoints,
+        // Random networks: cyclic stringent rules are counted, not handed to the exact search.
+        fallback: false,
         ..Options::default()
     }
 }

@@ -20,7 +20,7 @@ const BGP_SCENARIOS: [&str; 7] = [
 
 /// IGP instances whose stringent rules are acyclic (one flow, the default). The seeds were
 /// picked by trying seeds in order when the default was five flows, under which seed 0 gave
-/// cyclic rules (exit code 4) for all four; they still succeed with one flow.
+/// cyclic stringent rules for all four; they still have acyclic ones with one flow.
 const IGP_CASES: [(&str, &str, &str); 4] = [
     ("double-igp", "abilene", "3"),
     ("halve-igp", "abilene", "3"),
@@ -266,8 +266,13 @@ fn stats_and_summary() {
         .find(|l| l.starts_with("summary\t"))
         .unwrap();
     let fields: Vec<&str> = line.split('\t').collect();
+    assert_eq!(fields.len(), 15, "{line}");
     assert_eq!(&fields[..6], ["summary", "3", "3", "2", "2", "0"]);
     assert!(fields[6].parse::<f64>().is_ok());
+    // The stringent rules are acyclic: the fallback did not run.
+    assert_eq!(&fields[7..], ["-"; 8]);
+    assert!(out.get("fallback").is_none());
+    assert!(!stats.contains_key("fallback"), "{stats:?}");
 
     let fixture =
         Path::new(env!("CARGO_MANIFEST_DIR")).join("../cursor-model/tests/fixtures/fig3.json");
@@ -278,7 +283,9 @@ fn stats_and_summary() {
         .find(|l| l.starts_with("summary\t"))
         .unwrap();
     let fields: Vec<&str> = line.split('\t').collect();
+    assert_eq!(fields.len(), 15, "{line}");
     assert_eq!(&fields[..6], ["summary", "3", "2", "-", "-", "3"]);
+    assert_eq!(&fields[7..], ["-"; 8]);
 }
 
 /// Everything before `stats` (which is always last).
@@ -306,15 +313,35 @@ fn output_independent_of_threads() {
     ]);
     assert_eq!(r.code, 0, "{}", r.stderr);
     instances.push(big);
-    // A cyclic instance (five flows; the default of one flow gives an acyclic one here): the
-    // failure message must not depend on the thread count either.
+    // A cyclic instance (five flows; the default of one flow gives an acyclic one here). With
+    // `--no-fallback` it fails with exit code 4, and the failure message must not depend on
+    // the thread count either; by default the decomposition of the fallback finds the order.
     let cyclic = gen_with(&dir, "double-igp", "abilene", "0", &["--flows", "5"]);
-    assert_eq!(
-        run(&["synth", s(&cyclic)]).code,
-        4,
-        "abilene seed 0 with five flows is cyclic"
+    let r = run(&["synth", s(&cyclic), "--no-fallback"]);
+    assert_eq!(r.code, 4, "abilene seed 0 with five flows is cyclic");
+    assert!(r.stdout.is_empty());
+    assert!(
+        r.stderr.contains("the stringent rules are cyclic"),
+        "{}",
+        r.stderr
     );
+    let one = run(&["synth", s(&cyclic), "--no-fallback", "--threads", "1"]);
+    let four = run(&["synth", s(&cyclic), "--no-fallback", "--threads", "4"]);
+    assert_eq!((one.code, &one.stderr), (four.code, &four.stderr));
+    let r = run(&["synth", s(&cyclic)]);
+    assert_eq!(r.code, 0, "{}", r.stderr);
+    let out = check_order(&r.stdout, &cyclic);
+    assert_eq!(out["fallback"]["components"].as_u64(), Some(0));
+    assert_eq!(out["fallback"]["rule_updates"].as_u64(), Some(14));
     instances.push(cyclic);
+    // No safe order (exit code 5).
+    instances.push(gen_with(
+        &dir,
+        "double-igp",
+        "abilene",
+        "4",
+        &["--flows", "50"],
+    ));
     for instance in &instances {
         let one = run(&["synth", s(instance), "--rules", "--threads", "1"]);
         let four = run(&["synth", s(instance), "--rules", "--threads", "4"]);
@@ -523,10 +550,13 @@ fn help_lists_scenarios_topologies_and_exit_codes() {
         "--max-nodes <N>",
         "--no-skip-covered",
         "--egress-waypoints",
+        "--no-fallback",
+        "--max-conflicts <N>",
+        "--smt2 <FILE>",
     ] {
         assert!(r.stdout.contains(option), "synth help lists {option}");
     }
-    for code in ["  0  ", "  1  ", "  2  ", "  3  ", "  4  "] {
+    for code in ["  0  ", "  1  ", "  2  ", "  3  ", "  4  ", "  5  "] {
         assert!(
             r.stdout.contains(code),
             "synth help explains exit code {code}"
@@ -610,5 +640,192 @@ fn waypoints_only_and_egress_waypoints() {
             "--waypoints-only",
         ]),
         &["waypoints_only", "--primary-prefix"],
+    );
+}
+
+/// The fields of the `--summary` line on standard error.
+fn summary_fields(stderr: &str) -> Vec<String> {
+    let line = stderr
+        .lines()
+        .find(|l| l.starts_with("summary\t"))
+        .expect("summary line");
+    let fields: Vec<String> = line.split('\t').map(str::to_string).collect();
+    assert_eq!(fields.len(), 15, "{line}");
+    fields
+}
+
+/// `double-igp` on Abilene with 20 flows, seed 1: cyclic stringent rules, two components left
+/// by the decomposition, both settled by the greedy order.
+#[test]
+fn fallback_finds_an_order() {
+    let dir = scratch("fallback_finds_an_order");
+    let instance = gen_with(&dir, "double-igp", "abilene", "1", &["--flows", "20"]);
+    let r = run(&["synth", s(&instance), "--summary"]);
+    assert_eq!(r.code, 0, "{}", r.stderr);
+    let out = check_order(&r.stdout, &instance);
+    assert_eq!(out["rules"].as_u64(), Some(26));
+    assert_eq!(
+        out["fallback"],
+        serde_json::json!({"rule_updates": 13, "components": 2, "component_updates": 11,
+                           "component_rules": 23, "greedy_components": 2,
+                           "solver_components": 0, "solver_updates": 0, "solver_rules": 0,
+                           "solver_rounds": 0, "conflicts": 0})
+    );
+    // The key sits between `sequence` and `rule_list`.
+    let with_rules = run(&["synth", s(&instance), "--rules"]);
+    let (seq, fb, rl) = (
+        with_rules.stdout.find("\"sequence\"").unwrap(),
+        with_rules.stdout.find("\"fallback\"").unwrap(),
+        with_rules.stdout.find("\"rule_list\"").unwrap(),
+    );
+    assert!(seq < fb && fb < rl, "{}", with_rules.stdout);
+    let f = summary_fields(&r.stderr);
+    assert_eq!(&f[1..6], ["11", "14", "26", "7", "0"]);
+    assert_eq!(&f[7..14], ["greedy", "13", "11", "23", "0", "0", "0"]);
+    assert!(f[14].parse::<f64>().is_ok(), "{f:?}");
+
+    let one = run(&["synth", s(&instance), "--threads", "1"]);
+    let four = run(&["synth", s(&instance), "--threads", "4"]);
+    assert_eq!(one.stdout, four.stdout);
+    assert_eq!(one.stdout, r.stdout);
+
+    let r = run(&["synth", s(&instance), "--stats"]);
+    assert_eq!(r.code, 0, "{}", r.stderr);
+    let out: Value = serde_json::from_str(&r.stdout).unwrap();
+    let f = out["stats"]["fallback"]
+        .as_object()
+        .expect("stats.fallback");
+    assert!(f["time"].is_f64(), "{f:?}");
+    for key in [
+        "passes",
+        "largest_rules",
+        "decisions",
+        "restarts",
+        "deleted_clauses",
+    ] {
+        assert!(f[key].is_u64(), "stats.fallback has {key}: {f:?}");
+    }
+    assert_eq!(f["greedy_components"].as_u64(), Some(2));
+    assert_eq!(
+        &r.stdout[..without_stats(&r.stdout).len()],
+        &one.stdout[..one.stdout.len() - 2]
+    );
+
+    // No limit is accepted and changes nothing here.
+    let r = run(&["synth", s(&instance), "--max-conflicts", "0"]);
+    assert_eq!(r.code, 0, "{}", r.stderr);
+    assert_eq!(r.stdout, one.stdout);
+}
+
+/// `double-igp` on Abilene with 50 flows, seed 4: two rules that need each other's update first.
+#[test]
+fn no_safe_order_exits_5() {
+    let dir = scratch("no_safe_order_exits_5");
+    let instance = gen_with(&dir, "double-igp", "abilene", "4", &["--flows", "50"]);
+    let out = dir.join("out.json");
+    let r = run(&["synth", s(&instance), "--summary", "-o", s(&out)]);
+    assert_eq!(r.code, 5, "{}", r.stderr);
+    assert!(r.stdout.is_empty());
+    assert!(!out.exists());
+    for needle in [
+        "no order of the updates keeps every intermediate configuration safe",
+        "these 2 rules exclude each other",
+        "rule \"one of [w-Indianapolis-Atlanta] before the last of [w-KansasCity-Houston]\"",
+        "rule \"one of [w-KansasCity-Houston] before the last of [w-Indianapolis-Atlanta]\"",
+    ] {
+        assert!(
+            r.stderr.contains(needle),
+            "stderr names {needle:?}: {}",
+            r.stderr
+        );
+    }
+    let f = summary_fields(&r.stderr);
+    assert_eq!(&f[1..6], ["11", "14", "152", "-", "5"]);
+    assert_eq!(&f[7..11], ["none", "14", "14", "152"]);
+    assert!(f[14].parse::<f64>().is_ok(), "{f:?}");
+    // Exit code 4 only without the fallback; the rules are known either way.
+    let r = run(&["synth", s(&instance), "--summary", "--no-fallback"]);
+    assert_eq!(r.code, 4, "{}", r.stderr);
+    let f = summary_fields(&r.stderr);
+    assert_eq!(&f[1..6], ["11", "14", "152", "-", "4"]);
+    assert_eq!(&f[7..], ["-"; 8]);
+}
+
+/// The conflict budget of the exact search, on `double-igp` on Abilene with 50 flows, seed 0
+/// (no safe order; the search needs 6 conflicts).
+#[test]
+fn conflict_budget_names_its_option() {
+    let dir = scratch("conflict_budget_names_its_option");
+    let instance = gen_with(&dir, "double-igp", "abilene", "0", &["--flows", "50"]);
+    let r = run(&["synth", s(&instance), "--max-conflicts", "1", "--summary"]);
+    assert_failure(&r, &["conflict budget (1)", "--max-conflicts"]);
+    let f = summary_fields(&r.stderr);
+    assert_eq!(&f[3..6], ["65", "-", "1"]);
+    assert_eq!(&f[7..9], ["budget", "14"]);
+    assert_eq!(f[13], "1");
+    // Enough for the proof but not for shrinking the subset: not minimal.
+    let r = run(&["synth", s(&instance), "--max-conflicts", "6"]);
+    assert_eq!(r.code, 5, "{}", r.stderr);
+    assert!(
+        r.stderr
+            .contains("a subset that was not shrunk to a minimal one"),
+        "{}",
+        r.stderr
+    );
+    let r = run(&["synth", s(&instance)]);
+    assert_eq!(r.code, 5, "{}", r.stderr);
+    assert!(
+        r.stderr.contains("rules exclude each other"),
+        "{}",
+        r.stderr
+    );
+}
+
+/// Checks an SMT-LIB file written by `--smt2` for an instance with `rules` rules.
+fn check_smt2(path: &Path, rules: usize) {
+    let text = std::fs::read_to_string(path).expect("smt2 file written");
+    let first = text.lines().next().unwrap();
+    assert!(first.starts_with("; A-B rules"), "{first}");
+    assert!(text.contains(&format!("; rules: {rules}\n")), "{text}");
+    assert!(text.contains("\n(set-logic QF_IDL)\n"));
+    assert!(
+        text.contains("(declare-const x0 Int) ; w-"),
+        "update names in comments"
+    );
+    assert_eq!(
+        text.lines().filter(|l| l.starts_with("(assert ")).count(),
+        rules
+    );
+    assert!(text.ends_with("\n(check-sat)\n"));
+}
+
+#[test]
+fn smt2_file() {
+    let dir = scratch("smt2_file");
+    let ok = gen_with(&dir, "double-igp", "abilene", "1", &["--flows", "20"]);
+    let path = dir.join("ok.smt2");
+    let r = run(&["synth", s(&ok), "--smt2", s(&path)]);
+    assert_eq!(r.code, 0, "{}", r.stderr);
+    check_smt2(&path, 26);
+    // The result is the same with and without the file.
+    assert_eq!(r.stdout, run(&["synth", s(&ok)]).stdout);
+
+    // Written also when no safe order follows.
+    let none = gen_with(&dir, "double-igp", "abilene", "4", &["--flows", "50"]);
+    let path = dir.join("none.smt2");
+    let r = run(&["synth", s(&none), "--smt2", s(&path)]);
+    assert_eq!(r.code, 5, "{}", r.stderr);
+    check_smt2(&path, 152);
+
+    // Not written for an unsafe end configuration.
+    let path = dir.join("fig3.smt2");
+    let r = run(&["synth", s(&example("fig3.json")), "--smt2", s(&path)]);
+    assert_eq!(r.code, 3, "{}", r.stderr);
+    assert!(!path.exists());
+
+    let unwritable = dir.join("no-such-dir").join("rules.smt2");
+    assert_failure(
+        &run(&["synth", s(&ok), "--smt2", s(&unwritable)]),
+        &["cannot write", "rules.smt2"],
     );
 }
