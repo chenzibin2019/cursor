@@ -18,6 +18,9 @@ Scenarios (BGP ones ask for reachability from every router to every egress prefi
   halve-igp    IGP only: every link weight halved; waypoint properties (--flows)
   acquisition  two full-mesh networks linked and merged into one route-reflector cluster
   split        the reverse of acquisition: one cluster split into two full-mesh networks
+  fm2mcrr-rehome  as fm2mcrr, and the eBGP session of every egress router moves to a
+               router of its cluster: brought up there (up-<new>-<old>), shut down at the
+               old one (down-<old>-<new>); not with --shared-prefix or --primary-prefix
 
 Topologies (--topology):
   abilene         the 11-router, 14-link Abilene backbone
@@ -36,7 +39,7 @@ output), 2 usage error.";
 #[command(after_help = SCENARIOS)]
 pub struct GenArgs {
     /// Scenario: fm2scrr, scrr2fm, fm2mcrr, mcrr2fm, fm2msrr, double-igp, halve-igp,
-    /// acquisition or split (described below).
+    /// acquisition, split or fm2mcrr-rehome (described below).
     pub scenario: String,
     /// Topology spec: abilene, ring:<n>, grid:<w>x<h>, ba:<n>:<m> or gml:<path>.
     #[arg(long, value_name = "SPEC")]
@@ -50,7 +53,8 @@ pub struct GenArgs {
     /// Number of egress routers announcing prefixes (BGP scenarios; default max(2, n/10)).
     #[arg(long, value_name = "K")]
     pub egresses: Option<usize>,
-    /// Number of route reflectors (fm2mcrr, mcrr2fm, fm2msrr; default max(2, n/20)).
+    /// Number of route reflectors (fm2mcrr, mcrr2fm, fm2msrr, fm2mcrr-rehome; default
+    /// max(2, n/20)).
     #[arg(long, value_name = "C")]
     pub clusters: Option<usize>,
     /// Number of waypoint properties to draw (double-igp, halve-igp).
@@ -128,9 +132,21 @@ pub fn run(args: &GenArgs) -> Result<(), Failure> {
             .map(|&r| topo.names[r as usize].as_str())
             .collect()
     };
+    let moved = if lay.new_edges.is_empty() {
+        String::new()
+    } else {
+        let pairs: Vec<String> = lay
+            .egresses
+            .iter()
+            .zip(&lay.new_edges)
+            .map(|(&o, &n)| format!("{} to {}", topo.names[o as usize], topo.names[n as usize]))
+            .collect();
+        let pairs: Vec<&str> = pairs.iter().map(String::as_str).collect();
+        format!(", {} eBGP sessions moved{}", pairs.len(), list(&pairs))
+    };
     eprintln!(
         "{} on {} (seed {}): {} routers, {} links, {} sessions, {} updates, {} property entries, \
-         {} reflectors{}, {} egress routers{}",
+         {} reflectors{}, {} egress routers{}{moved}",
         scenario.name(),
         args.topology,
         args.seed,

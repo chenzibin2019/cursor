@@ -8,7 +8,7 @@ use serde_json::Value;
 
 const BIN: &str = env!("CARGO_BIN_EXE_cursor");
 
-const BGP_SCENARIOS: [&str; 7] = [
+const BGP_SCENARIOS: [&str; 8] = [
     "fm2scrr",
     "scrr2fm",
     "fm2mcrr",
@@ -16,6 +16,7 @@ const BGP_SCENARIOS: [&str; 7] = [
     "fm2msrr",
     "acquisition",
     "split",
+    "fm2mcrr-rehome",
 ];
 
 /// IGP instances whose stringent rules are acyclic (one flow, the default). The seeds were

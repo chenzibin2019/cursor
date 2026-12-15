@@ -24,7 +24,8 @@ reachability of every prefix is preserved):
 | 450 | 101,653 | 23 ms | 102 ms |
 | 1,000 | 500,234 | 121 ms | 551 ms |
 
-[Results](#results) has the tables for the other scenarios and for the fallback, and
+[Results](#results) has the tables for the other scenarios (among them `fm2mcrr-rehome`, which moves
+eBGP sessions during the same iBGP migration) and for the fallback, and
 [Limits](#limits) says where the tool stops: IGP weight changes are the hard case, and a waypoint
 flow whose rules number in the hundreds of thousands is where it ends.
 
@@ -275,6 +276,106 @@ the egress reading; at 1,000 routers 53 ms and 742 rules, 42 ms and 750 rules).
 | `fm2msrr` | 101,653 | 34,225 | 2 | 23 ms | 107 ms | 92 MB |
 | `acquisition` | 72,042 | 15,009 | 2 | 47 ms | 115 ms | 98 MB |
 | `split` | 72,042 | 15,009 | 2 | 46 ms | 96 ms | 96 MB |
+
+### iBGP and eBGP changes together (`fm2mcrr-rehome`)
+
+`fm2mcrr-rehome` mixes the iBGP migration of the scaling experiment with eBGP changes. Like `fm2*rr`,
+it is the same change at every size; only the number of routers differs.
+
+**The scenario.** A network with a full iBGP mesh moves to route-reflector clusters exactly as in
+`fm2mcrr`: same reflectors, clusters, sessions, session updates and properties for a given seed. In
+the same programme the operator retires its legacy edge routers. The eBGP session of every egress
+router (one router in ten, each the only announcer of its prefix `p-<o>`) is re-terminated on a
+router of the same cluster. This is what happens when a PoP's edge router is replaced and its
+customer or peering circuit moves to a router next to it (one to three hops away in these
+instances). As in practice, a move is two eBGP changes: `up-<new>-<old>` brings the session up on
+the new router, so the neighbouring AS's route appears there, and `down-<old>-<new>` shuts it down
+on the old one. Where the old egress becomes a reflector (0 to 4 egresses per size), the move also
+takes eBGP off the reflector, a common goal of such a redesign. The property is that of the scaling
+experiment: every router reaches every prefix, moved ones included, in every intermediate
+configuration. The instance has the session updates of `fm2mcrr` plus two updates per egress.
+
+**What can go wrong.** Not every order is safe, and each failure mode below is a rule the tool
+derives. Take the 100-router instance. `r11`'s session moves to `r8`; in the target both are
+clients of the reflector `r0`, and `r7` is another reflector.
+
+1. *eBGP alone.* Shutting the old session before the new one is up withdraws the prefix from the
+   whole network: `up-r8-r11` before `down-r11-r8`.
+2. *iBGP alone*, as in `fm2*rr`. A router loses a prefix when its mesh session to the egress is
+   removed before the reflector path that replaces it exists.
+3. *The two together.* After the move the prefix enters the network at `r8`, a router that
+   announced nothing before. `r7` can then learn it from `r8` over their mesh session, or from `r0`
+   once `r8` is `r0`'s client. `r0` reflects only client-learned routes to other reflectors, so
+   `r8`'s route reaches `r7` through `r0` only after that. Rule: one of `rr-r0-r8` before the last
+   of `rm-r7-r8`, `down-r11-r8` (reachability `r7 -> p-r11`).
+   In `fm2mcrr` nothing constrains `rm-r7-r8`, because `r8` announces nothing. The move also
+   relaxes rules: `fm2mcrr` requires `rr-r0-r11` before `rm-r7-r11`, but here bringing up the
+   session at `r8` first is an alternative (one of `rr-r0-r11`, `up-r8-r11` before the last of
+   `rm-r7-r11`).
+
+The third kind is most of the rules, and it is why the two migrations cannot be planned
+separately. The test-kit example `rehome_plans` shows this on operator-style plans. It draws a
+random order of the routers and migrates their sessions in maintenance windows, one router after
+the other: each session update falls in the window of the first of its two routers, client sessions
+before removals. That plan is then repaired into the closest order that satisfies every `fm2mcrr`
+rule, so it is safe for the egress routers as they are before the move. Finally it is combined with
+the eBGP moves, each make-before-break, one at a time. Checking an order is a linear pass over the
+derived rules. The rules are exact, so an order is unsafe iff it breaks a rule; nothing is
+simulated. 300 plans per size, seed 0:
+
+| Routers | Rules: sessions only / eBGP only / both | iBGP plan, then the moves | Each move after its old edge router's window | The moves, then the iBGP plan | Each move at a random point |
+|---|---|---|---|---|---|
+| 100 | 1,567 / 10 / 3,172 (67% both) | 300 of 300 safe | 300 of 300 safe | 92 of 300 safe | 98 of 300 safe |
+| 142 | 3,497 / 14 / 7,022 (67% both) | 300 of 300 safe | 300 of 300 safe | 300 of 300 safe | 300 of 300 safe |
+| 200 | 6,819 / 20 / 13,733 (67% both) | 300 of 300 safe | 300 of 300 safe | 4 of 300 safe | 5 of 300 safe |
+| 320 | 18,143 / 32 / 36,389 (67% both) | 300 of 300 safe | 300 of 300 safe | 0 of 300 safe | 0 of 300 safe |
+| 450 | 37,302 / 45 / 74,725 (67% both) | 300 of 300 safe | 300 of 300 safe | 0 of 300 safe | 0 of 300 safe |
+| 640 | 74,493 / 64 / 149,297 (67% both) | 300 of 300 safe | 300 of 300 safe | 0 of 300 safe | 0 of 300 safe |
+| 775 | 109,803 / 77 / 219,921 (67% both) | 300 of 300 safe | 300 of 300 safe | 0 of 300 safe | 0 of 300 safe |
+| 1,000 | 185,296 / 100 / 371,187 (67% both) | 300 of 300 safe | 300 of 300 safe | 0 of 300 safe | 0 of 300 safe |
+
+Every iBGP plan in the table is safe for the routes where they enter the network today. Moving the
+circuits first, or at times the carriers set, breaks about two thirds of them at 100 routers, all but
+four or five at 200, and every one from 320 routers up. The rule broken can only be of the third
+kind: the iBGP plan satisfies every session rule by construction, and the moves every eBGP rule. In
+the first failing plan of each size it is the pattern of the example above: a new edge router whose
+mesh sessions are removed before it is a client of its reflector. At 142 routers every plan
+survived. There the `fm2mcrr` rules that keep the
+egress prefixes reaching each new edge router happened to attach it to its reflector early enough,
+but nothing in those rules requires it. Two combinations were safe in every plan drawn. The whole
+iBGP migration first is safe by construction: the moves then happen in the target design. Each move
+right after the window that migrates its old edge router was also safe in every plan: the old
+edge's mesh sessions go late in a repaired plan, by which time most client sessions are up. That is
+a property of these instances, not a guarantee. Shutting the old session
+before bringing up the new one is unsafe at every size, whatever the iBGP plan.
+
+**Time.** `scripts/rehome.sh` runs the sizes of the scaling table (`ba:<n>:3`, seed 0, best of five
+runs; engine and whole run as defined at the top of this section). The last two columns are
+`fm2mcrr` on the same seed: the same instance without the eBGP moves.
+
+| Routers | Updates (eBGP) | Rules | Levels | Engine | Whole run | `fm2mcrr`: engine | `fm2mcrr`: rules |
+|---|---|---|---|---|---|---|---|
+| 100 | 4,960 (20) | 4,749 | 2 | 6.2 ms | 17 ms | 2.4 ms | 1,412 |
+| 142 | 10,018 (28) | 10,533 | 2 | 11 ms | 27 ms | 4.0 ms | 3,258 |
+| 200 | 19,895 (40) | 20,572 | 2 | 17 ms | 35 ms | 6.8 ms | 5,776 |
+| 320 | 50,984 (64) | 54,564 | 2 | 41 ms | 74 ms | 13 ms | 16,655 |
+| 450 | 100,884 (90) | 112,072 | 2 | 96 ms | 161 ms | 26 ms | 34,225 |
+| 640 | 204,112 (128) | 223,854 | 2 | 188 ms | 310 ms | 62 ms | 66,112 |
+| 775 | 299,376 (154) | 329,801 | 2 | 283 ms | 479 ms | 86 ms | 98,700 |
+| 1,000 | 498,475 (200) | 556,583 | 2 | 526 ms | 919 ms | 174 ms | 155,907 |
+
+Every run returns an order in two levels. Level 0 brings up every client session and every new eBGP
+session; level 1 removes every mesh session and shuts every old eBGP session. That is make before
+break. With reachability as the only property it is the deepest structure possible: reachability is
+monotone in sessions and routes in this model, so a rule always puts an addition before a removal.
+The orders are still far from arbitrary, as the plans above show. The eBGP moves add 0.04% to the
+updates but triple the work. At 1,000 routers the violations have 918,057 cubes against 271,387 in
+`fm2mcrr`: each of the 100,000 property instances now has a prefix with two announcers, the old
+and the new edge, and its violation is the conjunction of "no route from either". The phases of
+that run: reading and building the model 0.40 s, symbolic execution and covers
+0.29 s, normalizing the rules 0.19 s, levels and the final check 0.05 s (phase times of one `--stats`
+run). As a check outside the tool, the order of the 100-router instance was walked concretely (table
+in [Tests](#tests)): no violation among 4,961,000 property checks.
 
 ### Small topologies, all nine scenarios
 
@@ -700,7 +801,7 @@ intermediate configuration.
 
 ## Scenarios and topologies
 
-`cursor gen` builds the nine scenarios of the paper's evaluation:
+`cursor gen` builds the nine scenarios of the paper's evaluation, and one that adds eBGP changes:
 
 | Name | From | To |
 |---|---|---|
@@ -709,6 +810,7 @@ intermediate configuration.
 | `fm2msrr` | full iBGP mesh | several clusters, with the weight of every cross-cluster link doubled |
 | `double-igp` / `halve-igp` | IGP weights | all doubled / all halved; waypoint properties |
 | `acquisition` / `split` | two networks | merged into one cluster (and back) |
+| `fm2mcrr-rehome` | full iBGP mesh; eBGP sessions at the egress routers | several clusters, and every egress router's eBGP session moved to a router of its cluster (Results, "iBGP and eBGP changes together") |
 
 Topologies: `abilene` (built in), `ring:<n>`, `grid:<w>x<h>`, `ba:<n>:<m>` (Barabasi-Albert, a
 power-law degree distribution as in the paper's synthesized networks) and `gml:<path>` for a
@@ -800,7 +902,7 @@ point to always be chosen"; `--waypoints-only` then drops the reachability prope
 ./ci.sh
 ```
 
-runs formatting, lints and `cargo test --workspace --release` (211 tests). The layers:
+runs formatting, lints and `cargo test --workspace --release` (213 tests). The layers:
 
 1. **BDD kernel against truth tables**: every operation, exhaustively for small functions and on
    random expressions; covers are checked to equal the function, with every cube prime and none
@@ -856,9 +958,10 @@ cargo run -p cursor-testkit --release --example walk -- fm2msrr ba:100:3
 | `fm2msrr` on `ba:100:3` with `--primary-prefix`, with `--shared-prefix`, and with `--primary-prefix --waypoints-only --egress-waypoints`; `fm2mcrr` with `--primary-prefix --waypoints-only` | 20,262 | 12,372,025 | 0 |
 | `double-igp` and `halve-igp` on `ba:100:3` with seed 1 (245 rules in 5 levels) | 590 | 590 | 0 |
 | `fm2msrr` on `ba:200:3` with `--primary-prefix` (20,226 updates) | 20,227 | 88,654,941 | 0 |
+| `fm2mcrr-rehome` on `ba:100:3` (4,960 updates) | 4,961 | 4,961,000 | 0 |
 | control: `fm2msrr` on `ba:100:3` with the order walked backwards (`--reversed`) | 5,107 | 5,107,000 | 2,244,845 |
 
-In total 16 orders, 73,930 configurations and 131,107,626 property checks without a violation. This
+In total 17 orders, 78,891 configurations and 136,068,626 property checks without a violation. This
 is test code: it walks one order, and the tool does not link it. Every configuration is evaluated
 from scratch, so it is practical up to some tens of thousands of updates.
 
@@ -962,6 +1065,17 @@ One input by hand, with the fallback's counters and the paper's formula for an e
 ./target/release/cursor synth igp.json --stats --summary --smt2 igp.smt2
 ```
 
+The table of `fm2mcrr-rehome` (best of five runs per cell; `REPS=1 scripts/rehome.sh 450` runs one
+row once), and the plans checked against its rules for one size:
+
+```bash
+scripts/rehome.sh
+```
+
+```bash
+cargo run -p cursor-testkit --release --example rehome_plans -- ba:450:3
+```
+
 The other tables:
 
 ```bash
@@ -993,9 +1107,10 @@ crates/
   cursor-rules/      clause database, normalization, stringent levels, sequence check; the fallback:
                      exact search on the A-B rules (SAT core, acyclicity theory), SMT-LIB export
   cursor-core/       symbolic execution: sym, igp, blocks, fwd, bgp, pipeline
-  cursor-scenarios/  topologies and the nine scenario generators
+  cursor-scenarios/  topologies, the nine scenario generators and fm2mcrr-rehome
   cursor-cli/        the `cursor` binary: gen, synth
-  cursor-testkit/    test-only: paper-literal references, brute force, stress and walk examples
+  cursor-testkit/    test-only: paper-literal references, brute force, stress, walk and
+                     rehome_plans examples
 docs/plan.md         the plan
 docs/design.md       implementation notes: interfaces, algorithms, why each pruning rule is exact
 examples/            small instances
@@ -1003,4 +1118,5 @@ scripts/scale.sh     the scaling table
 scripts/sweep.sh     every scenario on a list of topologies, one table
 scripts/fallback.sh  the fallback's tables: what settles each input, what reaches the solver
 scripts/igp.sh       generated IGP inputs with several waypoint flows: how many are decided, how fast
+scripts/rehome.sh    the table of fm2mcrr-rehome
 ```

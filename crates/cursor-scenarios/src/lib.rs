@@ -1,5 +1,5 @@
-//! Topologies and generators for the paper's nine evaluation scenarios. See docs/design.md,
-//! section 11.
+//! Topologies and generators for the paper's nine evaluation scenarios and for
+//! `fm2mcrr-rehome`, which adds eBGP changes to one of them. See docs/design.md, section 11.
 //!
 //! [`topology`] builds a [`Topology`]; [`generate`] turns it into a [`cursor_model::Spec`] for one
 //! [`Scenario`]; [`layout`] exposes the choices behind it (reflectors, clusters, egresses, sides,
