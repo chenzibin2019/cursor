@@ -33,11 +33,11 @@ Order Rules".
 | Crate | Contents | Depends on |
 |---|---|---|
 | `cursor-bdd` | BDD engine (section 3) | nothing |
-| `cursor-model` | JSON spec, lowered IR with guarded facts, validation (section 4) | serde, serde_json, smallvec |
+| `cursor-model` | JSON spec, lowered IR with guarded facts, validation (section 4) | serde, serde_json, smallvec, rustc-hash |
 | `cursor-rules` | clause database, A-B rules, stringent rules, levels, sequence check (section 5) | nothing |
 | `cursor-core` | `sym`, `igp`, `fwd`, `bgp`, `pipeline` (sections 6 to 10) | bdd, model, rules, smallvec, rustc-hash, rayon, serde |
 | `cursor-scenarios` | PRNG, topologies, the nine scenario generators (section 11) | model, serde_json |
-| `cursor-cli` | `cursor gen`, `cursor synth` (section 12) | core, model, scenarios, clap, serde, serde_json |
+| `cursor-cli` | `cursor gen`, `cursor synth` (section 12) | core, model, scenarios, clap, serde, serde_json, mimalloc (default feature) |
 | `cursor-testkit` | test-only references and brute force (section 13) | bdd, model, rules, core |
 
 `cursor-model` and `cursor-rules` are separate crates (the plan had them as modules of
@@ -227,6 +227,10 @@ Orders the rest of the code may rely on:
 
 A directed link counts as one element for the "touched by at most one update" rule; `add_link`,
 `remove_link` and an undirected `set_weight` touch both directions.
+
+Lowering a large instance is several million lookups (two router names per session and per
+update, one session pair per update). Its tables use the Fx hash and the session table is sized
+once. They are only looked up and never iterated, so the choice of hash cannot change a result.
 
 No function in this crate evaluates a configuration at a concrete assignment.
 
@@ -966,6 +970,16 @@ cycle and the property behind each step. Exit codes: 0 success; 3 the initial or
 configuration is unsafe; 4 the stringent rules are cyclic, so the level-based synthesis finds no
 order (a safe order may still exist); 2 a usage error (clap's default); 1 anything else
 (unreadable input, invalid model, a budget exceeded).
+
+**Allocator.** The `cursor` binary sets mimalloc as its global allocator (feature `mimalloc` of
+`cursor-cli`, on by default). Reading an instance allocates a string for every name in every
+update and frees them all when the spec is dropped after lowering, and with the system allocator
+that takes about as long as the parsing itself; part of its bookkeeping even surfaces later,
+inside the first larger allocation of the engine. Only the tool is affected: the libraries, the
+tests and the examples of the other crates use the system allocator. The price is a C compiler at
+build time and a higher peak resident size, most on runs dominated by one large BDD arena (the
+README has the measurements). `cargo build --release --no-default-features` builds the tool with
+the system allocator; its output is byte-identical.
 
 ## 13. `cursor-testkit` and the test strategy
 

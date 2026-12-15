@@ -3,4 +3,6 @@
 set -euo pipefail
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
+# The `cursor` binary also builds with the system allocator.
+cargo clippy -p cursor-cli --no-default-features -- -D warnings
 cargo test --workspace --release

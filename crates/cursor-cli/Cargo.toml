@@ -10,7 +10,14 @@ cursor-scenarios.workspace = true
 clap.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+mimalloc = { workspace = true, optional = true }
 
 [[bin]]
 name = "cursor"
 path = "src/main.rs"
+
+[features]
+default = ["mimalloc"]
+# mimalloc as the allocator of the `cursor` binary (docs/design.md, section 12). It is compiled
+# from C; `--no-default-features` builds with the system allocator instead.
+mimalloc = ["dep:mimalloc"]

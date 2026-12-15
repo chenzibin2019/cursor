@@ -5,7 +5,9 @@
 //! removed by `u` gets `Before(u)`. Every element may be touched by at most one update, which is
 //! what makes these single-variable presences exact (plan, assumption 2).
 
-use std::collections::{HashMap, HashSet};
+// Lookup tables only, never iterated, so the faster hash cannot change a result. A large
+// instance does several million lookups here.
+use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 
 use smallvec::smallvec;
 
@@ -132,7 +134,8 @@ impl<'a> Lowerer<'a> {
         }
         self.net.routers = spec.routers.clone();
 
-        let mut update_names = HashSet::new();
+        let mut update_names = HashSet::default();
+        update_names.reserve(spec.updates.len());
         for u in &spec.updates {
             if !update_names.insert(u.id.as_str()) {
                 return Err(ModelError::DuplicateUpdate { name: u.id.clone() });
@@ -445,7 +448,7 @@ impl<'a> Lowerer<'a> {
 
     fn lower_properties(&mut self) -> Result<()> {
         let spec = self.spec;
-        let mut seen = HashSet::new();
+        let mut seen = HashSet::default();
         for (index, p) in spec.properties.iter().enumerate() {
             let ctx = || format!("property {index}");
             let bad = |reason: &str| ModelError::BadProperty {
@@ -527,14 +530,17 @@ impl Network {
     pub fn from_spec(spec: &Spec) -> Result<Network> {
         let mut l = Lowerer {
             spec,
-            router_ids: HashMap::new(),
-            prefix_ids: HashMap::new(),
+            router_ids: HashMap::default(),
+            prefix_ids: HashMap::default(),
             net: Network::default(),
-            link_pairs: HashMap::new(),
+            link_pairs: HashMap::default(),
             link_touched: Vec::new(),
-            session_pairs: HashMap::new(),
-            external_keys: HashMap::new(),
+            session_pairs: HashMap::default(),
+            external_keys: HashMap::default(),
         };
+        // Sessions dominate a large instance: size their tables once.
+        l.session_pairs.reserve(spec.ibgp.len());
+        l.net.sessions.reserve(spec.ibgp.len() + spec.updates.len());
         l.lower_initial()?;
         for (u, upd) in spec.updates.iter().enumerate() {
             for d in &upd.deltas {

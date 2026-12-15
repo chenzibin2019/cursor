@@ -8,6 +8,13 @@ mod gen;
 mod io;
 mod synth;
 
+/// Reading an instance makes millions of small allocations, and freeing them again costs the
+/// system allocator almost as much; with mimalloc a whole run on a large instance takes about a
+/// third less time, at the price of more peak memory (docs/design.md, section 12).
+#[cfg(feature = "mimalloc")]
+#[global_allocator]
+static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
