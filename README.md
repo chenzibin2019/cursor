@@ -1027,7 +1027,9 @@ point to always be chosen"; `--waypoints-only` then drops the reachability prope
 ./ci.sh
 ```
 
-runs formatting, lints and `cargo test --workspace --release` (222 tests). The layers:
+runs formatting, lints and `cargo test --workspace --release` (222 tests). GitHub Actions runs the
+same script on every push to `main` and on every pull request (`.github/workflows/ci.yml`, Rust
+1.97.0). The layers:
 
 1. **BDD kernel against truth tables**: every operation, exhaustively for small functions and on
    random expressions; covers are checked to equal the function, with every cube prime and none
@@ -1272,6 +1274,8 @@ crates/
   cursor-cli/        the `cursor` binary: gen, synth
   cursor-testkit/    test-only: paper-literal references, brute force, stress, walk and
                      rehome_plans examples
+.github/workflows/   CI: runs ci.sh
+ci.sh                formatting, lints and the test suite
 docs/plan.md         the plan
 docs/design.md       implementation notes: interfaces, algorithms, why each pruning rule is exact
 examples/            small instances
