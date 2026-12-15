@@ -453,6 +453,9 @@ can differ, because a skipped instance contributes no rules of its own.
 | Label-setting symbolic Dijkstra | the Bellman-Ford fixpoint of Alg. 3 | every (router, cost) pair is handled once and is final; the run stops when the routers asked about are settled |
 | Bounds from concrete shortest paths (all-smallest and all-largest weights) | relaxing every link in every state | pushes that cannot be a shortest path in any state are skipped; a run is confined to the corridor between its sources and the destination |
 | Block-cut tree of the topology | running on the whole graph | an IGP run only sees the biconnected components between source and destination; many waypoint instances are decided without any run |
+| Variables of an IGP run allocated before it starts, in the order of a sweep across its corridor from the destination | variables in the order the run first meets them | the updates of links that are close in the graph are close in the BDD order, so the guards of the distance labels stay smaller (Results, "IGP scenarios") |
+| Update set of an IGP run refined round by round | a variable for every update in the corridor | a run only has variables for the updates on shortest paths from its sources in some state; the others are fixed at their smallest weight, and a final round that needs no further update proves the result exact |
+| Cover extraction in a manager of its own, in the order of decreasing variable weight when that keeps the violation small | extraction in the run's manager and order | the node budget holds during the extraction, and the cover of a large violation takes seconds where the run's order can take minutes |
 | Contracted connectivity graph | weighted runs for reachability | reachability costs as much as the links that are added or removed, not the size of the network; nothing at all when no link changes |
 | Push-based evaluation of the route multiplexing graph | the pull form of Eq. 6 over all in-edges | only routers that have a route to announce are visited: O(n) instead of O(n^2) edge visits per prefix in a full mesh |
 | Prefix classes and collapsed mode | one propagation per prefix, full selection everywhere | prefixes with identical announcements are computed once; when only "has a route" matters, one guard per router |
@@ -562,6 +565,11 @@ point to always be chosen"; `--waypoints-only` then drops the reachability prope
   conjunction with brand-new variables, and that is then a single new node.
 - The IGP executor is restricted by the block-cut tree, and can collect garbage when a run of its
   own exceeds the node budget. Neither was in the plan; both came from measurements.
+- An IGP run allocates its variables before it starts (the boundary order), and it is repeated
+  with a growing set of updates until a round needs no further one. The cover of a violation is
+  extracted in a second BDD manager of the same task, for large violations in another variable
+  order. All three came from measurements on generated inputs with several flows (Results, "IGP
+  scenarios"); each has a switch (`--igp-order`, `--no-igp-refine`, `--cover-order`).
 - The BGP ranking puts the BiNode class first, visits the route multiplexing graph fan-in first, and
   selects tier by tier.
 - A waypoint instance towards a prefix is skipped when the rules of other instances already cover
@@ -590,7 +598,7 @@ point to always be chosen"; `--waypoints-only` then drops the reachability prope
 ./ci.sh
 ```
 
-runs formatting, lints and `cargo test --workspace --release` (163 tests). The layers:
+runs formatting, lints and `cargo test --workspace --release` (202 tests). The layers:
 
 1. **BDD kernel against truth tables**: every operation, exhaustively for small functions and on
    random expressions; covers are checked to equal the function, with every cube prime and none
@@ -619,6 +627,14 @@ runs formatting, lints and `cargo test --workspace --release` (163 tests). The l
    involves; each step switched off in turn gives the same verdicts. With `CURSOR_Z3` set to an SMT
    solver binary, its verdict on the exported formula is compared on every input. Tests on
    hand-written and random networks run with the fallback off.
+9. **The IGP speed-ups, on generated scenarios**: each of them changes how a result is computed
+   and must not change the result. With the update set refined, every violation is the same
+   Boolean function as without (516 runs of 14 inputs, compared in one BDD manager). No manager
+   grows past twice the node budget in any phase, and a run that collects garbage gives the
+   label DAG of one that does not. The covers of 153 violations, 28 of them extracted in the
+   weight order, equal their violations, with every cube prime and none redundant. Under either
+   variable order of the runs and of the extraction the synthesis ends the same way, and every
+   order found is walked concretely.
 
 Beyond the test suite, the test kit has an example that checks the order of a larger instance end to
 end. It generates the instance, synthesizes, then builds each of the n + 1 configurations along the

@@ -917,6 +917,33 @@ order of the extraction"), the default, the cover of r97 of `--flows 20 --seed 1
 instead of 129 s and the destination 14 s instead of 141 s, and r97 of `--flows 5 --seed 4`
 takes 20 s instead of 34 s (one destination at a time, the view's order in both).
 
+**Measured and not built.** With the covers fast, the rounds are most of a hard destination, and
+the destinations that still fail are over the node budget in a run. Three measurements on
+`double-igp ba:100:3`, one destination at a time, decided what was left alone:
+
+- *Where the rounds spend their time.* The last two to four rounds cost as much as the final
+  one or more, because every round has its own boundary order and their quality differs: r41 of
+  `--flows 20 --seed 1` takes 1.2 s, 1.9 s, 2.0 s and 1.8 s with 82, 97, 99 and 100 kept updates,
+  r97 takes 5.8 s with 128 and then 3.8 s with 139, r79 takes 10.5 s with 124 and then 4.3 s with
+  143. The unrefined run's order in every round (above) is no remedy: r97 becomes faster (1.8 s,
+  3.1 s), r79 slower (9.5 s, 9.8 s), and r41 does not finish in 200 s.
+- *Predicting the later rounds from the cost bounds.* One step of the push rule on the view, with
+  the kept updates at their largest weights and the frozen links at their smallest, would name
+  every update the next round can add. It names almost the whole corridor: from 97 kept updates
+  192 of the 194 of r41, whose fixpoint has 100, and from 128 kept updates all 270 of r97, whose
+  fixpoint has 139. Bounds on distances are too coarse here; only the guards tell which link is
+  used.
+- *Splitting a run that is over the budget.* The four updates on top of the order were fixed to
+  each of several of their 16 values, which gives smaller symbolic runs whose violations could be
+  joined afterwards. For r52 of `--flows 5 --seed 6` (unsplit: over the budget after 106 s, in the
+  round with 155 updates) the four cases tried run in 1.2 s to 10 s with 1.3 to 6.4 million nodes,
+  but the answer is the obstacle: in one case the violation has 7.19 million nodes and 273,510
+  cubes, in two the dynamic program of the waypoint exceeds the budget after 45 s and 134 s, and
+  only one is small (168,812 nodes, 128,693 cubes). For r78 of `--flows 5 --seed 7` two of three
+  cases tried still exceed the budget in the run, and the third ends its run with 29 million live
+  nodes and does not finish its property within 200 s. A destination that remains over the
+  budget is limited by the size of its violation, not by how the run is organized.
+
 ## 8. `cursor-core::fwd`: properties over a label DAG
 
 Paths are never enumerated; Eq. 7 and Eq. 8 become dynamic programs over `labels` in creation
