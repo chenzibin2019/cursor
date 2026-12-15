@@ -14,6 +14,7 @@ import gzip
 import io
 import json
 import math
+import re
 import statistics
 import sys
 from collections import Counter, defaultdict
@@ -199,17 +200,37 @@ OUTCOME_NOTE = (
     "(for example, too few waypoint flows on a tiny network) are left out.")
 
 
+def zoo_latest(recs):
+    """The Topology Zoo records of the latest snapshot of each network only. A file name that
+    ends in digits is a dated snapshot (Garr199901 to Garr201201: 31 files of one network)."""
+    best = {}
+    for name in {r["topo_name"] for r in recs if r["topo_class"] == "zoo"}:
+        m = re.match(r"(.*?)(\d*)$", name)
+        stem, num = m.group(1), int(m.group(2) or -1)
+        if stem not in best or num > best[stem][0]:
+            best[stem] = (num, name)
+    keep = {name for _, name in best.values()}
+    return [r for r in recs if r["topo_name"] in keep]
+
+
 def e2_tables(corpus):
     tables = []
     # Per family and topology class: the headline rows (never blended across families).
+    zoo_note = (" *Topology Zoo, one snapshot per network*: of the files that are dated "
+                "snapshots of one network (31 of Garr, 9 of Cesnet, ...), only the latest.")
     t = Table("e2_families", "E2. Outcomes by family and topology class",
-              ["family", "topologies"] + OUTCOME_HEADER, OUTCOME_NOTE)
+              ["family", "topologies"] + OUTCOME_HEADER, OUTCOME_NOTE + zoo_note)
     for fam, name in (("bgp", "BGP migrations"), ("igp", "IGP reweighting")):
-        for cls in CLASSES + [None]:
-            recs = [r for r in corpus if r["family"] == fam and (cls is None or
-                                                                 r["topo_class"] == cls)]
+        for cls in CLASSES + ["zoo-latest", None]:
+            if cls == "zoo-latest":
+                recs = zoo_latest([r for r in corpus if r["family"] == fam])
+                label = "Topology Zoo, one snapshot per network"
+            else:
+                recs = [r for r in corpus if r["family"] == fam and (cls is None or
+                                                                     r["topo_class"] == cls)]
+                label = CLASS_NAMES.get(cls, "all")
             if recs:
-                t.add(name, CLASS_NAMES.get(cls, "all"), *outcome_cells(tally(recs)))
+                t.add(name, label, *outcome_cells(tally(recs)))
     tables.append(t)
 
     # BGP: per scenario and property set.
