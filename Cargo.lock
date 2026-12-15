@@ -326,6 +326,7 @@ dependencies = [
  "cursor-model",
  "cursor-rules",
  "cursor-scenarios",
+ "serde_json",
 ]
 
 [[package]]

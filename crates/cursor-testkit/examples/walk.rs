@@ -4,7 +4,10 @@
 //! ```text
 //! cargo run -p cursor-testkit --release --example walk -- <scenario> <topology> \
 //!     [--shared-prefix] [--primary-prefix] [--waypoints-only] [--egress-waypoints] \
-//!     [--egresses K] [--flows F] [--seed S] [--threads N] [--reversed]
+//!     [--egresses K] [--flows F] [--seed S] [--threads N] [--reversed] [--order FILE]
+//! cargo run -p cursor-testkit --release --example walk -- clos-refresh clos:<pods>[:...] \
+//!     [--spine-planes K] [--spine-swaps R] [--fabric-every M] [--min-paths K] [--threads N] \
+//!     [--reversed] [--order FILE]
 //! ```
 //!
 //! Generates the instance with `cursor-scenarios`, runs `synthesize` (with the exact search on
@@ -14,7 +17,14 @@
 //! BiNode, `cursor_testkit::brute`) and checks every property instance in it. With
 //! `--egress-waypoints` the instances read by egress are also checked under that reading.
 //! `--reversed` walks the sequence backwards instead: a control that shows the check finding
-//! violations, since that order breaks the rules of every scenario that has any.
+//! violations, since that order breaks the rules of every paper scenario that has any. Not for
+//! `clos-refresh`: undoing every cable move gives the same path counts (a pod ahead becomes a pod
+//! behind, `m` moved cables become `m` unmoved ones), so a safe order reversed is safe too; use
+//! `--order` with a hand-written order instead.
+//! `--order FILE` walks the update order in FILE instead of synthesizing one: either the JSON
+//! output of `cursor synth` (its `sequence`) or update names separated by white space. It is how
+//! a hand-written order, such as an operator's pod-by-pod plan, is checked; the first violation
+//! is reported with the number of paths a multi-path instance had there.
 //!
 //! This is test code (design.md, ground rule 1): it walks one sequence, it does not search, and
 //! the tool does not link it. Every configuration is evaluated from scratch, so the cost is
@@ -32,14 +42,61 @@ use std::time::Instant;
 use cursor_core::igp::Graph;
 use cursor_core::{synthesize, Error, Options};
 use cursor_model::{Network, Property, PropertyKind, Target};
-use cursor_scenarios::{generate, topology, Params, Scenario};
+use cursor_scenarios::{
+    generate, generate_clos, topology, ClosParams, ClosShape, Params, Scenario, CLOS_REFRESH,
+};
 use cursor_testkit::brute::{prefix_assignment, State};
 
 fn usage() -> ExitCode {
     eprintln!(
-        "usage: walk <scenario> <topology> [--shared-prefix] [--primary-prefix] [--waypoints-only] [--egress-waypoints] [--egresses K] [--flows F] [--seed S] [--threads N] [--reversed]"
+        "usage: walk <scenario> <topology> [--shared-prefix] [--primary-prefix] [--waypoints-only] [--egress-waypoints] [--egresses K] [--flows F] [--seed S] [--threads N] [--reversed] [--order FILE]\n       walk clos-refresh clos:<pods>[:<planes>:<spines>:<tors>] [--spine-planes K] [--spine-swaps R] [--fabric-every M] [--min-paths K] [--threads N] [--reversed] [--order FILE]"
     );
     ExitCode::from(2)
+}
+
+/// The update order in `path`: the `sequence` of a `cursor synth` output, or update names
+/// separated by white space; as update ids of `net`, which must be a permutation.
+fn read_order(net: &Network, path: &str) -> Result<Vec<u32>, String> {
+    let text = std::fs::read_to_string(path).map_err(|e| format!("{path}: {e}"))?;
+    let names: Vec<String> = if text.trim_start().starts_with('{') {
+        let v: serde_json::Value =
+            serde_json::from_str(&text).map_err(|e| format!("{path}: {e}"))?;
+        v["sequence"]
+            .as_array()
+            .ok_or_else(|| format!("{path}: no `sequence` array"))?
+            .iter()
+            .map(|x| {
+                x.as_str()
+                    .map(str::to_string)
+                    .ok_or("non-string update name")
+            })
+            .collect::<Result<_, _>>()?
+    } else {
+        text.split_whitespace().map(str::to_string).collect()
+    };
+    let id: std::collections::HashMap<&str, u32> = net
+        .updates
+        .iter()
+        .enumerate()
+        .map(|(i, n)| (n.as_str(), i as u32))
+        .collect();
+    let seq: Vec<u32> = names
+        .iter()
+        .map(|n| {
+            id.get(n.as_str())
+                .copied()
+                .ok_or(format!("unknown update {n}"))
+        })
+        .collect::<Result<_, _>>()?;
+    let mut sorted = seq.clone();
+    sorted.sort_unstable();
+    if sorted != (0..net.num_updates() as u32).collect::<Vec<_>>() {
+        return Err(format!(
+            "{path}: not a permutation of the {} updates",
+            net.num_updates()
+        ));
+    }
+    Ok(seq)
 }
 
 /// The egress reading of design.md, section 9, in one configuration: a waypoint instance
@@ -69,15 +126,33 @@ fn main() -> ExitCode {
     if args.len() < 2 {
         return usage();
     }
-    let Ok(scenario) = args[0].parse::<Scenario>() else {
-        eprintln!("unknown scenario {}", args[0]);
-        return usage();
+    let clos = args[0] == CLOS_REFRESH;
+    let scenario = if clos {
+        None
+    } else {
+        let Ok(scenario) = args[0].parse::<Scenario>() else {
+            eprintln!("unknown scenario {}", args[0]);
+            return usage();
+        };
+        Some(scenario)
     };
     let topo_spec = &args[1];
     let mut params = Params::default();
     let mut opts = Options::default();
     let mut threads = std::thread::available_parallelism().map_or(1, |n| n.get());
     let mut reversed = false;
+    let mut order_file: Option<String> = None;
+    let mut clos_params = if clos {
+        match ClosShape::parse(topo_spec) {
+            Ok(shape) => Some(ClosParams::new(shape)),
+            Err(e) => {
+                eprintln!("{e}");
+                return ExitCode::from(2);
+            }
+        }
+    } else {
+        None
+    };
     let mut i = 2;
     while i < args.len() {
         match args[i].as_str() {
@@ -86,6 +161,24 @@ fn main() -> ExitCode {
             "--waypoints-only" => params.waypoints_only = true,
             "--egress-waypoints" => opts.egress_waypoints = true,
             "--reversed" => reversed = true,
+            "--order" if i + 1 < args.len() => {
+                order_file = Some(args[i + 1].clone());
+                i += 1;
+            }
+            "--spine-planes" | "--spine-swaps" | "--fabric-every" | "--min-paths"
+                if i + 1 < args.len() && clos_params.is_some() =>
+            {
+                let (Ok(v), Some(cp)) = (args[i + 1].parse::<usize>(), clos_params.as_mut()) else {
+                    return usage();
+                };
+                match args[i].as_str() {
+                    "--spine-planes" => cp.spine_planes = v,
+                    "--spine-swaps" => cp.spine_swaps = v,
+                    "--fabric-every" => cp.fabric_every = v,
+                    _ => cp.min_paths = v,
+                }
+                i += 1;
+            }
             "--egresses" | "--flows" | "--seed" | "--threads" if i + 1 < args.len() => {
                 let Ok(v) = args[i + 1].parse::<u64>() else {
                     return usage();
@@ -104,8 +197,12 @@ fn main() -> ExitCode {
     }
     opts.threads = threads;
 
-    let spec = match topology(topo_spec, params.seed).and_then(|t| generate(scenario, &t, &params))
-    {
+    let generated = match (scenario, &clos_params) {
+        (Some(sc), _) => topology(topo_spec, params.seed).and_then(|t| generate(sc, &t, &params)),
+        (None, Some(cp)) => generate_clos(cp),
+        (None, None) => unreachable!("clos_params is set for clos-refresh"),
+    };
+    let spec = match generated {
         Ok(s) => s,
         Err(e) => {
             eprintln!("{e}");
@@ -121,18 +218,52 @@ fn main() -> ExitCode {
     };
     let nu = net.num_updates();
     println!(
-        "instance: {scenario} {topo_spec} seed {}: {} routers, {} updates, {} property instances",
+        "instance: {} {topo_spec} seed {}: {} routers, {} updates, {} property instances",
+        args[0],
         params.seed,
         net.num_routers(),
         nu,
         net.properties.len()
     );
 
+    let given = match order_file.as_deref().map(|f| read_order(&net, f)) {
+        Some(Ok(seq)) => Some(seq),
+        Some(Err(e)) => {
+            eprintln!("{e}");
+            return ExitCode::from(2);
+        }
+        None => None,
+    };
+    let sequence = match given {
+        Some(seq) => {
+            println!(
+                "order: {} updates from {}",
+                seq.len(),
+                order_file.unwrap_or_default()
+            );
+            seq
+        }
+        None => match synthesized(&net, &opts) {
+            Some(seq) => seq,
+            None => return ExitCode::from(1),
+        },
+    };
+    let mut walked = sequence;
+    if reversed {
+        walked.reverse();
+        println!("control: walking the sequence backwards");
+    }
+    walk(&net, &opts, &walked, threads)
+}
+
+/// The order `synthesize` returns, after printing what it did; `None` when it found none.
+fn synthesized(net: &Network, opts: &Options) -> Option<Vec<u32>> {
+    let nu = net.num_updates();
     let t = Instant::now();
-    let out = match synthesize(&net, &opts) {
+    let out = match synthesize(net, opts) {
         Ok(out) => out,
         Err(e) => {
-            let text = e.describe(&net).to_string();
+            let text = e.describe(net).to_string();
             let short: String = text.chars().take(600).collect();
             let what = match &e {
                 Error::NoSafeOrder { clauses, .. } => {
@@ -144,7 +275,7 @@ fn main() -> ExitCode {
                 _ => "no order".to_string(),
             };
             println!("synthesize: {what}: {short}");
-            return ExitCode::from(1);
+            return None;
         }
     };
     println!(
@@ -174,22 +305,22 @@ fn main() -> ExitCode {
         "the sequence is not a permutation of the updates"
     );
 
-    let mut walked = out.sequence.clone();
-    if reversed {
-        walked.reverse();
-        println!("control: walking the sequence backwards");
-    }
+    Some(out.sequence)
+}
 
+/// Checks every property instance in each of the configurations along `walked`.
+fn walk(net: &Network, opts: &Options, walked: &[u32], threads: usize) -> ExitCode {
+    let nu = net.num_updates();
     // Configuration k is the one after the first k updates of the walked sequence; thread t
     // takes k = t, t + threads, ...
-    let g = Graph::from_network(&net);
+    let g = Graph::from_network(net);
     let checks = AtomicU64::new(0);
     let violated = AtomicU64::new(0);
     let first: Mutex<Option<(usize, usize, bool)>> = Mutex::new(None);
     let t = Instant::now();
     std::thread::scope(|scope| {
         for start in 0..threads {
-            let (net, g, walked, opts) = (&net, &g, &walked, &opts);
+            let g = &g;
             let (checks, violated, first) = (&checks, &violated, &first);
             scope.spawn(move || {
                 for k in (start..=nu).step_by(threads) {
@@ -220,9 +351,22 @@ fn main() -> ExitCode {
         t.elapsed()
     );
     if let Some((k, idx, default)) = *first.lock().unwrap() {
+        let p = &net.properties[idx];
+        let mut paths = String::new();
+        if let (PropertyKind::MultiPath { min_paths }, Target::Router(d)) = (p.kind, p.dst) {
+            let a = prefix_assignment(nu, walked, k);
+            let mut st = State::new(net, &g, &a, opts.ecmp);
+            let n = st.forwarding(d).paths(&g, p.src, u64::from(min_paths));
+            paths = format!(", {n} paths there");
+        }
+        let last = if k > 0 {
+            format!(" (the last one {})", net.updates[walked[k - 1] as usize])
+        } else {
+            String::new()
+        };
         println!(
-            "first violation: after {k} updates, {} ({} reading)",
-            net.describe_property(&net.properties[idx]),
+            "first violation: after {k} updates{last}, {} ({} reading{paths})",
+            net.describe_property(p),
             if default { "default" } else { "egress" }
         );
     }

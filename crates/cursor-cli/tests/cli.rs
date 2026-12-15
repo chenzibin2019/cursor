@@ -524,7 +524,10 @@ fn usage_errors_exit_2() {
 fn help_lists_scenarios_topologies_and_exit_codes() {
     let r = run(&["gen", "--help"]);
     assert_eq!(r.code, 0);
-    for name in BGP_SCENARIOS.iter().chain(&["double-igp", "halve-igp"]) {
+    for name in BGP_SCENARIOS
+        .iter()
+        .chain(&["double-igp", "halve-igp", "clos-refresh"])
+    {
         assert!(
             r.stdout.contains(&format!("\n  {name} ")),
             "gen help lists {name}"
@@ -540,6 +543,7 @@ fn help_lists_scenarios_topologies_and_exit_codes() {
         "grid:<w>x<h>",
         "ba:<n>:<m>",
         "gml:<path>",
+        "clos:<pods>",
     ] {
         assert!(r.stdout.contains(topo), "gen help lists {topo}");
     }
@@ -749,6 +753,66 @@ fn no_safe_order_exits_5() {
     let f = summary_fields(&r.stderr);
     assert_eq!(&f[1..6], ["11", "14", "152", "-", "4"]);
     assert_eq!(&f[7..], ["-"; 8]);
+}
+
+/// `clos-refresh` on an 8-pod fabric: cyclic stringent rules that only the solver step settles;
+/// one more required path leaves no safe order. The Clos flags belong to `clos-refresh` alone.
+#[test]
+fn clos_refresh() {
+    let dir = scratch("clos_refresh");
+    let instance = gen(&dir, "clos-refresh", "clos:8", "0");
+    let r = run(&["synth", s(&instance), "--summary"]);
+    assert_eq!(r.code, 0, "{}", r.stderr);
+    let out = check_order(&r.stdout, &instance);
+    assert_eq!(out["updates"].as_u64(), Some(32));
+    let f = summary_fields(&r.stderr);
+    assert_eq!(&f[1..6], ["84", "32", "952", "16", "0"]);
+    assert_eq!(f[7], "solver");
+    let r = run(&["synth", s(&instance), "--no-fallback"]);
+    assert_eq!(r.code, 4, "{}", r.stderr);
+
+    let tight = gen_with(&dir, "clos-refresh", "clos:8", "0", &["--min-paths", "15"]);
+    let r = run(&["synth", s(&tight)]);
+    assert_eq!(r.code, 5, "{}", r.stderr);
+    assert!(r.stderr.contains("with at least 15 paths"), "{}", r.stderr);
+
+    assert_failure(
+        &run(&[
+            "gen",
+            "fm2scrr",
+            "--topology",
+            "abilene",
+            "--fabric-every",
+            "2",
+        ]),
+        &["--fabric-every", "clos-refresh"],
+    );
+    assert_failure(
+        &run(&[
+            "gen",
+            "clos-refresh",
+            "--topology",
+            "clos:8",
+            "--clusters",
+            "2",
+        ]),
+        &["--clusters", "clos-refresh"],
+    );
+    assert_failure(
+        &run(&["gen", "clos-refresh", "--topology", "abilene"]),
+        &["abilene", "clos:<pods>"],
+    );
+    assert_failure(
+        &run(&[
+            "gen",
+            "clos-refresh",
+            "--topology",
+            "clos:8",
+            "--spine-swaps",
+            "4",
+        ]),
+        &["spine_swaps"],
+    );
 }
 
 /// The conflict budget of the exact search, on `double-igp` on Abilene with 50 flows, seed 0

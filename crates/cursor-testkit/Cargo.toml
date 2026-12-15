@@ -10,4 +10,5 @@ cursor-rules.workspace = true
 cursor-core.workspace = true
 
 [dev-dependencies]
+serde_json.workspace = true
 cursor-scenarios.workspace = true
