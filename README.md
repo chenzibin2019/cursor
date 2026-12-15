@@ -83,6 +83,7 @@ updates):
 | 1 | anything else: unreadable input, invalid model, a budget exceeded (`--max-cubes`, `--max-nodes`, `--max-conflicts`) |
 
 `synth --igp-order first-use|boundary` sets the BDD variable order of the IGP runs (default `boundary`, computed before each run).
+`synth --no-igp-refine` gives every run of an IGP task a variable for every update in its cost corridor; by default the update set is refined, round by round, to the updates on shortest paths from the run's sources (same rules as functions, usually far smaller BDDs on large inputs).
 
 ## The four choices
 

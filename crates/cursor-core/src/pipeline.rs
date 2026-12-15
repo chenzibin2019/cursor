@@ -81,6 +81,12 @@ pub struct Options {
     /// [`igp::VarOrder`]). The violations are the same functions under either order; time and
     /// node counts are not.
     pub igp_order: igp::VarOrder,
+    /// Runs of IGP tasks refine the update set ([`igp::run_refined`], design.md, section 7,
+    /// "Refinement of the update set"): each run gets variables only for the updates whose
+    /// links lie on shortest paths from its targets. The violations are the same functions
+    /// either way; time, node counts and the covers are not. Connectivity and BGP tasks
+    /// ignore it.
+    pub igp_refine: bool,
 }
 
 impl Default for Options {
@@ -95,6 +101,7 @@ impl Default for Options {
             fallback: true,
             max_conflicts: 1_000_000,
             igp_order: igp::VarOrder::Boundary,
+            igp_refine: true,
         }
     }
 }
@@ -192,6 +199,9 @@ pub struct Stats {
     pub bgp_igp_runs: u64,
     /// Of those, label DAGs for properties, run with the instance sources as targets.
     pub bgp_targeted_runs: u64,
+    /// Runs of the IGP executor made by IGP tasks: one per planned run, plus the extra rounds
+    /// of [`Options::igp_refine`].
+    pub igp_rounds: u64,
     /// Slicing.
     pub time_slice: Duration,
     /// Building and sorting the route multiplexing graph (part of `time_slice`).
@@ -918,21 +928,39 @@ fn run_task(
                 finish_instance(ctx, i, viol, env.opts, &mut out, &too_large)?;
             }
             for run in &plan.runs {
-                // Every run starts from an empty manager; the task's counters add up.
-                let stats = ctx.stats;
-                ctx.reset();
-                ctx.stats = stats;
-                igp::run_within(
-                    ctx,
-                    graph,
-                    run.dest,
-                    &run.targets,
-                    &run.nodes,
-                    &iopts,
-                    scratch,
-                    dag,
-                )
-                .map_err(too_large)?;
+                // Every run starts from an empty manager; the task's counters add up. The
+                // pipeline reads the DAG only from the targets (`p.src` is a target of its run),
+                // which is what makes the refined run exact.
+                let rounds = if env.opts.igp_refine {
+                    igp::run_refined(
+                        ctx,
+                        graph,
+                        run.dest,
+                        &run.targets,
+                        Some(&run.nodes),
+                        &iopts,
+                        scratch,
+                        dag,
+                    )
+                    .map_err(too_large)?
+                } else {
+                    let stats = ctx.stats;
+                    ctx.reset();
+                    ctx.stats = stats;
+                    igp::run_within(
+                        ctx,
+                        graph,
+                        run.dest,
+                        &run.targets,
+                        &run.nodes,
+                        &iopts,
+                        scratch,
+                        dag,
+                    )
+                    .map_err(too_large)?;
+                    1
+                };
+                ctx.stats.igp_rounds += u64::from(rounds);
                 for &(i, p) in &run.items {
                     let viol = match p.kind {
                         PropertyKind::Reachability => !dag.settled[p.src as usize],
@@ -1339,6 +1367,7 @@ fn run_pipeline(net: &Network, opts: &Options, lazy: bool) -> Result<Analysis, E
     stats.bgp_cost_tiers = bs.cost_tiers;
     stats.bgp_igp_runs = bs.igp_runs;
     stats.bgp_targeted_runs = bs.targeted_runs;
+    stats.igp_rounds = ts.igp_rounds;
     stats.clauses_raw = clauses.len();
     Ok(Analysis {
         clauses,

@@ -775,6 +775,84 @@ chain: never violated; outside the chain with no chain link changing existence: 
 everywhere) or reduced to "waypoint `a -> b`" inside the one block that holds the waypoint, when no
 other chain block has a link that changes existence. The module documentation gives the proofs.
 
+### Refinement of the update set
+
+A run gives a variable to every update whose link lies in the cost corridor of its targets. Most
+of them never decide anything a target reads: on `double-igp ba:100:3` the labels of the targets
+depend on 40 to 60 percent of the 147 to 250 updates of a run. Refinement (`run_refined`,
+`Options::igp_refine`, on by default; the IGP tasks of the pipeline use it, connectivity and BGP
+tasks do not) runs the executor on a graph that has variables only for a set `keep` that grows
+until it suffices:
+
+```rust
+impl Graph { pub fn freeze_from(&mut self, base: &Graph, keep: &[bool]) -> usize; }  // frozen links
+pub fn run_refined(ctx: &mut Ctx, g: &Graph, dest: u32, targets: &[u32], nodes: Option<&[u32]>,
+                   opts: &IgpOptions, scratch: &mut IgpScratch, out: &mut LabelDag)
+                   -> Result<u32, TaskTooLarge>;                                       // runs made
+pub fn used_updates(dag: &LabelDag, g: &Graph, targets: &[u32], num_updates: usize) -> Vec<UpdateId>;
+```
+
+1. `keep` is empty.
+2. **Frozen view.** Every link with a weight entry guarded by an update outside `keep` becomes a
+   static link: one entry, its smallest weight, present in every state. Other links, node and
+   link ids and the incoming and outgoing lists are those of `g`.
+3. The context is reset (its counters and its node limit are kept) and the executor runs on the
+   view, with `run` or `run_within` semantics and the same options. The view has variables only
+   for updates in `keep`; its bounds and its boundary order are computed on the view.
+4. **Use test**, structural, no BDD operation: from every label of every target (every label when
+   there are no targets) follow the next hops, each label once; for each next hop visited, every
+   update of the weight entries of its link *in `g`* that is not in `keep` is added to `keep`.
+5. If nothing was added, the label DAG of this round is the result; otherwise go to 2. After 32
+   rounds that added updates, the last round runs on `g` itself (the unrefined run). A graph
+   without a dynamic link costs one run and no walk; a round in which no link is frozen is the
+   unrefined run and ends the loop.
+
+**Why it is exact.** Fix an assignment of the updates in `keep` and any assignment of the others,
+and call the configuration it gives the true graph. Every link weighs at least as much in the true
+graph as in the view (a missing link weighs infinitely much), and exactly as much if it is not
+frozen; so every true distance is at least the view's. When the use test adds nothing, no
+forwarding path of the view from a target uses a frozen link, so each such path costs the same in
+the true graph: the targets' distances, and those of every node on these paths, are equal in
+both. With ECMP, a shortest path of the true graph from a target is a path whose cost in the view
+is at most its true cost, that is the view's distance, so it is a shortest path of the view, and
+conversely each shortest path of the view from a target is one of the true graph; the two sets
+coincide. Without ECMP the executor selects, in each state, the tight next hop with the smallest
+link id: the items of one batch are ordered by `(link, source label)`, the first one that holds
+in a state takes it, and a link reaches a given state from at most one label of its head, so the
+key is the link id alone and does not depend on the weights. A link tight in the true graph at a
+node `x` on the view's selected path is tight in the view (its view weight plus the view distance
+of its head is at most its true counterpart, which is `x`'s distance in both), and the view's
+selected link is unfrozen and leads to a node of equal distance in both graphs, so it is tight in
+the true graph too. The smallest tight link is therefore the same in both, and by induction along
+the path from the target the selected paths coincide. Either way the labels of the targets, their
+next hops, everything reachable from them through next hops, and their guards are those of the
+unrefined run, and those guards do not depend on the updates outside `keep`. Corridor pruning and
+the early exit do not change this, since both preserve exactly the labels and next hops that can
+lie on a shortest path from a target (above). Labels and `settled` of other nodes can differ.
+
+Everything the pipeline reads from the DAG of an IGP task is read from the targets: each run's
+items have their source among the run's targets (a reduced waypoint instance's source is the
+entry of its block, which is the run's target), reachability reads `settled[src]`, and
+`waypoint_violation` and `multipath_violation` only visit labels reachable from the labels of
+`src`. BGP tasks read label DAGs of other nodes (egress costs) and keep handles across runs, so
+they are not refined.
+
+**What it costs.** The rounds before the last are extra work. They are cheap where the corridor
+is large and its updates matter little, and pure overhead where almost every update matters:
+the rounds of a run usually take two to four times the labels of the unrefined run, and on small
+inputs (Abilene, `ba:30:2`) refinement is slower overall. Measured with `examples/igp_profile`
+on `double-igp ba:100:3` (62 destinations of five inputs, 30 s each, one destination at a time):
+refinement finishes 57 destinations against 55, 2 to 11 rounds per run, and the 54 that both
+finish take 23.6 s against 34.3 s; with 300 s the destination r41 of `--flows 20 --seed 1`
+finishes in 13 s refined and not at all unrefined, r79 in 28 s against 44 s, r97 of
+`--flows 5 --seed 4` in 26 s against more than 300 s. The order of the last round is the
+boundary order of the view, not that of the unrefined run, and the violations, the same
+functions, can have larger covers to extract under it: r97 of `--flows 20 --seed 1` takes 127 s
+refined against 30 s, almost all of it in one cover, and r67 of `--flows 5 --seed 3` more than
+30 s against 2 s. Allocating the kept updates in the unrefined run's boundary order instead
+fixes these two and loses r41 and r97 of `--flows 5 --seed 4` (both over 300 s), so the view's
+order stays. `stats.igp_rounds` counts the runs.
+
 ## 8. `cursor-core::fwd`: properties over a label DAG
 
 Paths are never enumerated; Eq. 7 and Eq. 8 become dynamic programs over `labels` in creation
@@ -1009,7 +1087,8 @@ pub struct Options { pub threads: usize /* 0 = all cores */, pub ecmp: bool,
                      pub egress_waypoints: bool /* default false; section 9, "Egress reading" */,
                      pub fallback: bool /* default true; only synthesize reads it */,
                      pub max_conflicts: u64 /* default 1,000,000; 0 = no limit */,
-                     pub igp_order: igp::VarOrder /* default Boundary; every IGP run, section 7 */ }
+                     pub igp_order: igp::VarOrder /* default Boundary; every IGP run, section 7 */,
+                     pub igp_refine: bool /* default true; runs of IGP tasks, section 7 */ }
 pub enum Corner { Initial, Target }
 pub struct UnsafeInstance { pub instance: usize, pub corner: Corner }
 pub struct Analysis { pub clauses: ClauseDb,                 // raw: instance order, provenance = index into net.properties
@@ -1071,7 +1150,8 @@ pushes, pruned pushes, BDD nodes created, peak nodes (also of the cover managers
 lookups and hits, collections during cover extraction, cubes, clauses before
 and after normalization, levels, and for BGP: classes, collapsed classes, RMG nodes and edges,
 nodes visited, pushes, candidates, sweeps, cost tiers, IGP runs and how many of them were run
-towards property sources; for the lazy pipeline below: deferred and covered instances, relaxed
+towards property sources; `igp_rounds`, the runs of the executor made by IGP tasks, rounds of the
+refinement included; for the lazy pipeline below: deferred and covered instances, relaxed
 cubes, second-round tasks; instances read by egress; collections made to stay within the budget)
 plus wall time per phase. `time_levels` is the level-based attempt (also when it finds a cycle),
 `time_synth` everything after merging, the fallback included. `Stats::fallback` is `Some` iff the
@@ -1316,7 +1396,7 @@ cursor gen <scenario> --topology <spec> [--seed N] [--weight-max W] [--egresses 
 cursor synth <FILE | -> [--threads N] [--no-ecmp] [--max-cubes N] [--max-nodes N]
                         [--no-skip-covered] [--egress-waypoints]
                         [--no-fallback] [--max-conflicts N] [--igp-order first-use|boundary]
-                        [--smt2 FILE]
+                        [--no-igp-refine] [--smt2 FILE]
                         [--stats] [--rules] [--summary] [-o FILE]
 ```
 
@@ -1367,7 +1447,10 @@ configuration is unsafe. An I/O error on it is a failure with exit code 1.
 
 `--igp-order` selects the variable order of every IGP run (`Options::igp_order`, section 7,
 "Variable order"): `boundary` (the default) or `first-use`. The rules describe the same functions
-either way; their number after normalization can differ.
+either way; their number after normalization can differ. `--no-igp-refine` turns
+`Options::igp_refine` off (section 7, "Refinement of the update set"): every run of an IGP task
+then has a variable for every update of its corridor. Again the functions are the same and the
+covers can differ; `stats.igp_rounds` counts the runs made.
 
 `--max-cubes` and `--max-nodes` are the two budgets of section 10 (`max_cubes_per_property`,
 `max_bdd_nodes`); a run that exceeds one says which option raises it. `--no-skip-covered` turns
@@ -1492,6 +1575,24 @@ Test-only. Contains the one place where configuration states are enumerated.
   run contain every update a first-use run meets (equal on all 54 runs of the test).
   `examples/igp_profile.rs` (run by hand) prints, per destination and per instance, the run's,
   the property's and the cover's time and node counts under either order.
+- **Refinement of the update set** (`cursor-core` unit tests of `igp`, and `tests/refine.rs`).
+  On written-out graphs (a diamond whose second path is never shortest, so its updates never get
+  a variable; three paths of which each is used only once the one before is unfrozen, four
+  rounds, with and without ties; a node-set run in which the cheap path leaves the set; a static
+  graph, one run), with and without ECMP and with and without targets: the targets' labels,
+  `settled`, the waypoint violation for every waypoint and the "two paths" violation are the
+  functions of the unrefined run, and the use test on the result adds nothing; the frozen view
+  itself on Fig. 3. On generated `double-igp` and `halve-igp` inputs (Abilene, `ba:30:2`,
+  `ba:50:2`, 5 and 20 flows; the 20-flow inputs have several flows towards one destination),
+  with and without ECMP: `analyze` with and without refinement reports the same unsafe
+  instances and, per instance, the same violation (as BDD handles after rebuilding the clauses
+  in one fresh manager; also on the twelve `tests/fallback.rs` inputs, with ECMP);
+  `synthesize` succeeds or fails the same way and each order found passes `check_sequence` and
+  the concrete walk; and for every run the pipeline plans and every run on the whole graph
+  (516 runs, at most 10 rounds), the use test adds nothing to the result, the last round's
+  variables are kept updates, and the kept updates all have a variable in the unrefined run.
+  Six rule counts of `tests/fallback.rs` changed with refinement (other covers of the same
+  functions, which the test above compares).
 - **Concrete walk of larger orders** (`examples/walk.rs`, run by hand, not by the test suite):
   generates a scenario instance, runs `synthesize`, then builds each of the `n + 1`
   configurations along the returned sequence concretely and checks every property instance in

@@ -99,6 +99,11 @@ pub struct SynthArgs {
     /// Order of the BDD variables in the IGP runs; the rules describe the same states either way.
     #[arg(long, value_name = "ORDER", value_enum, default_value_t = IgpOrder::Boundary)]
     pub igp_order: IgpOrder,
+    /// Run every IGP run on all the updates in its cost corridor, without refining the update
+    /// set to those on shortest paths from its sources; the rules describe the same states
+    /// either way.
+    #[arg(long)]
+    pub no_igp_refine: bool,
     /// Write the order rules as an SMT-LIB 2 script (QF_IDL, satisfiable iff a safe order
     /// exists) to FILE, whenever the rules were derived, whatever the ordering then gives.
     #[arg(long, value_name = "FILE")]
@@ -231,6 +236,7 @@ fn run_inner(args: &SynthArgs, summary: &mut Summary) -> Result<(), Failure> {
         fallback: !args.no_fallback,
         max_conflicts: args.max_conflicts,
         igp_order: args.igp_order.into(),
+        igp_refine: !args.no_igp_refine,
     };
     let mut rules = None;
     let mut smt2_result = Ok(());

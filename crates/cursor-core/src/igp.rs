@@ -63,7 +63,7 @@ impl GLink {
 
 /// Nodes `0..n` and directed links with guarded weights, with incoming and outgoing link lists
 /// per node (ascending link id).
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct Graph {
     n: usize,
     links: Vec<GLink>,
@@ -75,6 +75,8 @@ pub struct Graph {
     w_static_max: Vec<u32>,
     /// Per link: its smallest weight over all states in which it exists.
     w_min: Vec<u32>,
+    /// Some link weight depends on an update.
+    dynamic: bool,
 }
 
 /// Builds CSR rows from `(row, item)` pairs given in ascending item order.
@@ -128,6 +130,9 @@ impl Graph {
             .iter()
             .map(|l| l.weights.iter().map(|w| w.0).min().unwrap_or(u32::MAX))
             .collect();
+        let dynamic = links
+            .iter()
+            .any(|l| l.weights.iter().any(|w| !w.1.is_always()));
         Graph {
             n: num_nodes,
             links,
@@ -137,6 +142,7 @@ impl Graph {
             out_items,
             w_static_max,
             w_min,
+            dynamic,
         }
     }
 
@@ -188,9 +194,56 @@ impl Graph {
 
     /// True if some link weight depends on an update.
     pub fn is_dynamic(&self) -> bool {
-        self.links
-            .iter()
-            .any(|l| l.weights.iter().any(|w| !w.1.is_always()))
+        self.dynamic
+    }
+
+    /// Makes `self` the *frozen view* of `base` for the updates in `keep` (indexed by update
+    /// id; design.md, section 7, "Refinement of the update set"): every link of `base` with a
+    /// weight entry guarded by an update outside `keep` becomes a static link with one weight
+    /// entry, its smallest weight, present in every state; every other link is copied. Nodes,
+    /// link ids and the incoming and outgoing lists are those of `base`. Reuses the
+    /// allocations of `self`. Returns the number of frozen links.
+    ///
+    /// In every state, every link of the view weighs at most what it weighs in `base` (a link
+    /// that does not exist weighs infinitely much), and exactly as much if it is not frozen.
+    pub fn freeze_from(&mut self, base: &Graph, keep: &[bool]) -> usize {
+        self.n = base.n;
+        self.in_start.clone_from(&base.in_start);
+        self.in_items.clone_from(&base.in_items);
+        self.out_start.clone_from(&base.out_start);
+        self.out_items.clone_from(&base.out_items);
+        self.w_min.clone_from(&base.w_min);
+        self.w_static_max.clone_from(&base.w_static_max);
+        self.links.truncate(base.links.len());
+        let mut frozen = 0;
+        let mut dynamic = false;
+        for (i, bl) in base.links.iter().enumerate() {
+            if i == self.links.len() {
+                self.links.push(GLink {
+                    from: bl.from,
+                    to: bl.to,
+                    weights: SmallVec::new(),
+                });
+            }
+            let link = &mut self.links[i];
+            link.from = bl.from;
+            link.to = bl.to;
+            link.weights.clear();
+            let outside = bl.weights.iter().any(|&(_, p)| {
+                matches!(p, Presence::Before(u) | Presence::After(u) if !keep[u as usize])
+            });
+            if outside {
+                frozen += 1;
+                let w = base.w_min[i];
+                link.weights.push((w, Presence::Always));
+                self.w_static_max[i] = w;
+            } else {
+                link.weights.extend_from_slice(&bl.weights);
+                dynamic |= bl.weights.iter().any(|w| !w.1.is_always());
+            }
+        }
+        self.dynamic = dynamic;
+        frozen
     }
 }
 
@@ -481,6 +534,8 @@ pub struct IgpScratch {
     order: BoundaryOrder,
     /// The updates of the boundary order in allocation order (the last one ends on top).
     alloc: Vec<UpdateId>,
+    /// Buffers of [`run_refined`].
+    refine: RefineBufs,
 }
 
 impl IgpScratch {
@@ -488,7 +543,33 @@ impl IgpScratch {
     pub fn new() -> IgpScratch {
         IgpScratch::default()
     }
+
+    /// The updates the last [`run_refined`] kept (given variables in its last round), in the
+    /// order they were added. For tests and measurements.
+    pub fn refined_updates(&self) -> &[UpdateId] {
+        &self.refine.kept
+    }
 }
+
+/// Buffers of [`run_refined`] and the use test.
+#[derive(Clone, Debug, Default)]
+struct RefineBufs {
+    /// Per update: in the kept set. All false between calls of [`run_refined`] once `kept` has
+    /// been cleared.
+    keep: Vec<bool>,
+    /// The kept updates, in the order they were added.
+    kept: Vec<UpdateId>,
+    /// Per label: visited by the use test.
+    visited: Vec<bool>,
+    /// Labels still to visit.
+    stack: Vec<u32>,
+    /// The frozen view of the current round.
+    view: Graph,
+}
+
+/// Largest number of rounds of [`run_refined`] that may add updates; after that it runs on the
+/// base graph.
+pub const MAX_REFINE_ROUNDS: u32 = 32;
 
 /// Concrete Dijkstra towards `dest` over links that exist in every state, each at its largest
 /// weight: `hi[x]`, an upper bound on `x`'s distance in every state. Writes into `out`.
@@ -824,6 +905,208 @@ pub fn run_within(
     r
 }
 
+/// The use test of [`run_refined`] (design.md, section 7, "Refinement of the update set"),
+/// structural, no BDD operation: walks the label DAG from every label of every target (every
+/// label when `targets` is empty), each label once, and for every edge visited adds to `keep`
+/// (and appends to `kept`) every update of the weight entries of the edge's link in `base` that
+/// is not in `keep` yet. Returns the number of updates added.
+fn grow_keep(
+    dag: &LabelDag,
+    base: &Graph,
+    targets: &[u32],
+    keep: &mut [bool],
+    kept: &mut Vec<UpdateId>,
+    visited: &mut Vec<bool>,
+    stack: &mut Vec<u32>,
+) -> usize {
+    let before = kept.len();
+    let mut add = |l: u32| {
+        for &(_, p) in &base.links[l as usize].weights {
+            if let Presence::Before(u) | Presence::After(u) = p {
+                if !keep[u as usize] {
+                    keep[u as usize] = true;
+                    kept.push(u);
+                }
+            }
+        }
+    };
+    if targets.is_empty() {
+        // Every label is a root, so every edge is visited.
+        for e in &dag.edges {
+            add(e.link);
+        }
+        return kept.len() - before;
+    }
+    visited.clear();
+    visited.resize(dag.labels.len(), false);
+    stack.clear();
+    for &t in targets {
+        for &i in &dag.by_node[t as usize] {
+            if !visited[i as usize] {
+                visited[i as usize] = true;
+                stack.push(i);
+            }
+        }
+    }
+    while let Some(i) = stack.pop() {
+        for e in dag.edges_of(i) {
+            add(e.link);
+            if !visited[e.next as usize] {
+                visited[e.next as usize] = true;
+                stack.push(e.next);
+            }
+        }
+    }
+    kept.len() - before
+}
+
+/// The updates of the links that the use test of [`run_refined`] visits in `dag` (the links
+/// of the next hops reachable from the labels of `targets`, of every next hop when `targets`
+/// is empty), looked up in `g`: ascending, without duplicates. For tests and measurements.
+pub fn used_updates(
+    dag: &LabelDag,
+    g: &Graph,
+    targets: &[u32],
+    num_updates: usize,
+) -> Vec<UpdateId> {
+    let mut keep = vec![false; num_updates];
+    let mut kept = Vec::new();
+    grow_keep(
+        dag,
+        g,
+        targets,
+        &mut keep,
+        &mut kept,
+        &mut Vec::new(),
+        &mut Vec::new(),
+    );
+    kept.sort_unstable();
+    kept
+}
+
+/// Resets the context for the next round of a run, keeping its counters.
+fn reset_keeping_stats(ctx: &mut Ctx) {
+    let stats = ctx.stats;
+    ctx.reset();
+    ctx.stats = stats;
+}
+
+/// [`run`] or, with a node set, [`run_within`].
+#[allow(clippy::too_many_arguments)]
+fn run_on(
+    ctx: &mut Ctx,
+    g: &Graph,
+    dest: u32,
+    targets: &[u32],
+    nodes: Option<&[u32]>,
+    opts: &IgpOptions,
+    scratch: &mut IgpScratch,
+    out: &mut LabelDag,
+) -> Result<(), TaskTooLarge> {
+    match nodes {
+        Some(nodes) => run_within(ctx, g, dest, targets, nodes, opts, scratch, out),
+        None => run(ctx, g, dest, targets, opts, scratch, out),
+    }
+}
+
+/// [`run`] (or, with `nodes`, [`run_within`]) with the update set refined (design.md,
+/// section 7, "Refinement of the update set"). Returns the number of runs it made.
+///
+/// Starting from an empty set `keep`, each round runs the executor on the frozen view of `g`
+/// ([`Graph::freeze_from`]): the links with an update outside `keep` are fixed at their
+/// smallest weight and always present, so the run has variables only for the updates in
+/// `keep`. The use test then walks the label DAG from the labels of the targets and adds the
+/// updates of every link it passes in `g`. A round that adds nothing ends the loop: the labels
+/// of the targets, their next hops and everything reachable from them through next hops are
+/// then those of [`run`] on `g`, as the same Boolean functions (for which the guards of the
+/// targets do not depend on the updates outside `keep`). Other labels, and `settled` of other
+/// nodes, may differ. After [`MAX_REFINE_ROUNDS`] rounds that add updates the last round runs
+/// on `g` itself.
+///
+/// The context is reset before every round (its counters are kept, and so is the node limit
+/// of [`Ctx::set_node_budget`]), so the caller must hold no handle into it. A graph without a
+/// dynamic link costs one run and no walk. Any round over the node budget fails the call.
+#[allow(clippy::too_many_arguments)]
+pub fn run_refined(
+    ctx: &mut Ctx,
+    g: &Graph,
+    dest: u32,
+    targets: &[u32],
+    nodes: Option<&[u32]>,
+    opts: &IgpOptions,
+    scratch: &mut IgpScratch,
+    out: &mut LabelDag,
+) -> Result<u32, TaskTooLarge> {
+    let mut rf = std::mem::take(&mut scratch.refine);
+    let r = refine_loop(ctx, g, dest, targets, nodes, opts, scratch, &mut rf, out);
+    scratch.refine = rf;
+    r
+}
+
+#[allow(clippy::too_many_arguments)]
+fn refine_loop(
+    ctx: &mut Ctx,
+    g: &Graph,
+    dest: u32,
+    targets: &[u32],
+    nodes: Option<&[u32]>,
+    opts: &IgpOptions,
+    scratch: &mut IgpScratch,
+    rf: &mut RefineBufs,
+    out: &mut LabelDag,
+) -> Result<u32, TaskTooLarge> {
+    for &u in &rf.kept {
+        rf.keep[u as usize] = false;
+    }
+    rf.kept.clear();
+    rf.keep.resize(ctx.vars.num_updates(), false);
+    if !g.is_dynamic() {
+        reset_keeping_stats(ctx);
+        run_on(ctx, g, dest, targets, nodes, opts, scratch, out)?;
+        return Ok(1);
+    }
+    let mut rounds = 0u32;
+    loop {
+        rounds += 1;
+        if rounds > MAX_REFINE_ROUNDS {
+            // Safety valve: every update, which is the unrefined run.
+            for link in &g.links {
+                for &(_, p) in &link.weights {
+                    if let Presence::Before(u) | Presence::After(u) = p {
+                        if !rf.keep[u as usize] {
+                            rf.keep[u as usize] = true;
+                            rf.kept.push(u);
+                        }
+                    }
+                }
+            }
+            reset_keeping_stats(ctx);
+            run_on(ctx, g, dest, targets, nodes, opts, scratch, out)?;
+            return Ok(rounds);
+        }
+        let frozen = rf.view.freeze_from(g, &rf.keep);
+        reset_keeping_stats(ctx);
+        if frozen == 0 {
+            // Nothing left to freeze: the view is `g`, and the run is the unrefined one.
+            run_on(ctx, g, dest, targets, nodes, opts, scratch, out)?;
+            return Ok(rounds);
+        }
+        run_on(ctx, &rf.view, dest, targets, nodes, opts, scratch, out)?;
+        let added = grow_keep(
+            out,
+            g,
+            targets,
+            &mut rf.keep,
+            &mut rf.kept,
+            &mut rf.visited,
+            &mut rf.stack,
+        );
+        if added == 0 {
+            return Ok(rounds);
+        }
+    }
+}
+
 /// The executor behind [`run`] and [`run_within`]; `mask` restricts it to an induced subgraph.
 #[allow(clippy::too_many_arguments)]
 fn run_impl(
@@ -1129,6 +1412,247 @@ mod tests {
             &mut LabelDag::new(),
         );
         assert!(matches!(r, Err(TaskTooLarge { limit: 1, .. })));
+    }
+
+    /// `f` from `ctx`'s manager into `m`, where update `u` is variable `u`.
+    fn export(
+        ctx: &Ctx,
+        f: Bdd,
+        m: &mut cursor_bdd::Manager,
+        memo: &mut std::collections::BTreeMap<Bdd, Bdd>,
+    ) -> Bdd {
+        if f.is_const() {
+            return f;
+        }
+        if let Some(&r) = memo.get(&f) {
+            return r;
+        }
+        let v = ctx.mgr.top_var(f).expect("not a constant");
+        let (f0, f1) = ctx.mgr.cofactors(f, v);
+        let r0 = export(ctx, f0, m, memo);
+        let r1 = export(ctx, f1, m, memo);
+        let u = ctx.vars.update_of(v).expect("an update variable");
+        let x = m.lit(u, true);
+        let r = m.ite(x, r1, r0);
+        memo.insert(f, r);
+        r
+    }
+
+    /// Per target: labels (cost, guard), `settled`, waypoint violation per `via`, "two paths".
+    type Reading = (Vec<(u64, Bdd)>, Bdd, Vec<Bdd>, Bdd);
+
+    /// What the pipeline reads from a run, per target, as functions in `m`: the labels
+    /// (cost, guard), `settled`, the waypoint violation for every other node as `via`, and the
+    /// violation of "two paths".
+    fn readings(
+        ctx: &mut Ctx,
+        dag: &LabelDag,
+        targets: &[u32],
+        n: u32,
+        m: &mut cursor_bdd::Manager,
+    ) -> Vec<Reading> {
+        use crate::fwd::{multipath_violation, waypoint_violation, FwdScratch};
+        let mut fwd = FwdScratch::new();
+        let mut out = Vec::new();
+        for &t in targets {
+            let mut memo = std::collections::BTreeMap::new();
+            let labels = dag
+                .labels_of(t)
+                .map(|l| (l.cost, l.guard))
+                .collect::<Vec<_>>()
+                .into_iter()
+                .map(|(c, g)| (c, export(ctx, g, m, &mut memo)))
+                .collect();
+            let settled = export(ctx, dag.settled[t as usize], m, &mut memo);
+            let mut wps = Vec::new();
+            for via in 0..n {
+                let v = waypoint_violation(&mut ctx.mgr, dag, t, via, &mut fwd);
+                wps.push(export(ctx, v, m, &mut memo));
+            }
+            let mp = multipath_violation(&mut ctx.mgr, dag, t, 2, &mut fwd);
+            let mp = export(ctx, mp, m, &mut memo);
+            out.push((labels, settled, wps, mp));
+        }
+        out
+    }
+
+    /// Runs `g` towards `dest` unrefined and refined, with and without ECMP, and checks that
+    /// the targets read the same functions. Returns, per ECMP setting, the rounds and the
+    /// updates with a variable in the last refined round.
+    fn compare(
+        g: &Graph,
+        nu: usize,
+        dest: u32,
+        targets: &[u32],
+        nodes: Option<&[u32]>,
+    ) -> Vec<(u32, Vec<UpdateId>)> {
+        let mut res = Vec::new();
+        for ecmp in [true, false] {
+            let opts = IgpOptions {
+                ecmp,
+                ..IgpOptions::default()
+            };
+            let mut m = cursor_bdd::Manager::new();
+            for _ in 0..nu {
+                m.new_var();
+            }
+            let mut scratch = IgpScratch::new();
+            let mut ca = Ctx::new(nu);
+            let mut da = LabelDag::new();
+            run_on(
+                &mut ca,
+                g,
+                dest,
+                targets,
+                nodes,
+                &opts,
+                &mut scratch,
+                &mut da,
+            )
+            .unwrap();
+            let mut cb = Ctx::new(nu);
+            let mut db = LabelDag::new();
+            let rounds = run_refined(
+                &mut cb,
+                g,
+                dest,
+                targets,
+                nodes,
+                &opts,
+                &mut scratch,
+                &mut db,
+            )
+            .unwrap();
+            let n = g.num_nodes() as u32;
+            let all: Vec<u32> = match nodes {
+                _ if !targets.is_empty() => targets.to_vec(),
+                Some(ns) => ns.to_vec(),
+                None => (0..n).collect(),
+            };
+            let ra = readings(&mut ca, &da, &all, n, &mut m);
+            let rb = readings(&mut cb, &db, &all, n, &mut m);
+            assert_eq!(ra, rb, "ecmp {ecmp}");
+            // The fixpoint: the use test on the last DAG adds nothing.
+            let kept = scratch.refined_updates().to_vec();
+            for u in used_updates(&db, g, targets, nu) {
+                assert!(kept.contains(&u), "update {u} used but not kept");
+            }
+            let mut vars: Vec<UpdateId> = cb.vars.allocated().map(|(_, u)| u).collect();
+            vars.sort_unstable();
+            for u in &vars {
+                assert!(kept.contains(u));
+            }
+            res.push((rounds, vars));
+        }
+        res
+    }
+
+    /// Node 3 reaches 0 over 1 (cost 2 or 3, update 2) or over 2 (cost at least 15, updates 0
+    /// and 1): the second path is never shortest, so its updates never get a variable.
+    #[test]
+    fn refine_diamond() {
+        use Presence::*;
+        let g = Graph::new(
+            4,
+            vec![
+                link(3, 1, &[(1, Always)]),
+                link(1, 0, &[(1, Before(2)), (2, After(2))]),
+                link(3, 2, &[(10, Before(0)), (5, After(0))]),
+                link(2, 0, &[(10, Before(1)), (20, After(1))]),
+            ],
+        );
+        for (rounds, vars) in compare(&g, 3, 0, &[3], None) {
+            assert_eq!(rounds, 2);
+            assert_eq!(vars, vec![2]);
+        }
+        // Without targets every node is served: node 2's own path needs updates 1.
+        for (_, vars) in compare(&g, 3, 0, &[], None) {
+            assert_eq!(vars, vec![1, 2]);
+        }
+    }
+
+    /// Three paths from 4 to 0: over 1 (cost 2 or 11, update 0), over 2 (4 or 6, update 1),
+    /// over 3 (5 or `c`, update 2). Each is used only once the one before is unfrozen, so the
+    /// refinement takes four rounds. With `c = 6` the last two tie in some states.
+    #[test]
+    fn refine_needs_rounds() {
+        use Presence::*;
+        for c in [9, 5] {
+            let g = Graph::new(
+                5,
+                vec![
+                    link(4, 1, &[(1, Before(0)), (10, After(0))]),
+                    link(1, 0, &[(1, Always)]),
+                    link(4, 2, &[(5, Before(1)), (3, After(1))]),
+                    link(2, 0, &[(1, Always)]),
+                    link(4, 3, &[(4, Before(2)), (c, After(2))]),
+                    link(3, 0, &[(1, Always)]),
+                ],
+            );
+            for (rounds, vars) in compare(&g, 3, 0, &[4], None) {
+                assert_eq!(rounds, 4, "c = {c}");
+                assert_eq!(vars, vec![0, 1, 2]);
+            }
+        }
+    }
+
+    /// A node-set run: node 5 is outside the set, so the cheap path over it does not count;
+    /// the link 4 -> 3 that only matters there never gets a variable.
+    #[test]
+    fn refine_within_node_set() {
+        use Presence::*;
+        let g = Graph::new(
+            6,
+            vec![
+                link(4, 5, &[(1, Always)]),
+                link(5, 0, &[(1, Before(0)), (2, After(0))]),
+                link(4, 1, &[(2, Before(1)), (3, After(1))]),
+                link(1, 0, &[(2, Always)]),
+                link(4, 2, &[(3, Always)]),
+                link(2, 0, &[(1, Before(2)), (4, After(2))]),
+                link(4, 3, &[(9, Before(3)), (8, After(3))]),
+                link(3, 0, &[(1, Always)]),
+            ],
+        );
+        let nodes = [0, 1, 2, 3, 4];
+        for (_, vars) in compare(&g, 4, 0, &[4], Some(&nodes)) {
+            assert_eq!(vars, vec![1, 2]);
+        }
+        for (_, vars) in compare(&g, 4, 0, &[4], None) {
+            assert_eq!(vars, vec![0]);
+        }
+        compare(&g, 4, 0, &[], Some(&nodes));
+    }
+
+    #[test]
+    fn refine_static_graph_is_one_run() {
+        let g = Graph::new(
+            2,
+            vec![
+                link(0, 1, &[(1, Presence::Always)]),
+                link(1, 0, &[(1, Presence::Always)]),
+            ],
+        );
+        for (rounds, vars) in compare(&g, 0, 0, &[1], None) {
+            assert_eq!((rounds, vars.len()), (1, 0));
+        }
+    }
+
+    #[test]
+    fn frozen_view() {
+        use Presence::*;
+        let g = fig3();
+        let mut v = Graph::default();
+        assert_eq!(v.freeze_from(&g, &[true, false]), 2);
+        assert!(v.is_dynamic());
+        assert_eq!(v.link(0).weights.as_slice(), &[(1, Always)]);
+        assert_eq!(v.link(2), g.link(2));
+        assert_eq!(v.incoming(1), g.incoming(1));
+        assert_eq!(v.freeze_from(&g, &[false, false]), 4);
+        assert!(!v.is_dynamic());
+        assert_eq!(v.link(2).weights.as_slice(), &[(10, Always)]);
+        assert_eq!(v.freeze_from(&g, &[true, true]), 0);
+        assert_eq!(v.links(), g.links());
     }
 
     #[test]

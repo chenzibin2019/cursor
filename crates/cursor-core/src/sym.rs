@@ -123,6 +123,8 @@ pub struct TaskStats {
     pub budget_collections: u64,
     /// Garbage collections of the cover manager during cover extraction.
     pub cover_collections: u64,
+    /// Runs of the IGP executor made by IGP tasks, rounds of the refinement included.
+    pub igp_rounds: u64,
 }
 
 impl TaskStats {
@@ -135,6 +137,7 @@ impl TaskStats {
         self.relaxed_cubes += other.relaxed_cubes;
         self.budget_collections += other.budget_collections;
         self.cover_collections += other.cover_collections;
+        self.igp_rounds += other.igp_rounds;
     }
 }
 

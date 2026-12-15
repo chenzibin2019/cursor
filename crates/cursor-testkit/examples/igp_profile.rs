@@ -4,20 +4,22 @@
 //! ```text
 //! cargo run -p cursor-testkit --release --example igp_profile -- <scenario> <topology> \
 //!     [--flows F] [--seed S] [--max-nodes N] [--no-ecmp] [--order first-use|boundary] \
-//!     [--only ROUTER]
+//!     [--only ROUTER] [--no-refine]
 //! ```
 //!
 //! Generates the instance as `cursor gen` does and runs, for every destination router of a
 //! property instance (or only `ROUTER`), the symbolic Dijkstra towards it with the sources as
-//! targets on the whole graph (no restriction by the block-cut tree), then each instance's
-//! violation and its cover. The work is the pipeline's, one destination after the other on one
+//! targets on the whole graph (no restriction by the block-cut tree), with the update set refined
+//! as the pipeline does (`igp::run_refined`; `--no-refine`: one run with every update of the
+//! corridor), then each instance's violation and its cover. The work is the pipeline's, one destination after the other on one
 //! thread, with a fresh context per destination so that the counters are per destination, and
 //! the pipeline's node budget (`Ctx::set_node_budget`). The run may garbage-collect (`collect`
 //! set); after the run and after every instance the manager is collected down to the label DAG.
 //!
-//! Per destination: targets, variables, labels, next hops, queue pushes and pruned pushes, time
-//! of the run, nodes in the manager after the run, the manager's peak, collections during the
-//! run, live nodes after a collection that keeps the label DAG. Per instance: labels of the
+//! Per destination: targets, runs made (rounds of the refinement), variables of the last run,
+//! labels, next hops, queue pushes and pruned pushes (all rounds), time of all rounds, nodes in
+//! the manager after the last run, the manager's peak over all rounds, collections during the
+//! runs, live nodes after a collection that keeps the label DAG. Per instance: labels of the
 //! source, time of the property's dynamic program, nodes and support of the violation, time of
 //! the cover (`Ctx::emit_clauses` into a fresh clause database, in the context's cover manager),
 //! its cubes and literals, the cover manager's collections during the extraction, nodes in the
@@ -39,7 +41,7 @@ use cursor_scenarios::{generate, topology, Params, Scenario};
 fn usage() -> ExitCode {
     eprintln!(
         "usage: igp_profile <scenario> <topology> [--flows F] [--seed S] [--max-nodes N] \
-         [--no-ecmp] [--order first-use|boundary] [--only ROUTER]"
+         [--no-ecmp] [--order first-use|boundary] [--only ROUTER] [--no-refine]"
     );
     ExitCode::from(2)
 }
@@ -53,6 +55,7 @@ struct Args {
     ecmp: bool,
     order: VarOrder,
     only: Option<String>,
+    refine: bool,
 }
 
 fn parse(args: &[String]) -> Option<Args> {
@@ -67,11 +70,13 @@ fn parse(args: &[String]) -> Option<Args> {
         ecmp: true,
         order: VarOrder::default(),
         only: None,
+        refine: true,
     };
     let mut it = rest.iter();
     while let Some(flag) = it.next() {
         match flag.as_str() {
             "--no-ecmp" => a.ecmp = false,
+            "--no-refine" => a.refine = false,
             "--flows" => a.params.flows = it.next()?.parse().ok()?,
             "--seed" => a.params.seed = it.next()?.parse().ok()?,
             "--max-nodes" => a.max_nodes = it.next()?.parse().ok()?,
@@ -163,7 +168,21 @@ fn main() -> ExitCode {
         targets.sort_unstable();
         targets.dedup();
         let t = Instant::now();
-        let r = igp::run(&mut ctx, &g, dest, &targets, &opts, &mut scratch, &mut dag);
+        let r = if args.refine {
+            igp::run_refined(
+                &mut ctx,
+                &g,
+                dest,
+                &targets,
+                None,
+                &opts,
+                &mut scratch,
+                &mut dag,
+            )
+        } else {
+            igp::run(&mut ctx, &g, dest, &targets, &opts, &mut scratch, &mut dag).map(|()| 1)
+        };
+        let rounds = r.map_or_else(|_| "-".to_string(), |r| r.to_string());
         let run_s = t.elapsed().as_secs_f64();
         sum_run += run_s;
         let st = ctx.mgr.stats();
@@ -171,10 +190,11 @@ fn main() -> ExitCode {
         let peak = st.peak_nodes.max(after);
         peak_all = peak_all.max(peak);
         print!(
-            "dest {}: targets {}, vars {}, labels {}, hops {}, pushes {}, pruned {}, run {:.3} s, \
-             nodes {}, peak {}, collections {}",
+            "dest {}: targets {}, rounds {}, vars {}, labels {}, hops {}, pushes {}, pruned {}, \
+             run {:.3} s, nodes {}, peak {}, collections {}",
             net.router_name(dest),
             targets.len(),
+            rounds,
             ctx.vars.num_vars(),
             dag.labels.len(),
             dag.edges.len(),
