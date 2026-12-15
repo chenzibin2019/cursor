@@ -19,7 +19,7 @@ fn topo(spec: &str) -> Topology {
 fn variants(sc: Scenario) -> Vec<Params> {
     let base = Params::default();
     let mut out = vec![base.clone()];
-    if !sc.is_igp() && !sc.is_two_sided() {
+    if !sc.is_igp() && !sc.is_two_sided() && !sc.is_rehome() {
         out.push(Params {
             shared_prefix: true,
             ..base.clone()
@@ -104,6 +104,7 @@ fn expected_counts(sc: Scenario, t: &Topology, lay: &Layout, p: &Params) -> (usi
         Scenario::Fm2Scrr => (c2(n), c2(n), bgp_props),
         Scenario::Scrr2Fm => (c2(n), n - 1, bgp_props),
         Scenario::Fm2Mcrr => (c2(n) - c2(c), c2(n), bgp_props),
+        Scenario::Fm2McrrRehome => (c2(n) - c2(c) + 2 * k, c2(n), bgp_props),
         Scenario::Mcrr2Fm => (c2(n) - c2(c), rr_sessions, bgp_props),
         Scenario::Fm2Msrr => {
             let cross = cross_edges(t, &lay.cluster_of);
@@ -171,7 +172,7 @@ fn every_scenario_lowers_and_has_the_expected_counts() {
 #[test]
 fn update_kinds_come_in_table_order_and_sorted() {
     let t = topo("ba:30:2");
-    let expect: [(Scenario, &[&str]); 9] = [
+    let expect: [(Scenario, &[&str]); 10] = [
         (Scenario::Fm2Scrr, &["rr", "rm"]),
         (Scenario::Scrr2Fm, &["add", "peer"]),
         (Scenario::Fm2Mcrr, &["rr", "rm"]),
@@ -181,6 +182,7 @@ fn update_kinds_come_in_table_order_and_sorted() {
         (Scenario::HalveIgp, &["w"]),
         (Scenario::Acquisition, &["link", "rr", "rm"]),
         (Scenario::Split, &["add", "peer", "rm", "unlink"]),
+        (Scenario::Fm2McrrRehome, &["rr", "rm", "up", "down"]),
     ];
     let id = |name: &str| t.names.iter().position(|n| n == name).unwrap();
     for (sc, kinds_expected) in expect {
@@ -258,7 +260,11 @@ fn direction_pairs_meet() {
 fn rr_targets_are_the_cluster_layout() {
     let t = topo("ba:120:3");
     let p = Params::default();
-    for sc in [Scenario::Fm2Mcrr, Scenario::Fm2Msrr] {
+    for sc in [
+        Scenario::Fm2Mcrr,
+        Scenario::Fm2Msrr,
+        Scenario::Fm2McrrRehome,
+    ] {
         let lay = layout(sc, &t, &p).unwrap();
         let target = common::target(&generate(sc, &t, &p).unwrap());
         for (a, b, kind) in &target.sessions {
@@ -570,7 +576,7 @@ fn waypoints_only_keeps_everything_but_reachability() {
     for ts in TOPOLOGIES {
         let t = topo(ts);
         for sc in Scenario::ALL {
-            if sc.is_igp() || sc.is_two_sided() {
+            if sc.is_igp() || sc.is_two_sided() || sc.is_rehome() {
                 continue;
             }
             for shared_prefix in [false, true] {
@@ -674,5 +680,125 @@ fn halve_igp_starts_from_doubled_weights() {
     let spec = generate(Scenario::HalveIgp, &t, &p).unwrap();
     for (l, w) in spec.links.iter().zip(&lay.weights) {
         assert_eq!(l.weight, Some(2 * w));
+    }
+}
+
+/// `fm2mcrr-rehome` is `fm2mcrr` for the same seed plus the eBGP moves: same layout, same
+/// sessions and session updates, same properties; every egress's route moves to its new edge
+/// router, which is an ordinary router of the same cluster without eBGP, chosen by the rule of
+/// `new_edges` (nearest by hops among those, each chosen once).
+#[test]
+fn rehome_is_fm2mcrr_plus_moved_ebgp_sessions() {
+    let mut moves = 0;
+    for ts in TOPOLOGIES {
+        let t = topo(ts);
+        let n = t.names.len();
+        for seed in 0..3 {
+            for egresses in [None, Some(2)] {
+                let p = Params {
+                    seed,
+                    egresses,
+                    ..Params::default()
+                };
+                let ctx = format!("{ts} seed {seed} egresses {egresses:?}");
+                let mc = layout(Scenario::Fm2Mcrr, &t, &p).unwrap();
+                let re = layout(Scenario::Fm2McrrRehome, &t, &p).unwrap();
+                assert!(mc.new_edges.is_empty());
+                assert_eq!(re.new_edges.len(), re.egresses.len(), "{ctx}");
+                let mut same = re.clone();
+                same.new_edges.clear();
+                assert_eq!(same, mc, "{ctx}: layout differs from fm2mcrr");
+
+                let refl = |x: u32| re.reflectors.contains(&x);
+                let egress = |x: u32| re.egresses.contains(&x);
+                let distinct: BTreeSet<u32> = re.new_edges.iter().copied().collect();
+                assert_eq!(distinct.len(), re.new_edges.len(), "{ctx}: shared new edge");
+                for (&o, &e) in re.egresses.iter().zip(&re.new_edges) {
+                    assert!(
+                        !refl(e) && !egress(e),
+                        "{ctx}: {e} is not an ordinary router"
+                    );
+                    assert_eq!(
+                        re.cluster_of[o as usize], re.cluster_of[e as usize],
+                        "{ctx}"
+                    );
+                    // Nearest among the eligible routers of the cluster (eligible: ordinary and
+                    // not taken by an earlier egress).
+                    let d = bfs(&t, o, |_| true);
+                    let taken: BTreeSet<u32> = re
+                        .egresses
+                        .iter()
+                        .zip(&re.new_edges)
+                        .take_while(|&(&x, _)| x != o)
+                        .map(|(_, &y)| y)
+                        .collect();
+                    let nearest = (0..n as u32)
+                        .filter(|&v| {
+                            v != o
+                                && !refl(v)
+                                && !egress(v)
+                                && !taken.contains(&v)
+                                && re.cluster_of[v as usize] == re.cluster_of[o as usize]
+                        })
+                        .map(|v| d[v as usize].unwrap())
+                        .min()
+                        .unwrap();
+                    assert_eq!(
+                        d[e as usize],
+                        Some(nearest),
+                        "{ctx}: {e} not nearest to {o}"
+                    );
+                    moves += 1;
+                }
+
+                let a = generate(Scenario::Fm2Mcrr, &t, &p).unwrap();
+                let b = generate(Scenario::Fm2McrrRehome, &t, &p).unwrap();
+                assert_eq!(a.links, b.links, "{ctx}");
+                assert_eq!(a.ibgp, b.ibgp, "{ctx}");
+                assert_eq!(a.external, b.external, "{ctx}");
+                assert_eq!(a.properties, b.properties, "{ctx}");
+                let k = a.updates.len();
+                assert_eq!(a.updates, b.updates[..k], "{ctx}: session updates differ");
+                let (ta, tb) = (common::target(&a), common::target(&b));
+                assert_eq!(ta.links, tb.links, "{ctx}");
+                assert_eq!(ta.sessions, tb.sessions, "{ctx}");
+                let name = |x: u32| t.names[x as usize].clone();
+                let expect: BTreeSet<(String, String, u32, u32, u8, u32)> = re
+                    .egresses
+                    .iter()
+                    .zip(&re.new_edges)
+                    .map(|(&o, &e)| (name(e), format!("p-{}", name(o)), 100, 0, 0, 0))
+                    .collect();
+                assert_eq!(tb.externals, expect, "{ctx}: routes not moved");
+                for (i, u) in b.updates[k..].iter().enumerate() {
+                    assert_eq!(u.deltas.len(), 1, "{ctx}");
+                    let half = re.egresses.len();
+                    match (&u.deltas[0], i < half) {
+                        (Delta::AddExternal(_), true) => assert!(u.id.starts_with("up-")),
+                        (Delta::RemoveExternal(_), false) => assert!(u.id.starts_with("down-")),
+                        other => panic!("{ctx}: unexpected {} {other:?}", u.id),
+                    }
+                }
+            }
+        }
+    }
+    assert!(moves > 0);
+}
+
+#[test]
+fn rehome_rejects_the_prefix_options() {
+    let t = topo("ba:30:2");
+    for p in [
+        Params {
+            shared_prefix: true,
+            ..Params::default()
+        },
+        Params {
+            primary_prefix: true,
+            ..Params::default()
+        },
+    ] {
+        assert!(generate(Scenario::Fm2McrrRehome, &t, &p).is_err(), "{p:?}");
+        assert!(layout(Scenario::Fm2McrrRehome, &t, &p).is_err(), "{p:?}");
     }
 }

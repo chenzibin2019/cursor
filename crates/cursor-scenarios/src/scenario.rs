@@ -1,5 +1,5 @@
-//! The nine scenario generators (design.md, section 11, "Common construction", "Scenarios",
-//! "Properties").
+//! The scenario generators: the paper's nine and `fm2mcrr-rehome` (design.md, section 11,
+//! "Common construction", "Scenarios", "Properties").
 
 use std::cmp::Reverse;
 use std::collections::BTreeSet;
@@ -22,8 +22,10 @@ use crate::topology::Topology;
 const STREAM_WEIGHTS: u64 = 1;
 const STREAM_EGRESSES: u64 = 2;
 const STREAM_FLOWS: u64 = 3;
+const STREAM_REHOME: u64 = 4;
 
-/// One of the paper's nine evaluation scenarios.
+/// One of the paper's nine evaluation scenarios, or `fm2mcrr-rehome`, which adds eBGP changes to
+/// `fm2mcrr`.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum Scenario {
     /// `fm2scrr`: full mesh to one route-reflector cluster.
@@ -44,11 +46,14 @@ pub enum Scenario {
     Acquisition,
     /// `split`: the reverse of `acquisition`.
     Split,
+    /// `fm2mcrr-rehome`: as `fm2mcrr`, and the eBGP session of every egress router moves to a
+    /// nearby router (brought up there, shut down at the old one).
+    Fm2McrrRehome,
 }
 
 impl Scenario {
     /// All scenarios, in the order of design.md's table.
-    pub const ALL: [Scenario; 9] = [
+    pub const ALL: [Scenario; 10] = [
         Scenario::Fm2Scrr,
         Scenario::Scrr2Fm,
         Scenario::Fm2Mcrr,
@@ -58,6 +63,7 @@ impl Scenario {
         Scenario::HalveIgp,
         Scenario::Acquisition,
         Scenario::Split,
+        Scenario::Fm2McrrRehome,
     ];
 
     /// The scenario's name as used on the command line.
@@ -72,6 +78,7 @@ impl Scenario {
             Scenario::HalveIgp => "halve-igp",
             Scenario::Acquisition => "acquisition",
             Scenario::Split => "split",
+            Scenario::Fm2McrrRehome => "fm2mcrr-rehome",
         }
     }
 
@@ -84,8 +91,13 @@ impl Scenario {
     pub fn is_multi_cluster(self) -> bool {
         matches!(
             self,
-            Scenario::Fm2Mcrr | Scenario::Mcrr2Fm | Scenario::Fm2Msrr
+            Scenario::Fm2Mcrr | Scenario::Mcrr2Fm | Scenario::Fm2Msrr | Scenario::Fm2McrrRehome
         )
+    }
+
+    /// `fm2mcrr-rehome`: every egress router's eBGP session moves to [`Layout::new_edges`].
+    pub fn is_rehome(self) -> bool {
+        self == Scenario::Fm2McrrRehome
     }
 
     /// `acquisition` and `split`: two sides.
@@ -125,10 +137,12 @@ impl FromStr for Scenario {
 /// - `weight_max` in `1..=MAX_WEIGHT / 2`, so that a doubled weight is still a valid weight;
 /// - `egresses`, when given, in `1..=n`, and only for the BGP scenarios;
 /// - `clusters`, when given, in `1..=n - 1` (at least one router must be a client), and only for
-///   `fm2mcrr`, `mcrr2fm` and `fm2msrr`; the single-cluster scenarios always use one reflector;
+///   `fm2mcrr`, `mcrr2fm`, `fm2msrr` and `fm2mcrr-rehome`; the single-cluster scenarios always
+///   use one reflector;
 /// - `flows` at least 1 for the IGP scenarios; ignored by the others;
 /// - `shared_prefix` and `primary_prefix` only for `fm2scrr`, `scrr2fm`, `fm2mcrr`, `mcrr2fm`,
-///   `fm2msrr`; `primary_prefix` needs at least two egress routers (the primary and the backup);
+///   `fm2msrr` (not `fm2mcrr-rehome`, whose egress routers move); `primary_prefix` needs at
+///   least two egress routers (the primary and the backup);
 /// - `waypoints_only` only together with `primary_prefix`;
 /// - `directed_updates` only for the scenarios with `w-` updates (`fm2msrr`, `double-igp`,
 ///   `halve-igp`).
@@ -198,6 +212,9 @@ pub struct Layout {
     pub backup_egress: Option<u32>,
     /// `acquisition` and `split` only: 0 = side A, 1 = side B; otherwise empty.
     pub side_of: Vec<u8>,
+    /// `fm2mcrr-rehome` only: per egress (same index as `egresses`), the router that takes over
+    /// its eBGP session; otherwise empty.
+    pub new_edges: Vec<u32>,
     /// Per topology edge, the base weight `w` of the scenario table.
     pub weights: Vec<u32>,
 }
@@ -278,7 +295,8 @@ fn validate(scenario: Scenario, topo: &Topology, p: &Params) -> Result<(), GenEr
     if scenario.is_igp() && p.flows < 1 {
         return Err(param("flows", p.flows, "must be at least 1"));
     }
-    let prefix_flags_apply = !scenario.is_igp() && !scenario.is_two_sided();
+    let prefix_flags_apply =
+        !scenario.is_igp() && !scenario.is_two_sided() && !scenario.is_rehome();
     if p.shared_prefix && !prefix_flags_apply {
         return unused("shared_prefix", "true".into());
     }
@@ -323,6 +341,8 @@ fn validate(scenario: Scenario, topo: &Topology, p: &Params) -> Result<(), GenEr
 /// - Egresses: `egresses` (default `max(2, n / 10)`) routers by a partial shuffle, sorted. For
 ///   `acquisition` / `split` at least 2: one uniform router of side A, then one of side B, then
 ///   the rest by a partial shuffle of all remaining routers, so each side has an egress.
+/// - `fm2mcrr-rehome`: the reflectors, clusters and egresses of `fm2mcrr` for the same seed, and
+///   per egress a new edge router (see [`new_edges`]).
 pub fn layout(scenario: Scenario, topo: &Topology, params: &Params) -> Result<Layout, GenError> {
     validate(scenario, topo, params)?;
     let n = topo.num_routers();
@@ -339,6 +359,7 @@ pub fn layout(scenario: Scenario, topo: &Topology, params: &Params) -> Result<La
         primary_egress: None,
         backup_egress: None,
         side_of: Vec::new(),
+        new_edges: Vec::new(),
         weights,
     };
     if scenario.is_igp() {
@@ -399,12 +420,69 @@ pub fn layout(scenario: Scenario, topo: &Topology, params: &Params) -> Result<La
         lay.egresses = all[..k].to_vec();
     }
     lay.egresses.sort_unstable();
+    if scenario.is_rehome() {
+        lay.new_edges = new_edges(&adj, &lay, params.seed);
+    }
     if params.primary_prefix {
         // `validate` has made sure that there are two egresses.
         lay.primary_egress = Some(lay.egresses[0]);
         lay.backup_egress = Some(lay.egresses[1]);
     }
     Ok(lay)
+}
+
+/// The router that takes over the eBGP session of each egress in `fm2mcrr-rehome` (design.md,
+/// section 11, "Scenarios"), in the order of `lay.egresses`.
+///
+/// For each egress `o`, in ascending id, the router other than `o` that is smallest by
+/// `(tier, other cluster, hops from o)`:
+///
+/// - tier 0: not a reflector, not an egress, not yet chosen for another egress; tier 1: not a
+///   reflector, not an egress (shared with an earlier egress); tier 2: not a reflector (another
+///   egress); tier 3: any router;
+/// - other cluster: 0 if the router is in `o`'s cluster (a circuit re-homed inside its PoP stays
+///   in its region's cluster), else 1;
+/// - hops: the BFS distance from `o`.
+///
+/// Ties are broken uniformly at random from a stream of the seed that nothing else draws from,
+/// so that the rest of the layout is that of `fm2mcrr` for the same seed. On the topologies of
+/// the evaluation the winner is always of tier 0 and in `o`'s cluster: an ordinary router,
+/// usually a neighbour of `o`, that had no eBGP session before.
+fn new_edges(adj: &Adjacency, lay: &Layout, seed: u64) -> Vec<u32> {
+    let n = adj.len();
+    let mut rng = Rng::derive(seed, STREAM_REHOME);
+    let is_egress = |v: u32| lay.egresses.binary_search(&v).is_ok();
+    let mut chosen = vec![false; n];
+    let mut out = Vec::with_capacity(lay.egresses.len());
+    for &o in &lay.egresses {
+        let dist = adj.bfs(o);
+        let tier = |v: u32| -> u8 {
+            if lay.is_reflector(v) {
+                3
+            } else if is_egress(v) {
+                2
+            } else if chosen[v as usize] {
+                1
+            } else {
+                0
+            }
+        };
+        let other = |v: u32| u8::from(lay.cluster_of[v as usize] != lay.cluster_of[o as usize]);
+        let key = |v: u32| (tier(v), other(v), dist[v as usize].unwrap_or(u32::MAX));
+        // `n >= 2` and the topology is connected, so some router other than `o` exists.
+        let best = (0..n as u32)
+            .filter(|&v| v != o)
+            .map(key)
+            .min()
+            .expect("a topology with at least two routers");
+        let ties: Vec<u32> = (0..n as u32)
+            .filter(|&v| v != o && key(v) == best)
+            .collect();
+        let v = ties[rng.below(ties.len() as u64) as usize];
+        chosen[v as usize] = true;
+        out.push(v);
+    }
+    out
 }
 
 /// The sources of the `primary_prefix` waypoint properties (design.md, section 11,
@@ -497,6 +575,12 @@ pub fn generate(scenario: Scenario, topo: &Topology, params: &Params) -> Result<
         }
         Scenario::Acquisition => b.acquisition(),
         Scenario::Split => b.split(),
+        Scenario::Fm2McrrRehome => {
+            b.base_links(1, |_| true);
+            b.fm_to_rr();
+            b.rehome();
+            b.bgp_routes_and_properties();
+        }
     }
     let mut spec = b.spec;
     spec.updates = b.updates.into_iter().flatten().collect();
@@ -621,6 +705,22 @@ impl Builder<'_> {
             }
         }
         self.push_kind(items);
+    }
+
+    /// `fm2mcrr-rehome`: for egress `o` and its new edge router `n`, `up-<n>-<o>` brings up at
+    /// `n` the eBGP session that announces `p-<o>`, and `down-<o>-<n>` shuts it down at `o`.
+    /// Both routes have the default attributes: the same neighbour, the same announcement.
+    fn rehome(&mut self) {
+        let (mut up, mut down) = (Vec::new(), Vec::new());
+        for (&o, &n) in self.lay.egresses.iter().zip(&self.lay.new_edges) {
+            let prefix = format!("p-{}", self.name(o));
+            let d = Delta::add_external(ExternalSpec::new(self.name(n), &prefix));
+            up.push(self.update("up", n, o, d));
+            let d = Delta::remove_external(self.name(o), &prefix);
+            down.push(self.update("down", o, n, d));
+        }
+        self.push_kind(up);
+        self.push_kind(down);
     }
 
     /// External routes and properties of the BGP scenarios other than `acquisition` / `split`.

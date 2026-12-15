@@ -1,4 +1,4 @@
-//! The nine scenarios of `cursor-scenarios` on small topologies: no end configuration is
+//! The scenarios of `cursor-scenarios` on small topologies: no end configuration is
 //! unsafe, `synthesize` succeeds, and the returned sequence passes a concrete check (plain
 //! Dijkstra and plain BiNode) at each of its `n + 1` prefixes. This walks the sequence only,
 //! linear in `n`; it is test code (design.md, ground rule 1).
@@ -30,7 +30,7 @@ fn variants(sc: Scenario) -> Vec<(&'static str, Params)> {
             },
         ));
     }
-    if !sc.is_igp() && !sc.is_two_sided() {
+    if !sc.is_igp() && !sc.is_two_sided() && !sc.is_rehome() {
         v.push((
             "shared_prefix",
             Params {
@@ -172,9 +172,9 @@ fn every_scenario_is_safe_and_its_sequence_checks() {
         cyclic_default.is_empty(),
         "cyclic with one flow: {cyclic_default:?}"
     );
-    // Every BGP scenario instance (7 scenarios, 4 topologies, 3 or 1 variants) succeeds, and so
+    // Every BGP scenario instance (8 scenarios, 4 topologies, 3 or 1 variants) succeeds, and so
     // does every one-flow IGP instance (2 scenarios, 4 topologies).
-    assert_eq!(checked + none, 5 * 4 * 3 + 2 * 4 + 2 * 4 * 2);
+    assert_eq!(checked + none, 5 * 4 * 3 + 3 * 4 + 2 * 4 * 2);
     // The five-flow instances keep the cyclic branch, the exact search and the exhaustive
     // comparison exercised.
     assert!(

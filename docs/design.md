@@ -36,7 +36,7 @@ Order Rules".
 | `cursor-model` | JSON spec, lowered IR with guarded facts, validation (section 4) | serde, serde_json, smallvec, rustc-hash |
 | `cursor-rules` | clause database, A-B rules, stringent rules, levels, sequence check (section 5) | nothing |
 | `cursor-core` | `sym`, `igp`, `fwd`, `bgp`, `pipeline` (sections 6 to 10) | bdd, model, rules, smallvec, rustc-hash, rayon, serde |
-| `cursor-scenarios` | PRNG, topologies, the nine scenario generators (section 11) | model, serde_json |
+| `cursor-scenarios` | PRNG, topologies, the nine scenario generators and `fm2mcrr-rehome` (section 11) | model, serde_json |
 | `cursor-cli` | `cursor gen`, `cursor synth` (section 12) | core, model, scenarios, clap, serde, serde_json, mimalloc (default feature) |
 | `cursor-testkit` | test-only references and brute force (section 13) | bdd, model, rules, core |
 
@@ -1421,21 +1421,23 @@ Builds `cursor_model::spec::Spec` values. Depends on `cursor-model` and `serde_j
 pub struct Rng { .. }                       // SplitMix64; `Rng::new(seed)`, `next_u64`, `below(n)`, `range(lo, hi)`, `shuffle`
 pub struct Topology { pub names: Vec<String>, pub edges: Vec<(u32, u32)> }   // connected, simple, a < b, sorted
 pub fn topology(spec: &str, seed: u64) -> Result<Topology, GenError>;
-pub enum Scenario { Fm2Scrr, Scrr2Fm, Fm2Mcrr, Mcrr2Fm, Fm2Msrr, DoubleIgp, HalveIgp, Acquisition, Split }
+pub enum Scenario { Fm2Scrr, Scrr2Fm, Fm2Mcrr, Mcrr2Fm, Fm2Msrr, DoubleIgp, HalveIgp, Acquisition, Split,
+                    Fm2McrrRehome }
 pub struct Params { pub seed: u64, pub weight_max: u32, pub egresses: Option<usize>, pub clusters: Option<usize>,
                     pub flows: usize, pub shared_prefix: bool, pub primary_prefix: bool,
                     pub waypoints_only: bool, pub directed_updates: bool }
 pub fn generate(scenario: Scenario, topo: &Topology, params: &Params) -> Result<Spec, GenError>;
 pub struct Layout { pub reflectors: Vec<u32>, pub cluster_of: Vec<u32>, pub egresses: Vec<u32>,
                     pub primary_egress: Option<u32>, pub backup_egress: Option<u32>,
-                    pub side_of: Vec<u8>, pub weights: Vec<u32> }
+                    pub side_of: Vec<u8>, pub new_edges: Vec<u32>, pub weights: Vec<u32> }
 pub fn layout(scenario: Scenario, topo: &Topology, params: &Params) -> Result<Layout, GenError>;
 pub fn primary_sources(lay: &Layout) -> Vec<u32>;
 ```
 
 `Scenario` has `ALL`, `name()` and `FromStr` (names as in the table below). `Params` has `Default`.
 `layout` returns the decisions `generate` builds on (reflectors, clusters, egress routers, sides,
-weights), so that tests can state what an instance looks like without parsing it back.
+new edge routers, weights), so that tests can state what an instance looks like without parsing it
+back.
 
 ### Topologies
 
@@ -1467,7 +1469,8 @@ node label if it is non-empty and unique after replacing whitespace by `_`, othe
   backups would be chosen between by IGP cost, which this option is not about (`shared_prefix`
   is).
 - Reflectors: the `clusters` routers of highest degree (lower id on ties); one for the
-  single-cluster scenarios. Default for the multi-cluster scenarios: `max(2, n / 20)`. Every other
+  single-cluster scenarios. Default for the multi-cluster scenarios (`fm2mcrr`, `mcrr2fm`,
+  `fm2msrr`, `fm2mcrr-rehome`): `max(2, n / 20)`. Every other
   router belongs to the cluster of its nearest reflector (BFS hops; lower reflector id on ties).
 - **Full mesh** (FM): a peer session between every pair of routers.
   **Cluster layout** (RR): a peer session between every pair of reflectors, and for every other
@@ -1475,8 +1478,10 @@ node label if it is non-empty and unique after replacing whitespace by `_`, othe
 - Update names: `rm-<a>-<b>` removes a session, `add-<a>-<b>` adds a peer session,
   `rr-<reflector>-<client>` creates or converts to a client session, `peer-<a>-<b>` converts a
   client session to a peer session, `w-<a>-<b>` changes a link weight (`w-<a>-<b>` and `w-<b>-<a>`
-  with `directed_updates`), `link-<a>-<b>` adds a link, `unlink-<a>-<b>` removes one. `a`, `b` are
-  router names in ascending router id unless the name says reflector first.
+  with `directed_updates`), `link-<a>-<b>` adds a link, `unlink-<a>-<b>` removes one,
+  `up-<new>-<old>` adds at `new` the external route of `p-<old>`, `down-<old>-<new>` removes it at
+  `old`. `a`, `b` are router names in ascending router id unless the name says which comes
+  first.
 - Order of updates in the file: by kind in the order the scenario lists them, inside a kind in
   ascending `(a, b)` router ids.
 
@@ -1493,6 +1498,7 @@ node label if it is non-empty and unique after replacing whitespace by `_`, othe
 | `halve-igp` | weights `2w` | `w-` for every link: weight `w` | weights `w` |
 | `acquisition` | two networks A and B: no link between them, FM inside each | `link-` for every A-B link of the topology; `rr-` making every other router a client of the reflector (converting the session for A, adding it for B); `rm-` for every remaining mesh session | one network: RR with one cluster |
 | `split` | the target of `acquisition` | `add-` for every pair inside A and inside B without a session; `peer-` for the client sessions inside A; `rm-` for the client sessions between the reflector and B; `unlink-` for every A-B link | two networks, FM inside each |
+| `fm2mcrr-rehome` | FM; each egress `o` announces `p-<o>` | as `fm2mcrr`; then for each egress `o` with new edge router `e`: `up-<e>-<o>` (`add_external` of `p-<o>` at `e`, default attributes) and `down-<o>-<e>` (`remove_external` of `p-<o>` at `o`) | RR; `p-<o>` announced at `e` only |
 
 `fm2scrr` on `n` routers therefore has `n (n - 1) / 2` updates: one per session of the full mesh.
 
@@ -1503,10 +1509,26 @@ sides get at least one egress (if `egresses` is 1, use 2).
 
 `double-igp` and `halve-igp` have no BGP at all (no sessions, no external routes).
 
+`fm2mcrr-rehome` is `fm2mcrr` for the same seed (the same weights, reflectors, clusters, egress
+routers, sessions, session updates and properties) plus one eBGP move per egress router: the
+session to the neighbouring AS that announces `p-<o>` is brought up at a new edge router `e` and
+shut down at `o`, as when an edge router is retired and its circuits are re-terminated on another
+router of the same PoP. The new edge router of each egress `o`, in ascending id, is the router
+other than `o` that is smallest by `(tier, other cluster, hops from o)`: tier 0 is a router that
+is neither a reflector nor an egress and was not chosen for an earlier egress, tier 1 one that is
+neither a reflector nor an egress, tier 2 one that is not a reflector, tier 3 any router; "other
+cluster" is 0 for a router of `o`'s cluster; ties are drawn from a seed stream of their own
+(`STREAM_REHOME`), so nothing else of the layout changes. On the evaluation topologies (`ba:n:3`,
+100 to 1,000 routers) every new edge router is of tier 0, in `o`'s cluster, and one to three hops
+from `o`. An egress that is a reflector therefore hands its session to a client: the move also
+takes eBGP off the reflector. `shared_prefix` and `primary_prefix` are rejected for this scenario
+(the egress routers they name move).
+
 ### Properties
 
 - BGP scenarios (all but the two IGP ones): `reachability` from every router to every prefix
-  `p-..`, to `shared` and to `primary` when present. For `acquisition` and `split`, only to the
+  `p-..`, to `shared` and to `primary` when present. In `fm2mcrr-rehome` this includes the moved
+  prefixes: every router must reach `p-<o>` before, during and after its move. For `acquisition` and `split`, only to the
   prefixes `p-..` of egress routers on the router's own side; with `shared_prefix` or
   `primary_prefix` these two scenarios are rejected (`GenError`).
 - `primary_prefix` adds `waypoint` properties "to `primary` via `p`" for every source that
