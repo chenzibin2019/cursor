@@ -322,7 +322,8 @@ before removals. That plan is then repaired into the closest order that satisfie
 rule, so it is safe for the egress routers as they are before the move. Finally it is combined with
 the eBGP moves, each make-before-break, one at a time. Checking an order is a linear pass over the
 derived rules. The rules are exact, so an order is unsafe iff it breaks a rule; nothing is
-simulated. 300 plans per size, seed 0:
+simulated. 300 plans per size, seed 0. Every plan, with the rule it breaks if any, is a row of
+`eval/results/rehome-plans.csv`:
 
 | Routers | Rules: sessions only / eBGP only / both | iBGP plan, then the moves | Each move after its old edge router's window | The moves, then the iBGP plan | Each move at a random point |
 |---|---|---|---|---|---|
@@ -350,32 +351,34 @@ edge's mesh sessions go late in a repaired plan, by which time most client sessi
 a property of these instances, not a guarantee. Shutting the old session
 before bringing up the new one is unsafe at every size, whatever the iBGP plan.
 
-**Time.** `scripts/rehome.sh` runs the sizes of the scaling table (`ba:<n>:3`, seed 0, best of five
-runs; engine and whole run as defined at the top of this section). The last two columns are
-`fm2mcrr` on the same seed: the same instance without the eBGP moves.
+**Time.** `eval/rehome.py` runs the sizes of the scaling table (`ba:<n>:3`, seed 0) five times each;
+every run is a row of `eval/results/rehome-runs.csv`, with its phase times, counters and peak
+memory. The table shows the best of the five per cell (engine and whole run as defined at the top
+of this section); the median is at most 13% above it. The last two columns are `fm2mcrr` on the
+same seed: the same instance without the eBGP moves.
 
 | Routers | Updates (eBGP) | Rules | Levels | Engine | Whole run | `fm2mcrr`: engine | `fm2mcrr`: rules |
 |---|---|---|---|---|---|---|---|
-| 100 | 4,960 (20) | 4,749 | 2 | 6.2 ms | 17 ms | 2.4 ms | 1,412 |
-| 142 | 10,018 (28) | 10,533 | 2 | 11 ms | 27 ms | 4.0 ms | 3,258 |
-| 200 | 19,895 (40) | 20,572 | 2 | 17 ms | 35 ms | 6.8 ms | 5,776 |
-| 320 | 50,984 (64) | 54,564 | 2 | 41 ms | 74 ms | 13 ms | 16,655 |
-| 450 | 100,884 (90) | 112,072 | 2 | 96 ms | 161 ms | 26 ms | 34,225 |
-| 640 | 204,112 (128) | 223,854 | 2 | 188 ms | 310 ms | 62 ms | 66,112 |
-| 775 | 299,376 (154) | 329,801 | 2 | 283 ms | 479 ms | 86 ms | 98,700 |
-| 1,000 | 498,475 (200) | 556,583 | 2 | 526 ms | 919 ms | 174 ms | 155,907 |
+| 100 | 4,960 (20) | 4,749 | 2 | 4.2 ms | 11 ms | 1.8 ms | 1,412 |
+| 142 | 10,018 (28) | 10,533 | 2 | 8.4 ms | 19 ms | 3.4 ms | 3,258 |
+| 200 | 19,895 (40) | 20,572 | 2 | 15 ms | 31 ms | 5.1 ms | 5,776 |
+| 320 | 50,984 (64) | 54,564 | 2 | 37 ms | 72 ms | 10 ms | 16,655 |
+| 450 | 100,884 (90) | 112,072 | 2 | 80 ms | 145 ms | 17 ms | 34,225 |
+| 640 | 204,112 (128) | 223,854 | 2 | 162 ms | 300 ms | 36 ms | 66,112 |
+| 775 | 299,376 (154) | 329,801 | 2 | 239 ms | 441 ms | 57 ms | 98,700 |
+| 1,000 | 498,475 (200) | 556,583 | 2 | 455 ms | 810 ms | 96 ms | 155,907 |
 
 Every run returns an order in two levels. Level 0 brings up every client session and every new eBGP
 session; level 1 removes every mesh session and shuts every old eBGP session. That is make before
 break. With reachability as the only property it is the deepest structure possible: reachability is
 monotone in sessions and routes in this model, so a rule always puts an addition before a removal.
 The orders are still far from arbitrary, as the plans above show. The eBGP moves add 0.04% to the
-updates but triple the work. At 1,000 routers the violations have 918,057 cubes against 271,387 in
-`fm2mcrr`: each of the 100,000 property instances now has a prefix with two announcers, the old
-and the new edge, and its violation is the conjunction of "no route from either". The phases of
-that run: reading and building the model 0.40 s, symbolic execution and covers
-0.29 s, normalizing the rules 0.19 s, levels and the final check 0.05 s (phase times of one `--stats`
-run). As a check outside the tool, the order of the 100-router instance was walked concretely (table
+updates, but the engine takes 2.3 times as long as for `fm2mcrr` at 100 routers and 4.7 times at
+1,000. At 1,000 routers the violations have 918,057 cubes against 271,387 in `fm2mcrr`: each of
+the 100,000 property instances now has a prefix with two announcers, the old and the new edge, and
+its violation is the conjunction of "no route from either". The phases of the fastest of the five
+runs: reading and building the model 0.33 s, symbolic execution and covers 0.19 s, normalizing the
+rules 0.24 s, levels and the final check 0.05 s. Peak memory is 377 MB, with or without the moves. As a check outside the tool, the order of the 100-router instance was walked concretely (table
 in [Tests](#tests)): no violation among 4,961,000 property checks.
 
 ### Small topologies, all nine scenarios
@@ -1200,15 +1203,27 @@ One input by hand, with the fallback's counters and the paper's formula for an e
 ./target/release/cursor synth igp.json --stats --summary --smt2 igp.smt2
 ```
 
-The table of `fm2mcrr-rehome` (best of five runs per cell; `REPS=1 scripts/rehome.sh 450` runs one
-row once), and the plans checked against its rules for one size:
+The tables of `fm2mcrr-rehome`. The first command writes the raw data,
+`eval/results/rehome-runs.csv` (every timed run) and `eval/results/rehome-plans.csv` (every plan
+checked against the rules), in about ten minutes; the second prints the README's tables from them:
+
+```bash
+python3 eval/rehome.py
+```
+
+```bash
+python3 eval/rehome.py table
+```
+
+The time table without Python (best of five runs per cell; `REPS=1 scripts/rehome.sh 450` runs one
+row once), and the plans checked against the rules for one size:
 
 ```bash
 scripts/rehome.sh
 ```
 
 ```bash
-cargo run -p cursor-testkit --release --example rehome_plans -- ba:450:3
+cargo run -p cursor-testkit --release --example rehome_plans -- ba:450:3 --csv plans.csv
 ```
 
 The tables of the Clos refresh (engine time, best of `REPS` runs, 3 by default; the whole-run
@@ -1280,7 +1295,8 @@ ci.sh                formatting, lints and the test suite
 docs/plan.md         the plan
 docs/design.md       implementation notes: interfaces, algorithms, why each pruning rule is exact
 eval/                the evaluation harness (eval.py: corpus, fallback, scaling and SMT baseline runs;
-                     report.py and plot.py: tables and figures; fetch-zoo.sh: the Topology Zoo)
+                     report.py and plot.py: tables and figures; fetch-zoo.sh: the Topology Zoo;
+                     rehome.py: the raw data of fm2mcrr-rehome as CSV, in eval/results/)
 examples/            small instances
 scripts/scale.sh     the scaling table
 scripts/sweep.sh     every scenario on a list of topologies, one table

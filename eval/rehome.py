@@ -13,9 +13,20 @@ time, whole run and peak memory mean the same as in the other experiments.
          one per fixed plan: safe or not, and the rule broken.
          -> eval/results/rehome-plans.csv
 
-Both by default. The machine and the commit go to eval/results/env-rehome.json. A rerun
-replaces the files; $EVAL_RESULTS redirects them, as for eval.py. Run on an otherwise idle
-machine: the runs come first, and the plans after them.
+  table  Prints the README's tables of fm2mcrr-rehome from the two files (best of the runs per
+         cell; the phases and cubes of the largest size). Runs nothing.
+
+runs and plans by default. The machine and the commit go to eval/results/env-rehome.json. A
+rerun replaces the files; $EVAL_RESULTS redirects them, as for eval.py. Run on an otherwise
+idle machine: the runs come first, and the plans after them.
+
+Columns of rehome-runs.csv: the instance's counts from `cursor gen` (routers, links, iBGP
+sessions, updates, of which eBGP: the up-/down- updates, property entries, reflectors, egress
+routers); exit code and outcome of `cursor synth`; rules and levels; engine_s, the engine call
+(time_synthesize); wall_s, the whole process; peak_rss_kb, its peak resident set size; then the
+phase times in seconds (time_*: read, parse and lower before the engine, write after it; the
+engine's own phases between them, time_synth = normalize + levels + check) and the counters of
+`--stats`. Columns of rehome-plans.csv: see crates/cursor-testkit/examples/rehome_plans.rs.
 """
 
 import argparse
@@ -107,9 +118,81 @@ def run_plans(args, path):
             harness.log(f"plans: ba:{n}:3: {len(lines) - 1} rows")
 
 
+def best(rows, key):
+    return min(float(r[key]) for r in rows)
+
+
+def ms(seconds):
+    x = seconds * 1000
+    return f"{x:.1f} ms" if x < 10 else f"{x:.0f} ms" if x < 1000 else f"{seconds:.2f} s"
+
+
+def table():
+    """The README's tables of fm2mcrr-rehome, from the CSV files as they are."""
+    with open(harness.RESULTS / "rehome-runs.csv", newline="") as f:
+        runs = list(csv.DictReader(f))
+    by = {}
+    for r in runs:
+        by.setdefault((r["scenario"], int(r["routers"])), []).append(r)
+    sizes = sorted({n for _, n in by})
+    print("| Routers | Updates (eBGP) | Rules | Levels | Engine | Whole run | `fm2mcrr`: engine "
+          "| `fm2mcrr`: rules |")
+    print("|---|---|---|---|---|---|---|---|")
+    for n in sizes:
+        a, b = by[("fm2mcrr-rehome", n)], by[("fm2mcrr", n)]
+        if any(r["exit_code"] != "0" for r in a + b):
+            sys.exit(f"rehome.py: a run at {n} routers did not exit with 0")
+        print(f"| {n:,} | {int(a[0]['updates']):,} ({int(a[0]['ebgp_updates']):,}) "
+              f"| {int(a[0]['rules']):,} | {a[0]['levels']} | {ms(best(a, 'engine_s'))} "
+              f"| {ms(best(a, 'wall_s'))} | {ms(best(b, 'engine_s'))} | {int(b[0]['rules']):,} |")
+    n = sizes[-1]
+    a, b = by[("fm2mcrr-rehome", n)], by[("fm2mcrr", n)]
+    fast = min(a, key=lambda r: float(r["engine_s"]))
+
+    def t(*keys):
+        return sum(float(fast[k]) for k in keys)
+
+    model = t("time_read", "time_parse", "time_lower")
+    symbolic = t("time_slice", "time_rmg", "time_run", "time_cover", "time_rerun", "time_merge")
+    print(f"\nAt {n:,} routers, the run with the smallest engine time: reading and building the "
+          f"model {model:.2f} s, symbolic execution and covers {symbolic:.2f} s, normalizing the "
+          f"rules {t('time_normalize'):.2f} s, levels and the final check "
+          f"{t('time_levels', 'time_check'):.2f} s. Cubes {int(a[0]['cubes']):,} against "
+          f"{int(b[0]['cubes']):,} in fm2mcrr; engine "
+          f"{best(a, 'engine_s') / best(b, 'engine_s'):.1f} times that of fm2mcrr (best of each).")
+
+    with open(harness.RESULTS / "rehome-plans.csv", newline="") as f:
+        plans = list(csv.DictReader(f))
+    combos = ["ibgp-then-moves", "move-after-old-edge-window", "moves-then-ibgp",
+              "move-at-random-point"]
+    print("\n| Routers | Rules: sessions only / eBGP only / both | iBGP plan, then the moves "
+          "| Each move after its old edge router's window | The moves, then the iBGP plan "
+          "| Each move at a random point |")
+    print("|---|---|---|---|---|---|")
+    fixed = {}
+    for n in sorted({int(p["routers"]) for p in plans}):
+        rows = [p for p in plans if int(p["routers"]) == n]
+        r0 = rows[0]
+        s, e, both = (int(r0[k]) for k in ("rules_sessions_only", "rules_ebgp_only",
+                                             "rules_both"))
+        cells = []
+        for c in combos:
+            cs = [p for p in rows if p["combination"] == c]
+            cells.append(f"{sum(p['safe'] == '1' for p in cs)} of {len(cs)} safe")
+        print(f"| {n:,} | {s:,} / {e:,} / {both:,} ({round(100 * both / (s + e + both))}% both) "
+              f"| {' | '.join(cells)} |")
+        for p in rows:
+            if p["plan"] == "fixed":
+                fixed.setdefault(p["combination"], []).append(p["safe"] == "1")
+    print("\nFixed plans, safe at how many of the sizes:")
+    for c, ok in fixed.items():
+        print(f"  {c}: {sum(ok)} of {len(ok)}")
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
-    ap.add_argument("experiment", nargs="?", choices=["all", "runs", "plans"], default="all")
+    ap.add_argument("experiment", nargs="?", choices=["all", "runs", "plans", "table"],
+                    default="all")
     ap.add_argument("--sizes", type=int, nargs="+", default=SIZES,
                     help="router counts (default: those of the scaling table)")
     ap.add_argument("--reps", type=int, default=5, help="timed runs per instance (5)")
@@ -117,6 +200,8 @@ def main():
     ap.add_argument("--plans", type=int, default=300, help="random plans per size (300)")
     ap.add_argument("--no-build", action="store_true", help="use the binaries as they are")
     args = ap.parse_args()
+    if args.experiment == "table":
+        return table()
     if not args.no_build:
         build()
     for b in (harness.CURSOR, PLANS):

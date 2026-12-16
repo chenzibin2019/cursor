@@ -28,7 +28,18 @@
 //!
 //! `--csv FILE` also writes the raw data: one row per plan and combination (and one per fixed
 //! plan), with whether it is safe and, if not, the rule it breaks (the first in clause order).
-//! The counts of the instance are repeated on every row.
+//! The counts of the instance are repeated on every row. Columns:
+//!
+//! - `topology` … `fm2mcrr_rules`: the instance (updates of each scenario, of which eBGP; rules
+//!   of `fm2mcrr-rehome` by the kinds of update they mention; rules of `fm2mcrr`);
+//! - `plan`: the index of the random plan, or `fixed`; `combination`: the fixed plan's name, or
+//!   how the moves are combined with the iBGP plan (`ibgp-then-moves`, `moves-then-ibgp`,
+//!   `move-after-old-edge-window`, `move-at-random-point`);
+//! - `ibgp_plan_safe_for_fm2mcrr_as_drawn`: 1 if the drawn window plan was already safe for
+//!   `fm2mcrr` before the repair (empty for fixed plans);
+//! - `safe`: 1 if the plan breaks no rule of `fm2mcrr-rehome`, else 0 and the rule broken: one of
+//!   `broken_one_of` must come before the last of `broken_before_last_of` (update ids, separated
+//!   by spaces), for `broken_property`.
 //!
 //! This is test code: it checks orders against the rules and does not link into the tool.
 
