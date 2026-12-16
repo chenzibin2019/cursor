@@ -249,6 +249,9 @@ pub struct AbTuning {
     pub reduce_inc: u64,
     /// Solver: compact the clause arena after every removal that deleted something.
     pub compact_always: bool,
+    /// Learn search: rank the updates first by the unsatisfied learnt rules they satisfy; off
+    /// counts a learnt rule in the ranking like any other.
+    pub learnt_first: bool,
 }
 
 impl Default for AbTuning {
@@ -266,6 +269,7 @@ impl Default for AbTuning {
             reduce_first: params.reduce_first,
             reduce_inc: params.reduce_inc,
             compact_always: params.compact_always,
+            learnt_first: true,
         }
     }
 }
@@ -874,7 +878,9 @@ impl<'a> Engine<'a> {
     /// learnt rule, so the loop, restarted with it, never reaches that state again; there are
     /// finitely many states. A knot with an empty `B` waits for nothing applied: its first
     /// update in any order breaks its rule, so there is no order, and the rules behind it
-    /// (premises of learnt rules unwound) are the proof.
+    /// (premises of learnt rules unwound) are the proof. With `learnt_first` the next passes rank
+    /// the updates first by the unsatisfied learnt rules they satisfy, so that a knot's updates
+    /// come early; among thousands of original rules, one more would hardly change the ranking.
     fn learn(&mut self, k: usize, cl: &Local, clauses: &[u32]) -> Learnt {
         let mc = cl.nsplit.len();
         // The component's rules, then the learnt ones. Learnt rule `mc + i` follows from the
@@ -887,8 +893,13 @@ impl<'a> Engine<'a> {
         let mut mark = vec![u32::MAX; k];
         let mut index = vec![u32::MAX; k];
         let mut dead_ends = 0u64;
+        let learnt_from = if self.tuning.learnt_first {
+            mc
+        } else {
+            usize::MAX
+        };
         loop {
-            let stuck = match greedy_pass(k, &cstart, &nsplit, &local) {
+            let stuck = match greedy_pass(k, &cstart, &nsplit, &local, learnt_from) {
                 Pass::Order(order) => {
                     if dead_ends == 0 {
                         self.stats.initial_order_valid += 1;
@@ -1196,7 +1207,7 @@ impl Local<'_> {
 /// [`greedy_pass`]). Returns the order and whether it is valid (the greedy never got stuck);
 /// when stuck, the updates left follow the stuck prefix in ascending id.
 fn greedy(k: usize, var_start: &[u32], nsplit: &[u32], local: &[u32]) -> (Vec<u32>, bool) {
-    match greedy_pass(k, var_start, nsplit, local) {
+    match greedy_pass(k, var_start, nsplit, local, usize::MAX) {
         Pass::Order(order) => (order, true),
         Pass::Stuck(s) => {
             let mut order = s.prefix;
@@ -1230,8 +1241,15 @@ enum Pass {
 /// Clause `j` has its `N` in `local[var_start[j]..nsplit[j]]` and its `P` in
 /// `local[nsplit[j]..var_start[j + 1]]` (local update ids below `k`). With `A` the applied set,
 /// applying `u` is unsafe iff some clause has `u` as its last unapplied `P` update and no `N`
-/// update applied; any other update may come next, and the ranking below picks one.
-fn greedy_pass(k: usize, var_start: &[u32], nsplit: &[u32], local: &[u32]) -> Pass {
+/// update applied; any other update may come next, and the ranking below picks one. Clauses
+/// from `learnt_from` on are learnt rules, which the ranking puts first (`usize::MAX`: none).
+fn greedy_pass(
+    k: usize,
+    var_start: &[u32],
+    nsplit: &[u32],
+    local: &[u32],
+    learnt_from: usize,
+) -> Pass {
     let mc = nsplit.len();
     // Occurrences of each update in `N` and in `P` (CSR).
     let mut nstart = vec![0u32; k + 1];
@@ -1268,8 +1286,15 @@ fn greedy_pass(k: usize, var_start: &[u32], nsplit: &[u32], local: &[u32]) -> Pa
     let mut applied = vec![false; k];
     let mut sat = vec![false; mc];
     let mut punapplied: Vec<u32> = (0..mc).map(|j| pos(j).len() as u32).collect();
-    // Unsatisfied clauses that hold `u` in `N` (applying `u` satisfies them) and in `P`.
+    // Unsatisfied clauses that hold `u` in `N` (applying `u` satisfies them) and in `P`, and
+    // unsatisfied learnt rules that hold `u` in `N`.
     let mut unsat_n: Vec<u32> = (0..k).map(|u| nstart[u + 1] - nstart[u]).collect();
+    let mut unsat_ln = vec![0u32; k];
+    for j in learnt_from.min(mc)..mc {
+        for &u in neg(j) {
+            unsat_ln[u as usize] += 1;
+        }
+    }
     let mut unsat_p: Vec<u32> = (0..k).map(|u| pstart[u + 1] - pstart[u]).collect();
     // Unsatisfied clauses in which `u` is the last unapplied `P` update.
     let mut blocking = vec![0u32; k];
@@ -1279,16 +1304,22 @@ fn greedy_pass(k: usize, var_start: &[u32], nsplit: &[u32], local: &[u32]) -> Pa
         }
     }
     // Updates that are in no unsatisfied `P` are always safe and never hurt: they go first,
-    // smallest id first. The others are ranked by the clauses they satisfy, then by the
-    // unsatisfied clauses they are in `P` of, then by id. Entries are lazy: re-pushed on
-    // change, checked on pop.
+    // smallest id first. The others are ranked by the learnt rules they satisfy (a learnt rule
+    // asks for one of its knot early, and among many original rules one more would hardly move
+    // the ranking), then by the clauses they satisfy, then by the unsatisfied clauses they are
+    // in `P` of, then by id. Entries are lazy: re-pushed on change, checked on pop.
     let mut free: BinaryHeap<Reverse<u32>> = BinaryHeap::new();
-    let mut cand: BinaryHeap<(u32, Reverse<u32>, Reverse<u32>)> = BinaryHeap::new();
+    let mut cand: BinaryHeap<(u32, u32, Reverse<u32>, Reverse<u32>)> = BinaryHeap::new();
     for u in 0..k {
         if unsat_p[u] == 0 {
             free.push(Reverse(u as u32));
         } else if blocking[u] == 0 {
-            cand.push((unsat_n[u], Reverse(unsat_p[u]), Reverse(u as u32)));
+            cand.push((
+                unsat_ln[u],
+                unsat_n[u],
+                Reverse(unsat_p[u]),
+                Reverse(u as u32),
+            ));
         }
     }
     let mut order = Vec::with_capacity(k);
@@ -1301,11 +1332,12 @@ fn greedy_pass(k: usize, var_start: &[u32], nsplit: &[u32], local: &[u32]) -> Pa
             }
         }
         if pick.is_none() {
-            while let Some((g, Reverse(p), Reverse(u))) = cand.pop() {
+            while let Some((l, g, Reverse(p), Reverse(u))) = cand.pop() {
                 let ui = u as usize;
                 if !applied[ui]
                     && blocking[ui] == 0
                     && unsat_p[ui] > 0
+                    && l == unsat_ln[ui]
                     && g == unsat_n[ui]
                     && p == unsat_p[ui]
                 {
@@ -1340,8 +1372,10 @@ fn greedy_pass(k: usize, var_start: &[u32], nsplit: &[u32], local: &[u32]) -> Pa
                 continue;
             }
             sat[j] = true;
+            let learnt = u32::from(j >= learnt_from);
             for &w in neg(j) {
                 unsat_n[w as usize] -= 1;
+                unsat_ln[w as usize] -= learnt;
             }
             for &w in pos(j) {
                 let wi = w as usize;
@@ -1358,7 +1392,7 @@ fn greedy_pass(k: usize, var_start: &[u32], nsplit: &[u32], local: &[u32]) -> Pa
                 if unsat_p[wi] == 0 {
                     free.push(Reverse(w));
                 } else if blocking[wi] == 0 {
-                    cand.push((unsat_n[wi], Reverse(unsat_p[wi]), Reverse(w)));
+                    cand.push((unsat_ln[wi], unsat_n[wi], Reverse(unsat_p[wi]), Reverse(w)));
                 }
             }
         }

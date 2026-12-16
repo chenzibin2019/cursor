@@ -125,43 +125,41 @@ struct Case {
 /// The inputs, generated and analysed once for all tests of this file.
 fn cases() -> &'static [Case] {
     static CASES: OnceLock<Vec<Case>> = OnceLock::new();
-    CASES.get_or_init(|| {
-        INPUTS
-            .iter()
-            .map(|input| {
-                let name = format!(
-                    "{} {} flows {} seed {}",
-                    input.scenario, input.topo, input.flows, input.seed
-                );
-                let params = Params {
-                    seed: input.seed,
-                    flows: input.flows,
-                    primary_prefix: input.primary,
-                    waypoints_only: input.primary,
-                    ..Params::default()
-                };
-                let topo = topology(input.topo, input.seed).unwrap();
-                let sc: Scenario = input.scenario.parse().unwrap();
-                let net = Network::from_spec(&generate(sc, &topo, &params).unwrap()).unwrap();
-                let an = analyze_for_synthesis(&net, &Options::default())
-                    .unwrap_or_else(|e| panic!("{name}: {}", e.describe(&net)));
-                assert!(an.unsafe_instances.is_empty(), "{name}: unsafe at a corner");
-                let mut db = an.clauses;
-                db.normalize();
-                assert_eq!(db.len(), input.rules, "{name}: rule count");
-                assert!(
-                    synthesize_levels(&db, net.num_updates()).is_err(),
-                    "{name}: the stringent rules are acyclic"
-                );
-                Case {
-                    name,
-                    net,
-                    db,
-                    input,
-                }
-            })
-            .collect()
-    })
+    CASES.get_or_init(|| INPUTS.iter().map(build).collect())
+}
+
+/// Generates and analyses one input; its stringent rules must be cyclic.
+fn build(input: &'static Input) -> Case {
+    let name = format!(
+        "{} {} flows {} seed {}",
+        input.scenario, input.topo, input.flows, input.seed
+    );
+    let params = Params {
+        seed: input.seed,
+        flows: input.flows,
+        primary_prefix: input.primary,
+        waypoints_only: input.primary,
+        ..Params::default()
+    };
+    let topo = topology(input.topo, input.seed).unwrap();
+    let sc: Scenario = input.scenario.parse().unwrap();
+    let net = Network::from_spec(&generate(sc, &topo, &params).unwrap()).unwrap();
+    let an = analyze_for_synthesis(&net, &Options::default())
+        .unwrap_or_else(|e| panic!("{name}: {}", e.describe(&net)));
+    assert!(an.unsafe_instances.is_empty(), "{name}: unsafe at a corner");
+    let mut db = an.clauses;
+    db.normalize();
+    assert_eq!(db.len(), input.rules, "{name}: rule count");
+    assert!(
+        synthesize_levels(&db, net.num_updates()).is_err(),
+        "{name}: the stringent rules are acyclic"
+    );
+    Case {
+        name,
+        net,
+        db,
+        input,
+    }
 }
 
 fn opts() -> AbOptions {
@@ -673,18 +671,28 @@ fn learn_search_settings() {
         decompose: false,
         ..AbTuning::default()
     };
+    let plain = AbTuning {
+        learnt_first: false,
+        ..AbTuning::default()
+    };
     let settings = [
+        ("default", learn(), AbTuning::default()),
         ("decompose off", learn(), whole),
         ("one dead end", capped, AbTuning::default()),
+        ("learnt first off", learn(), plain),
     ];
     let mut handoffs = 0;
+    let mut dead_ends = [0u64; 4];
     for case in cases() {
         let n = case.net.num_updates();
         let want = case.input.path != X;
-        for (label, o, tuning) in &settings {
+        for (i, (label, o, tuning)) in settings.iter().enumerate() {
             let r = synthesize_ab_tuned(&case.db, n, o, tuning);
             let s = stats_of(&r);
-            handoffs += s.handoffs;
+            if i == 2 {
+                handoffs += s.handoffs;
+            }
+            dead_ends[i] += s.dead_ends;
             eprintln!(
                 "{} ({label}): {} dead ends, {} learnt rules, {} hand-overs, {} conflicts",
                 case.name, s.dead_ends, s.learnt_rules, s.handoffs, s.conflicts
@@ -711,6 +719,40 @@ fn learn_search_settings() {
         }
     }
     assert!(handoffs > 0, "no hand-over with one dead end allowed");
+    for ((label, ..), d) in settings.iter().zip(dead_ends) {
+        eprintln!("{label}: {d} dead ends in all");
+    }
+}
+
+/// A corpus input on which the ranking of learnt rules matters: with learnt rules first, the
+/// learn search needs fewer dead ends than when it counts them like any other rule; both find
+/// an order.
+#[test]
+fn learnt_first_ranking() {
+    static INPUT: Input = igp("halve-igp", "ba:50:2", 50, 10, 3_160, S);
+    let case = build(&INPUT);
+    let n = case.net.num_updates();
+    let mut dead_ends = Vec::new();
+    for learnt_first in [true, false] {
+        let tuning = AbTuning {
+            learnt_first,
+            ..AbTuning::default()
+        };
+        let o = synthesize_ab_tuned(&case.db, n, &learn(), &tuning)
+            .unwrap_or_else(|e| panic!("{} (learnt first {learnt_first}): {e}", case.name));
+        assert_eq!(check_sequence(&case.db, &sequence(&o.levels), n), Ok(()));
+        let s = o.stats;
+        assert_eq!((s.handoffs, s.solver_components), (0, 0));
+        assert!(s.dead_ends > 0);
+        eprintln!(
+            "{} (learnt first {learnt_first}): {} dead ends, {} graphs",
+            case.name,
+            s.dead_ends,
+            s.graphs()
+        );
+        dead_ends.push(s.dead_ends);
+    }
+    assert!(dead_ends[0] < dead_ends[1], "dead ends {dead_ends:?}");
 }
 
 /// The counters of the pipeline equal those of `synthesize_ab`, under the pipeline's names; the
