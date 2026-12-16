@@ -455,12 +455,18 @@ compared with the quadratic definition on 3,000 random databases, 40 cubes each.
 ### Exact synthesis on the A-B rules
 
 When the stringent graph has a cycle, an order may still satisfy every A-B rule. Deciding that is
-NP-complete in general, so the fallback is an exact search: a decomposition and a greedy order
-settle what they can, and a lazy SMT solver (a CDCL SAT core with acyclicity of the chosen edges
-as the theory) gets only the rules that neither settles.
+NP-complete in general (two rules, "one of `{b, c}` before the last of `{a}`" and "one of `{a}`
+before the last of `{b, c}`", say that `a` lies between `b` and `c`: Betweenness, which is
+NP-complete), so the fallback is an exact search: a decomposition and a greedy order settle what
+they can, and either a lazy SMT solver (a CDCL SAT core with acyclicity of the chosen edges as the
+theory) gets only the rules that neither settles, or the greedy order goes on from its dead ends
+and learns a new A-B rule at each (the learn search, `AbSearch::Learn`, below).
 
 ```rust
-pub struct AbOptions { pub max_conflicts: u64 }          // 0: no limit
+pub struct AbOptions { pub max_conflicts: u64,           // 0: no limit
+                       pub search: AbSearch,             // default Solver
+                       pub max_dead_ends: u64 }          // learn search, per component; 0: no limit
+pub enum AbSearch { Solver, Learn }
 pub struct AbStats {                                     // all deterministic counters
     pub rounds: u32, pub components: u32, pub component_updates: u64, pub component_clauses: u64,
     pub largest_updates: u64, pub largest_clauses: u64, pub initial_order_valid: u32,
@@ -468,7 +474,12 @@ pub struct AbStats {                                     // all deterministic co
     pub restarts: u64, pub learnt_clauses: u64, pub deleted_clauses: u64,
     pub rule_updates: u64, pub rules: u64, pub solver_components: u32, pub solver_rounds: u64,
     pub solver_rules: u64, pub solver_updates: u64,
+    pub settled_rules: u64, pub candidates: u64,                  // both searches
+    pub learn_components: u32, pub dead_ends: u64, pub learnt_rules: u64,
+    pub learnt_a_updates: u64, pub learnt_b_updates: u64, pub proof_rules: u64,
+    pub handoffs: u32,                                            // the learn search
 }
+impl AbStats { pub fn graphs(&self) -> u64; }            // 1 + (settled_rules > 0) + candidates
 pub struct AbOrder { pub levels: Levels, pub stats: AbStats }
 pub enum AbError {
     Malformed { clause: usize },
@@ -502,6 +513,17 @@ and `component_clauses` (what the decomposition leaves, which goes to the greedy
 `initial_order_valid` (components the greedy order settles); `solver_components`,
 `solver_rounds`, `solver_rules` and `solver_updates` (components on which the solver ran, its
 runs, the rules it was given, each counted once per component, and their distinct updates).
+
+Both searches also count the **dependency graphs on all updates** that they explore before the
+order, or before the proof that there is none. `graphs()` is the stringent graph (the one that was
+found cyclic), plus the decomposed graph when the decomposition settled a rule (`settled_rules`:
+its updates lie in different components, or peeling placed one of them first or last; without
+such a rule the decomposed graph is the stringent one), plus `candidates`: the candidate orders of
+all updates tried after the decomposition. The first irreducible component starts the first
+candidate (the other components' first orders belong to the same candidate); then each dead end
+of the learn search that is not the proof, and each solver round that returns an order, adds
+one. An input settled by the decomposition explores 2 graphs; one settled by the first greedy
+order 2 or 3.
 
 **Decomposition.** The strongly connected components of the stringent graph (`N -> hub -> P`,
 Tarjan's algorithm with an explicit stack; component ids in completion order, so descending id
@@ -577,6 +599,88 @@ inputs with cyclic stringent rules) the solver was given at most 316 rules of on
 3,386 of the 582,538 rules that lie in cyclic components in total. With `lazy` off the solver
 gets every rule of the component at once.
 
+**The learn search.** With `AbSearch::Learn` a component whose greedy order is stuck is searched
+without the solver, by the greedy order itself: it is Kahn's algorithm on the A-B rules. With
+stringent rules an update waits for all of its predecessors and Kahn's loop fails on a cycle;
+with A-B rules an update `u` is *blocked* only while some unsatisfied rule has `u` as its last
+unapplied `P` update and none of its `N` applied, and then `u` waits for any one of that rule's
+`N` updates. At a dead end every update left is blocked:
+
+1. For each update `u` left, one blocking rule `c_u` is picked: the fewest `P` updates, then the
+   fewest `N` updates, then the lowest index (small `P` sides make the learnt rule small). All of
+   `N(c_u)` is unapplied, all of `P(c_u)` but `u` is applied.
+2. The **waiting graph** on the updates left has an edge `u -> a` for each `a` in `N(c_u)`. Every
+   node has an edge (`N` is not empty) and none points to itself (`N` and `P` are disjoint), so
+   the graph has a sink strongly connected component of two or more updates: a **knot** `K`, whose
+   updates wait only for each other. (Deadlock detection draws the same line: requests that need
+   all of their resources deadlock on a cycle, requests that need any one of them on a knot.)
+   Tarjan's algorithm finds the sink components.
+3. From every knot `K` the rule "one of `K` before the last of `B`" is learnt, with `B` the union
+   of `P(c_u)` minus `u` over `u` in `K` (all applied). Every safe order satisfies it: let `u` be
+   the first update of `K` in the order; `c_u` holds, so some `a` in `N(c_u)` comes before the
+   last update of `P(c_u)`; `a` lies in `K` and so after `u`, hence the last update of `P(c_u)`
+   is after `u`, is not `u`, and lies in `B`. The argument uses only the rules `c_u`, which are
+   recorded as the learnt rule's premises.
+4. If some knot has an empty `B`, its updates wait for nothing that is applied: the first of them
+   in any order breaks its rule, so no order exists. The proof is the knot's blockers, each learnt
+   rule replaced by its premises down to original rules (`proof_rules` counts them); it is shrunk
+   like the solver's subset below.
+5. Otherwise the learnt rules join the component's rules and the loop starts again from the empty
+   state. The dead end is a bad state of each learnt rule (all of `B` applied, none of `K`), so
+   the loop never returns to it, and the earlier rules allowed it, so every dead end is new;
+   there are finitely many states, so the loop ends, with an order (checked against every rule,
+   as always) or with a proof. A plain stringent cycle is the special case in which every blocker
+   has a single `P` update: the first knot has an empty `B`.
+
+The ranking puts the learnt rules first (`AbTuning::learnt_first`, on by default): among the
+updates that may come next, those that satisfy the most unsatisfied learnt rules go first, and the
+greedy key decides among the rest. A learnt rule asks for one update of its knot before the last
+of `B`; counted like any other rule, one rule more among thousands hardly moves the ranking, and
+the loop meets almost the same knot again. The two rankings differ only after a first dead end;
+on the 263 corpus inputs that need one (`cursor-testkit/examples/learn_ranking.rs`), the
+learnt-first ranking needs 3,356 dead ends and 2 hand-overs on the 63 that have an order (93 s),
+against 5,625 and 3 when a learnt rule counts like any other (197 s): fewer dead ends on 28 of
+them (from 1,000 and a hand-over to 62 on one, from 443 to 39 on another), as many on 28 and more
+on 7 (from 81 to 612 on one, and from 359 to a hand-over on another). On the 200 without an order
+they need about as many (4,131 against 4,056): a proof has to rule out every order, and the
+ranking only changes which order is tried first. A restart from the empty state keeps the search
+simple; backjumping instead (keeping the order up to the first update of the knot's `B` and
+redoing only the rest) gave no gain on the inputs tried and is not implemented.
+
+The search is exact on its own, and exponential in the worst case, as any exact method must be.
+After `max_dead_ends` dead ends in one component (`cursor synth`: 1,000) it hands the component to
+the solver, with the last candidate order (its stuck prefix, then the updates left) as the first
+candidate of the lazy rules (`handoffs`); learnt rules follow from the original ones and are not
+handed over. A proof found at the last dead end allowed is still a proof. Every learnt fact is
+itself an A-B rule over update names, so a proof reads as rules, unlike a learnt clause over edge
+variables. The CDCL solver does the same kind of work in graph terms:
+
+| CDCL | In graph terms |
+|---|---|
+| decision | choose an edge `a -> b` (or `a -> hub`, `hub -> b`) for a rule |
+| unit propagation | a rule with one edge left forces that edge |
+| theory conflict | the chosen edges form a cycle |
+| learnt clause | these edges cannot all be chosen together |
+| backjump | undo the choices that led there |
+
+Both searches run the decomposition and the first greedy order identically, so an input that
+these settle gets the same order and counters under either. Counters of the learn search:
+`learn_components` (components it settled after at least one dead end), `dead_ends`,
+`learnt_rules`, `learnt_a_updates` and `learnt_b_updates` (the sizes of their `N` and `P` sides,
+summed), `proof_rules` and `handoffs`. `shrink` runs with the search it was given.
+
+Measured on the 2,834 corpus inputs with cyclic stringent rules (`eval/eval.py learn`, both
+searches on each input; the tables are in the README, "The fallback on the A-B rules"): the
+verdicts agree on every input. The decomposition settles 1,920 (2 graphs) and the first greedy
+order 651 (2 or 3 graphs), identically under both searches. Of the 63 inputs that reach the solver
+under the solver search, the learn search settles 61 by learning (median 4 graphs, at most 615) and
+hands 2 to the solver after 1,000 dead ends; the 200 proofs take a median of 4 graphs and at most
+685. The solver search stays the default: the learn search hands two inputs over (after 27 s and
+40 s, against 0.11 s and 0.20 s) and takes more than 1 s on six inputs, while the solver search
+never takes more than 0.30 s. Each dead end runs Kahn's loop again over every rule of the
+component (26 to 39 ms a pass with 41,660 to 71,951 rules), while a solver round checks every rule
+once and resolves its conflicts on the rules handed to it (at most 432 on these inputs).
+
 **Levels.** A valid order fixes levels by `levels_from_order`: with `pos` from the order, each
 rule keeps these edges of its stringent rule:
 
@@ -591,7 +695,8 @@ keeps all of them and the levels are those of `synthesize_levels`. An order that
 permutation gives the error of `check_sequence`.
 
 **Unsatisfiable subset.** When a component has no order, the error names a subset of its rules
-that has no order on its own: the rules the solver was given. It is shrunk by chunked deletion: drop a chunk, solve the rest with
+that has no order on its own: the rules the solver was given, or the rules behind the learn
+search's proof. It is shrunk by chunked deletion: drop a chunk, solve the rest with
 decomposition and solver, keep the deletion if the rest is still unsatisfiable (and continue from
 the unsatisfiable component that solve reports, which can be smaller), and halve the chunk size
 down to one. A completed pass with chunk size one leaves a minimal set (`minimal: true`): each
@@ -613,7 +718,13 @@ Tests use fixed hand-written cases and rule sets of generated networks only:
   removal of an edge, propagation refuses the edge that closes a cycle);
 - `tests/ab.rs`: `levels_from_order` on fixed cases (the three cases of the rule, every
   permutation of a small cyclic rule set, an order that respects every stringent rule), input
-  errors, and a golden SMT-LIB file;
+  errors under both searches, the learn search on hand-traced rule sets with their exact
+  counters and graph counts (two rules that wait for each other: a proof at the first dead end,
+  2 graphs; a rule set whose only valid order needs one learnt rule: 3 graphs; three rules that
+  need three dead ends and two learnt rules before the proof: 4 graphs; the hand-over after one
+  dead end on both; three rules whose valid orders never put an update of the first rule's `N`
+  before all of its `P`, so that a search restricted to that form would find none), and a golden
+  SMT-LIB file;
 - `cursor-testkit/tests/fallback.rs`: 24 inputs from the scenario generators with the parameters
   of `cursor gen` (`double-igp` and `halve-igp` on `abilene` and `ba:50:2` with 20 and 50 flows,
   and `fm2msrr --primary-prefix --waypoints-only` on `ba:100:3`), analysed as `cursor synth` does;
@@ -632,10 +743,23 @@ Tests use fixed hand-written cases and rule sets of generated networks only:
   same verdicts, and over these runs 485 conflicts, 192 restarts and 249 removed learnt clauses
   (both asserted positive, so that the test fails if these paths stop being reached). With
   `CURSOR_Z3` set to an SMT solver binary, its verdicts on the output of `write_smt2` agree on
-  every input. The same file checks the pipeline's use of the search (section 10).
+  every input. Under the learn search every input gets the same verdict, its orders pass the
+  same checks (walk and exhaustive comparison included) and its conflicting rules have no order;
+  the decomposition does the same work, inputs settled by the decomposition or the first greedy
+  order get the same levels and counters, the inputs on which the solver runs need dead ends
+  (and learnt rules) instead, those without an order end with a knot that waits for nothing
+  applied (one of them after a learnt rule, so that premises are unwound), no input is handed
+  to the solver, and the graph count is the stringent graph, the decomposed one and one
+  candidate per pass. With the decomposition off (whole rule sets, up to 40,403 rules), with
+  one dead end allowed (the hand-over, asserted reached) and with `learnt_first` off the
+  verdicts are the same. On one more corpus input (`halve-igp` on `ba:50:2`, 50 flows, seed 10,
+  3,160 rules) both rankings find an order without a hand-over, the learnt-first one with fewer
+  dead ends (10 against 25). The same file checks the pipeline's use of the search under both
+  searches (section 10).
 
 `cursor synth --summary --stats --smt2 FILE` (section 12) prints the funnel counters and the
-conflicting rules with the property instances they come from, and writes the rules as SMT-LIB.
+conflicting rules with the property instances they come from, and writes the rules as SMT-LIB;
+`--fallback-search learn` selects the learn search.
 
 ## 6. `cursor-core::sym`
 
@@ -1375,6 +1499,8 @@ pub struct Options { pub threads: usize /* 0 = all cores */, pub ecmp: bool,
                      pub egress_waypoints: bool /* default false; section 9, "Egress reading" */,
                      pub fallback: bool /* default true; only synthesize reads it */,
                      pub max_conflicts: u64 /* default 1,000,000; 0 = no limit */,
+                     pub fallback_search: AbSearch /* default Solver; section 5 */,
+                     pub max_dead_ends: u64 /* default 1,000; learn search; 0 = no limit */,
                      pub igp_order: igp::VarOrder /* default Boundary; IGP runs with targets, section 7 */,
                      pub igp_refine: bool /* default true; runs of IGP tasks, section 7 */,
                      pub cover_order: CoverOrder /* default Weight; every cover, section 8 */,
@@ -1403,6 +1529,7 @@ pub fn synthesize(net: &Network, opts: &Options) -> Result<Output, Error>;
 pub fn synthesize_with(net: &Network, opts: &Options,
                        on_rules: &mut dyn FnMut(&ClauseDb)) -> Result<Output, Error>;
 pub struct FallbackStats { /* the counters of AbStats under the CLI's names, and the time */ }
+pub struct LearnStats { /* the learn search's counters */ }
 ```
 
 1. **Slice** from the model alone. Group property instances into tasks:
@@ -1420,7 +1547,8 @@ pub struct FallbackStats { /* the counters of AbStats under the CLI's names, and
 3. **Merge** into one `ClauseDb` in instance order; `synthesize` then runs `normalize`.
 4. **Order** in two steps, as in the paper. First `synthesize_levels` on the stringent rules.
    If they are cyclic and `fallback` is on, `synthesize_ab` on the same rules with
-   `max_conflicts` (section 5). Either step's levels go through `sequence` and
+   `max_conflicts`, `fallback_search` and `max_dead_ends` (section 5); only then is
+   `fallback_search` read. Either step's levels go through `sequence` and
    `check_sequence` (a failing check is a bug and panics). When the second step proves that
    no order exists the result is `NoSafeOrder` with the rules of the reported subset and their
    instances, in the subset's order; when the budget runs out it is `SearchBudget`. With
@@ -1451,11 +1579,15 @@ fallback ran and found the order: `FallbackStats` has `rule_updates`, `passes` (
 `components`, `component_updates`, `component_rules`, `largest_updates`, `largest_rules`,
 `greedy_components` (`initial_order_valid`), `solver_components`, `solver_rounds`,
 `solver_rules`, `solver_updates`, the solver's `decisions`, `propagations`, `conflicts`,
-`theory_conflicts`, `restarts`, `learnt_clauses`, `deleted_clauses`, and `time` (shrinking a
-conflicting subset included). It is serialized only when present, so the stats of every other run
-keep their keys. `NoSafeOrder` and `SearchBudget` carry the same counters. Nothing in `Output`,
-`Analysis` or `Error` other than `stats` and the `time` of `FallbackStats` may depend on timing
-or on the number of threads.
+`theory_conflicts`, `restarts`, `learnt_clauses`, `deleted_clauses`, the dependency graphs
+explored before the order or the proof (`graphs`, `decomposed`: 1 when the decomposition settled
+a rule, `candidates`; section 5), `learn` (a `LearnStats` with `learn_components`, `dead_ends`,
+`learnt_rules`, `learnt_a_updates`, `learnt_b_updates`, `proof_rules` and `handoffs`, only under
+the learn search and serialized only then), and `time` (shrinking a conflicting subset included).
+It is serialized only when present, so the stats of every other run keep their keys.
+`NoSafeOrder` and `SearchBudget` carry the same counters. Nothing in `Output`, `Analysis` or
+`Error` other than `stats` and the `time` of `FallbackStats` may depend on timing or on the number
+of threads.
 
 ### The node budget
 
@@ -1777,7 +1909,8 @@ cursor gen <scenario> --topology <spec> [--seed N] [--weight-max W] [--egresses 
                       [--directed-updates] [--pretty] [-o FILE]
 cursor synth <FILE | -> [--threads N] [--no-ecmp] [--max-cubes N] [--max-nodes N]
                         [--no-skip-covered] [--egress-waypoints]
-                        [--no-fallback] [--max-conflicts N] [--igp-order first-use|boundary]
+                        [--no-fallback] [--max-conflicts N] [--fallback-search solver|learn]
+                        [--max-dead-ends N] [--igp-order first-use|boundary]
                         [--no-igp-refine] [--cover-order same|weight] [--no-small-covers]
                         [--smt2 FILE]
                         [--stats] [--rules] [--summary] [-o FILE]
@@ -1806,7 +1939,11 @@ and the fallback (section 10) found the order, `levels` are the layers of that o
              "solver_rules": 0, "solver_rounds": 0, "conflicts": 0}
 ```
 
-These are deterministic counters only. When the fallback did not run the key is absent.
+These are deterministic counters only. When the fallback did not run the key is absent. With
+`--fallback-search learn` the key ends with one more object, `"learn": {"graphs": 3,
+"decomposed": 1, "candidates": 1, "learn_components": 0, "dead_ends": 0, "learnt_rules": 0,
+"learnt_a_updates": 0, "learnt_b_updates": 0, "proof_rules": 0, "handoffs": 0}`: the dependency
+graphs explored before the order and the learn search's counters (section 5).
 `rule_list` only with `--rules` (the normalized A-B
 rules: one of `one_of` must be applied before the last of `before_last_of`), `stats` only with
 `--stats` (the engine's counters and phase times, `stats.fallback` with all of `FallbackStats`
@@ -1815,15 +1952,25 @@ seconds). Everything except `stats` is byte-identical for any `--threads`.
 
 `--summary` adds one tab-separated line on stderr with fifteen fields: `summary`, routers,
 updates, rules, levels, exit code, synthesis time; then what the fallback did (`-`: it did not
-run; `decomposition`, `greedy` or `solver`: it found the order, and this step settled it;
-`none`: no safe order; `budget`), its `rule_updates`, `component_updates`, `component_rules`,
-`solver_updates`, `solver_rules`, `conflicts` and its time in seconds (these seven are `-` when
-the eighth is). The rules are filled whenever they were derived, also when ordering then
+run; `decomposition`, `greedy`, `learn` or `solver`: it found the order, and this step settled
+it, `learn` when the learn search needed a dead end and no hand-over; `none`: no safe order;
+`budget`), its `rule_updates`, `component_updates`, `component_rules`, `solver_updates`,
+`solver_rules`, `conflicts` and its time in seconds (these seven are `-` when the eighth is).
+With `--fallback-search` given explicitly, a second line with twelve fields follows: `search`,
+the search (`solver` or `learn`), `graphs`, `decomposed`, `candidates`, solver rounds, then the
+learn search's dead ends, learnt rules, updates in their `one_of` and `before_last_of` sides,
+proof rules and hand-overs (`-` when the fallback did not run; the last six are `-` under the
+solver search). The rules are filled whenever they were derived, also when ordering then
 fails. `scripts/sweep.sh` and `scripts/scale.sh` read the first seven fields into their tables.
 
 `--no-fallback` stops after the level-based synthesis (`Options::fallback` off).
 `--max-conflicts` is the conflict budget of the fallback (`Options::max_conflicts`, default
-1,000,000; 0 means no limit). `--smt2 FILE` writes the normalized rules as an SMT-LIB 2 script
+1,000,000; 0 means no limit). `--fallback-search` selects how the fallback goes on when the
+greedy order of a cyclic component is stuck (`Options::fallback_search`): `solver`, the default,
+or `learn` (section 5, "The learn search"); `--max-dead-ends` is the learn search's budget per
+component before the solver takes over (`Options::max_dead_ends`, default 1,000; 0 means no
+limit). Either way the stringent rules are tried first, and output without the flag is
+unchanged. `--smt2 FILE` writes the normalized rules as an SMT-LIB 2 script
 (`write_smt2`, section 5, update names in the comments) through the hook of `synthesize_with`:
 whenever the rules were derived, whatever the ordering then gives, and not when an end
 configuration is unsafe. An I/O error on it is a failure with exit code 1.

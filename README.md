@@ -616,6 +616,128 @@ to the solver, at most 316 for one input; the solver needed 1,179 conflicts in t
 in total on the plain formulas and at most 11.3 s on one, and agrees with the fallback on every
 one of the 363 inputs.
 
+#### One dependency graph after another: the learn search (`--fallback-search learn`)
+
+The stringent graph keeps every edge of a rule: from each update of `N` to each update of `P`. The
+rule itself needs only one of them: some update of `N` before the last update of `P`, that is, one
+edge `a -> b` (`a` in `N`, `b` in `P`) that the order respects. A graph that keeps one such edge per
+rule and has no cycle therefore gives a safe order (any of its topological orders), and every safe
+order respects such a graph. With `--fallback-search learn` the fallback searches for one without a
+solver, the way the level-based synthesis orders the stringent graph, with Kahn's algorithm, and
+learns from every candidate that fails which edges to try next:
+
+1. **Kahn's loop on the A-B rules.** Updates are applied one at a time. An update is *blocked*
+   while it is the last unapplied update of the `P` side of a rule none of whose `N` updates is
+   applied: applying it would break that rule. Any other update may come next, and the ranking of
+   the greedy order (step 3 above) picks one. With stringent rules an update waits for all of its
+   predecessors, and the loop gets stuck on a cycle; with A-B rules a blocked update waits for any
+   one update of the blocking rule's `N`.
+2. **A dead end and its knot.** When every update left is blocked, each gets one blocking rule
+   (the one with the fewest `P` updates). In the graph of "`u` waits for `a`" (an edge to each `a`
+   in the blocking rule's `N`) every update left waits for another, so some strongly connected
+   component waits for nothing outside itself: a *knot*. Deadlock detection draws the same line:
+   requests that need all of their resources deadlock on a cycle, requests that need any one of
+   them on a knot.
+3. **A new A-B rule.** From a knot `K` the search learns the rule "one of `K` before the last of
+   `B`", where `B` collects the other `P` updates of the knot's blocking rules, all of them
+   already applied. Every safe order satisfies it (the first update of `K` in a safe order comes
+   before an update of `B`; docs/design.md, section 5), and the dead end violates it, so the loop
+   never gets there again. In graph terms the learnt rule is the next set of edges to try: one
+   edge from the knot into `B`.
+4. **Again, learnt rules first.** The loop starts again from the empty state with the learnt rules
+   added, and its ranking puts first the updates that satisfy the most learnt rules: one rule
+   more among thousands of original ones would hardly change the order otherwise.
+5. **The proof.** If a knot's `B` is empty, its updates wait for nothing that is applied: whichever
+   of them comes first in an order breaks its rule, so no safe order exists. The rules behind the
+   knot (learnt rules replaced by the rules they were learnt from) are the explanation, shrunk to
+   a minimal set as before.
+
+Each dead end is a state that the earlier rules allowed and the new one forbids, and there are
+finitely many states, so the loop ends, with an order (checked against every rule, as always) or
+with a proof: the search is exact on its own. Every fact it learns is itself an A-B rule over update
+names. Deciding whether a safe order exists is NP-complete ("`a` lies between `b` and `c`" is two
+A-B rules, which encode Betweenness), so every exact search is exponential in the worst case;
+after 1,000 dead ends in one component (`--max-dead-ends`) the component goes to the solver of
+step 4 (a hand-over). The default search, `--fallback-search solver`, is the solver of steps 4 and
+5; its CDCL search does the same work in other terms (a decision chooses an edge, a conflict is a
+cycle among the chosen edges, a learnt clause says that some edges cannot all be chosen), but what
+it learns is a clause over edge variables, not a rule.
+
+**Graphs explored before the order.** The dependency graphs on all updates that the fallback
+builds, in sequence, are: the stringent graph (cyclic on every input here); the decomposed graph,
+when step 2 settled any rule (rules satisfied by the order of the components keep only their edges
+between components); then one candidate order per pass of the loop: the first, and one more after
+every dead end that is not the proof. An input settled by the decomposition explores 2 graphs, one
+settled by the first greedy order 2 or 3. Under the solver search each solver round that returns
+an order is a candidate in place of a dead end. `--stats` writes the counts to `stats.fallback`
+(`graphs`, `decomposed`, `candidates`) under either search, and `--summary` adds a line with them
+when `--fallback-search` is given.
+
+**Measured.** `python3 eval/eval.py learn` runs every input of the corpus whose stringent rules are
+cyclic under both searches: 2,834 of its 29,282 inputs, all generated by `cursor gen` (`double-igp`
+and `halve-igp` with 1 to 50 waypoint flows on Abilene, power-law and Topology Zoo topologies, and
+`fm2msrr --primary-prefix --waypoints-only`). The two searches agree on every verdict, and each
+verdict is the corpus run's. The dependency graphs explored before the order, or before the proof
+that there is none, the stringent graph included, by what settled the input under the learn
+search:
+
+| Outcome | Inputs | 2 graphs | 3 | 4 | 5 to 10 | 11 to 100 | Over 100 | Median | Max | Solver search: median | Max |
+|---|---|---|---|---|---|---|---|---|---|---|---|
+| Order by the decomposition | 1,920 | 1,920 | 0 | 0 | 0 | 0 | 0 | 2 | 2 | 2 | 2 |
+| Order by the first greedy order | 651 | 63 | 588 | 0 | 0 | 0 | 0 | 3 | 3 | 3 | 3 |
+| Order after learning | 61 | 0 | 2 | 31 | 16 | 10 | 2 | 4 | 615 | 9 | 43 |
+| Order after a hand-over | 2 | 0 | 0 | 0 | 0 | 0 | 2 | 1,034 | 1,046 | 48 | 63 |
+| No safe order | 200 | 21 | 75 | 21 | 38 | 38 | 7 | 4 | 685 | 5 | 15 |
+| All | 2,834 | 2,004 | 665 | 52 | 54 | 48 | 11 | 2 | 1,046 | 2 | 63 |
+
+The 2,571 inputs that the decomposition or the first greedy order settles get the same order from
+both searches: the search for another graph starts at the first dead end. Of the 63 inputs that
+reach the solver under the default search, the learn search settles 61 by learning, 31 of them
+after one dead end (3 or 4 graphs); the most graphs among them are 615 (`double-igp` on `ba:50:2`, 50
+flows, seed 14) and 355 (`double-igp` on Geant2012, 20 flows, seed 0). The other two run into the
+budget of 1,000 dead ends and are handed to the solver: `double-igp` on `ba:50:2` (50 flows, seed
+13) and `halve-igp` on Ntelos (20 flows, seed 0). The 200 proofs that no order exists take a median
+of 4 graphs and at most 685 (`double-igp` on `ba:50:2`, 50 flows, seed 15). The work and time of
+the inputs that need a dead end:
+
+| Outcome | Inputs | Dead ends: median | Max | Solver search, conflicts: median | Max | Fallback: median | Max | Solver search: median | Max |
+|---|---|---|---|---|---|---|---|---|---|
+| Order after learning | 61 | 1 | 612 | 0 | 248 | 1.5 ms | 13.3 s | 1.5 ms | 135 ms |
+| Order after a hand-over | 2 | 1,000 | 1,000 | 197.5 | 200 | 33.5 s | 39.7 s | 154 ms | 199 ms |
+| No safe order | 200 | 2 | 683 | 2 | 350 | 0.12 ms | 773 ms | 0.30 ms | 78 ms |
+
+Fallback times are `cursor synth`'s own measurement (`--summary`), one run each. The learn
+search's order differs from the solver search's on 58 inputs; each was walked concretely, every
+configuration along it with every property checked, and none passes through an unsafe state (five
+of them walked backwards, as a control, do). Both searches shrink their proofs to minimal sets of
+conflicting rules, of a median of 6 rules each; the learn search's set is smaller on 22 inputs,
+the same size on 117 and larger on 61 (at most 51 rules, against 27): deletion keeps a minimal
+subset of the rules it starts from, the rules behind the last knot or the rules handed to the
+solver.
+
+The ranking of step 4 matters where many dead ends are needed. On the 263 inputs on which the two
+rankings can differ (those that need a dead end), counting a learnt rule like any other rule needs
+5,625 dead ends and 3 hand-overs on the 63 inputs with an order (197 s in all), and learnt rules
+first 3,356 and 2 (93 s; `halve-igp` on Ntelos is handed over under both); learnt rules first
+needs fewer dead ends on 28 of them, as many on 28 and more on 7. On the 200 inputs without an order the two need about as many (4,056 and 4,131
+dead ends, 3.6 s and 3.4 s): a proof has to rule out every order, and the ranking only changes
+which order is tried first.
+
+**The default stays the solver.** The plan was to make the learn search the default if it agreed
+on every verdict, never handed over and stayed within about 1 s per input. It agrees on every
+verdict, but it hands two inputs over, after 39.7 s and 27.3 s, which the solver search settles in
+0.20 s and 0.11 s, and it takes more than 1 s on six inputs (13.3 s on the slowest it settles by
+learning, `double-igp` on Geant2012, where the solver search takes 0.11 s), while the solver search
+never takes more than 0.30 s. Over all 2,834 inputs the fallback takes 98.6 s with the learn search
+(31.6 s without the two hand-overs) and 7.8 s with the solver search. Where few dead ends suffice
+the learn search is as fast or faster (faster on 166 of the 263 inputs that need a dead end, all
+of them under 40 ms with either search). The difference lies in what a failure costs: each dead
+end runs Kahn's loop again over every rule of the component (26 to 39 ms a pass on the slowest
+inputs, with 41,660 to 71,951 rules in the component), while the solver search checks a candidate
+against every rule once per round (at most 60 rounds here) and resolves its conflicts on the rules
+handed to it (at most 432). `--fallback-search learn` stays available: what it learns are A-B
+rules over update names, and its count of graphs is the measure of this section.
+
 ### A data-center change: hardware refresh of a Clos fabric (`clos-refresh`)
 
 Not one of the paper's scenarios; added to this repository as a realistic data-center change.
@@ -1059,7 +1181,12 @@ same script on every push to `main` and on every pull request (`.github/workflow
    order or no order, is compared with the exhaustive search over all 2^14 configurations; a
    reported set of conflicting rules is confirmed by a search over all orders of the updates it
    involves; each step switched off in turn gives the same verdicts. With `CURSOR_Z3` set to an SMT
-   solver binary, its verdict on the exported formula is compared on every input. Tests on
+   solver binary, its verdict on the exported formula is compared on every input. The learn search
+   passes the same checks with the same verdicts, with its counters asserted (dead ends where the
+   solver would run, proofs from a knot that waits for nothing, no hand-over, the count of graphs),
+   and so do its settings (decomposition off, one dead end allowed, learnt rules ranked like any
+   other); on one more corpus input the learnt-first ranking needs fewer dead ends. The learn
+   search is also checked on hand-traced rule sets with their exact counters. Tests on
    hand-written and random networks run with the fallback off.
 9. **The IGP speed-ups, on generated scenarios**: each of them changes how a result is computed
    and must not change the result. With the update set refined, every violation is the same
@@ -1200,6 +1327,44 @@ One input by hand, with the fallback's counters and the paper's formula for an e
 ./target/release/cursor synth igp.json --stats --summary --smt2 igp.smt2
 ```
 
+The learn search's tables, from every corpus input with cyclic stringent rules. The corpus results
+(`eval/results/corpus.jsonl.gz`) name the inputs, and `eval/fetch-zoo.sh` fetches the Topology Zoo
+files that many of them use. The run takes about 35 minutes and writes `eval/results/learn.jsonl`;
+`eval/report.py` writes the tables to `eval/tables`:
+
+```bash
+eval/fetch-zoo.sh
+```
+
+```bash
+python3 eval/eval.py learn
+```
+
+```bash
+python3 eval/report.py
+```
+
+The two rankings of the learn search on the 263 inputs that need a dead end (about 9 minutes):
+
+```bash
+python3 -c 'import gzip, json; [print(r["scenario"], r["topology"], r["flows"], r["seed"]) for r in map(json.loads, gzip.open("eval/results/corpus.jsonl.gz", "rt")) if r["outcome"] in ("solver", "none")]' > ranking-inputs.txt
+```
+
+```bash
+cargo run -p cursor-testkit --release --example learn_ranking -- ranking-inputs.txt
+```
+
+One input by hand under the learn search; the `search` line of `--summary` gives the graphs
+explored, the dead ends and the learnt rules:
+
+```bash
+./target/release/cursor gen double-igp --topology ba:50:2 --flows 50 --seed 12 -o learn.json
+```
+
+```bash
+./target/release/cursor synth learn.json --fallback-search learn --summary --stats -o learn.out.json
+```
+
 The table of `fm2mcrr-rehome` (best of five runs per cell; `REPS=1 scripts/rehome.sh 450` runs one
 row once), and the plans checked against its rules for one size:
 
@@ -1273,13 +1438,13 @@ crates/
   cursor-scenarios/  topologies, the nine scenario generators, fm2mcrr-rehome and the Clos refresh
                      (clos.rs)
   cursor-cli/        the `cursor` binary: gen, synth
-  cursor-testkit/    test-only: paper-literal references, brute force, stress, walk and
-                     rehome_plans examples
+  cursor-testkit/    test-only: paper-literal references, brute force, stress, walk,
+                     rehome_plans and learn_ranking examples
 .github/workflows/   CI: runs ci.sh
 ci.sh                formatting, lints and the test suite
 docs/plan.md         the plan
 docs/design.md       implementation notes: interfaces, algorithms, why each pruning rule is exact
-eval/                the evaluation harness (eval.py: corpus, fallback, scaling and SMT baseline runs;
+eval/                the evaluation harness (eval.py: corpus, fallback, learn search, scaling, SMT;
                      report.py and plot.py: tables and figures; fetch-zoo.sh: the Topology Zoo)
 examples/            small instances
 scripts/scale.sh     the scaling table
