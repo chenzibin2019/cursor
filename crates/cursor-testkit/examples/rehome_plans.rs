@@ -2,7 +2,7 @@
 //!
 //! ```text
 //! cargo run -p cursor-testkit --release --example rehome_plans -- <topology> \
-//!     [--seed S] [--plans K] [--threads N]
+//!     [--seed S] [--plans K] [--threads N] [--csv FILE]
 //! ```
 //!
 //! Generates `fm2mcrr` and `fm2mcrr-rehome` for the same topology and seed (the same layout,
@@ -26,10 +26,16 @@
 //!   random point of the iBGP plan (moves scheduled independently of the iBGP work). The counts
 //!   say how many of the `K` combined plans are safe for `fm2mcrr-rehome`.
 //!
+//! `--csv FILE` also writes the raw data: one row per plan and combination (and one per fixed
+//! plan), with whether it is safe and, if not, the rule it breaks (the first in clause order).
+//! The counts of the instance are repeated on every row.
+//!
 //! This is test code: it checks orders against the rules and does not link into the tool.
 
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
+use std::fmt;
+use std::io::Write;
 use std::process::ExitCode;
 
 use cursor_core::{synthesize, Options};
@@ -38,7 +44,7 @@ use cursor_rules::{check_sequence, CheckError, ClauseDb};
 use cursor_scenarios::{generate, topology, Params, Rng, Scenario};
 
 fn usage() -> ExitCode {
-    eprintln!("usage: rehome_plans <topology> [--seed S] [--plans K] [--threads N]");
+    eprintln!("usage: rehome_plans <topology> [--seed S] [--plans K] [--threads N] [--csv FILE]");
     ExitCode::from(2)
 }
 
@@ -111,29 +117,58 @@ fn repair(order: &[UpdateId], db: &ClauseDb, num_updates: usize) -> Option<Vec<U
     (seen == nodes).then_some(out)
 }
 
-/// The rule broken by `seq`, as text, or `None` if `seq` is safe.
-fn broken(net: &Network, db: &ClauseDb, seq: &[UpdateId]) -> Option<String> {
+/// A rule that an order breaks: one of `one_of` must come before the last of `before_last_of`.
+struct Broken {
+    one_of: Vec<String>,
+    before_last_of: Vec<String>,
+    property: String,
+}
+
+impl fmt::Display for Broken {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "one of {:?} before the last of {:?} ({})",
+            self.one_of, self.before_last_of, self.property
+        )
+    }
+}
+
+/// The rule broken by `seq` (the first in clause order), or `None` if `seq` is safe.
+fn broken(net: &Network, db: &ClauseDb, seq: &[UpdateId]) -> Option<Broken> {
     match check_sequence(db, seq, net.num_updates()) {
         Ok(()) => None,
         Err(CheckError::Violated { clause }) => {
             let lits = db.clause(clause);
-            let names = |neg: bool| -> Vec<&str> {
+            let names = |neg: bool| -> Vec<String> {
                 lits.iter()
                     .filter(|l| l.is_negative() == neg)
-                    .map(|l| net.update_name(l.update()))
+                    .map(|l| net.update_name(l.update()).to_string())
                     .collect()
             };
             let prop = &net.properties[db.provenance(clause) as usize];
-            Some(format!(
-                "one of {:?} before the last of {:?} ({})",
-                names(true),
-                names(false),
-                net.describe_property(prop)
-            ))
+            Some(Broken {
+                one_of: names(true),
+                before_last_of: names(false),
+                property: net.describe_property(prop),
+            })
         }
         Err(e) => panic!("check_sequence: {e}"),
     }
 }
+
+/// A CSV field, quoted when it holds a comma, a quote or a line break.
+fn field(s: &str) -> String {
+    if s.contains([',', '"', '\n', '\r']) {
+        format!("\"{}\"", s.replace('"', "\"\""))
+    } else {
+        s.to_string()
+    }
+}
+
+const CSV_HEADER: &str = "topology,seed,routers,updates,ebgp_updates,rules,rules_sessions_only,\
+rules_ebgp_only,rules_both,fm2mcrr_updates,fm2mcrr_rules,plan,combination,\
+ibgp_plan_safe_for_fm2mcrr_as_drawn,safe,broken_one_of,broken_before_last_of,broken_property";
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -141,9 +176,18 @@ fn main() -> ExitCode {
         return usage();
     };
     let (mut seed, mut plans, mut threads) = (0u64, 300usize, 0usize);
+    let mut csv_path: Option<String> = None;
     let mut i = 1;
     while i < args.len() {
-        let Some(v) = args.get(i + 1).and_then(|v| v.parse::<u64>().ok()) else {
+        let Some(value) = args.get(i + 1) else {
+            return usage();
+        };
+        if args[i] == "--csv" {
+            csv_path = Some(value.clone());
+            i += 2;
+            continue;
+        }
+        let Ok(v) = value.parse::<u64>() else {
             return usage();
         };
         match args[i].as_str() {
@@ -154,6 +198,16 @@ fn main() -> ExitCode {
         }
         i += 2;
     }
+    let mut csv = match &csv_path {
+        None => None,
+        Some(path) => match std::fs::File::create(path) {
+            Ok(f) => Some(std::io::BufWriter::new(f)),
+            Err(e) => {
+                eprintln!("cannot write {path}: {e}");
+                return ExitCode::from(1);
+            }
+        },
+    };
     let Ok(topo) = topology(topo_spec, seed) else {
         eprintln!("unknown topology {topo_spec}");
         return ExitCode::from(2);
@@ -216,24 +270,65 @@ fn main() -> ExitCode {
     let mbb: Vec<UpdateId> = moves.iter().flat_map(|&(u, d, _)| [u, d]).collect();
     let bbm: Vec<UpdateId> = moves.iter().flat_map(|&(u, d, _)| [d, u]).collect();
 
-    let report = |label: &str, seq: &[UpdateId]| match broken(&re, &out_re.clauses, seq) {
-        None => println!("  safe    {label}"),
-        Some(rule) => println!("  UNSAFE  {label}\n          breaks: {rule}"),
+    // One CSV row: the instance's counts, then the plan, the combination and the verdict.
+    let prefix = format!(
+        "{},{seed},{},{n},{},{},{sessions},{ebgp},{mixed},{k},{}",
+        field(topo_spec),
+        re.num_routers(),
+        n - k,
+        out_re.clauses.len(),
+        out_mc.clauses.len()
+    );
+    if let Some(w) = csv.as_mut() {
+        writeln!(w, "{CSV_HEADER}").expect("write csv");
+    }
+    let mut row = |plan: &str, combination: &str, drawn: &str, verdict: &Option<Broken>| {
+        let Some(w) = csv.as_mut() else {
+            return;
+        };
+        let rule = match verdict {
+            None => ",,".to_string(),
+            Some(b) => format!(
+                "{},{},{}",
+                field(&b.one_of.join(" ")),
+                field(&b.before_last_of.join(" ")),
+                field(&b.property)
+            ),
+        };
+        let safe = u8::from(verdict.is_none());
+        writeln!(w, "{prefix},{plan},{combination},{drawn},{safe},{rule}").expect("write csv");
     };
     println!("fixed plans:");
-    report(
-        "eBGP moves break-before-make, then the fm2mcrr order of cursor",
-        &[bbm.clone(), out_mc.sequence.clone()].concat(),
-    );
-    report(
-        "the fm2mcrr order of cursor, then the eBGP moves make-before-break",
-        &[out_mc.sequence.clone(), mbb.clone()].concat(),
-    );
-    report(
-        "the eBGP moves make-before-break, then the fm2mcrr order of cursor",
-        &[mbb.clone(), out_mc.sequence.clone()].concat(),
-    );
-    report("the order of cursor for fm2mcrr-rehome", &out_re.sequence);
+    let fixed: [(&str, &str, Vec<UpdateId>); 4] = [
+        (
+            "bbm-moves-then-cursor-fm2mcrr",
+            "eBGP moves break-before-make, then the fm2mcrr order of cursor",
+            [bbm.clone(), out_mc.sequence.clone()].concat(),
+        ),
+        (
+            "cursor-fm2mcrr-then-mbb-moves",
+            "the fm2mcrr order of cursor, then the eBGP moves make-before-break",
+            [out_mc.sequence.clone(), mbb.clone()].concat(),
+        ),
+        (
+            "mbb-moves-then-cursor-fm2mcrr",
+            "the eBGP moves make-before-break, then the fm2mcrr order of cursor",
+            [mbb.clone(), out_mc.sequence.clone()].concat(),
+        ),
+        (
+            "cursor-fm2mcrr-rehome",
+            "the order of cursor for fm2mcrr-rehome",
+            out_re.sequence.clone(),
+        ),
+    ];
+    for (name, label, seq) in &fixed {
+        let verdict = broken(&re, &out_re.clauses, seq);
+        match &verdict {
+            None => println!("  safe    {label}"),
+            Some(rule) => println!("  UNSAFE  {label}\n          breaks: {rule}"),
+        }
+        row("fixed", name, "", &verdict);
+    }
 
     // Random maintenance-window plans.
     let routers: Vec<&str> = re.routers.iter().map(String::as_str).collect();
@@ -254,7 +349,7 @@ fn main() -> ExitCode {
     let mut rng = Rng::new(seed ^ 0x005e_ed0f_9a1a);
     let (mut after, mut before, mut windows, mut anywhere, mut repaired_safe) = (0, 0, 0, 0, 0);
     let mut example: Option<String> = None;
-    for _ in 0..plans {
+    for plan in 0..plans {
         let mut order: Vec<usize> = (0..routers.len()).collect();
         rng.shuffle(&mut order);
         let rank = rank_of(&order);
@@ -266,17 +361,24 @@ fn main() -> ExitCode {
         });
         let ibgp = repair(&naive, &out_mc.clauses, k).expect("fm2mcrr rules are acyclic");
         assert!(check_sequence(&out_mc.clauses, &ibgp, k).is_ok());
-        repaired_safe += usize::from(check_sequence(&out_mc.clauses, &naive, k).is_ok());
+        let drawn_safe = check_sequence(&out_mc.clauses, &naive, k).is_ok();
+        repaired_safe += usize::from(drawn_safe);
+        let drawn = u8::from(drawn_safe).to_string();
+        let plan = plan.to_string();
 
         let a = [ibgp.clone(), mbb.clone()].concat();
-        after += usize::from(broken(&re, &out_re.clauses, &a).is_none());
+        let verdict = broken(&re, &out_re.clauses, &a);
+        after += usize::from(verdict.is_none());
+        row(&plan, "ibgp-then-moves", &drawn, &verdict);
         let b = [mbb.clone(), ibgp.clone()].concat();
-        match broken(&re, &out_re.clauses, &b) {
+        let verdict = broken(&re, &out_re.clauses, &b);
+        match &verdict {
             None => before += 1,
             Some(rule) => {
-                example.get_or_insert(rule);
+                example.get_or_insert(rule.to_string());
             }
         }
+        row(&plan, "moves-then-ibgp", &drawn, &verdict);
         // Each move right after the last session update that touches its old edge router.
         let mut last = vec![None; routers.len()];
         for (i, &u) in ibgp.iter().enumerate() {
@@ -302,7 +404,9 @@ fn main() -> ExitCode {
                 next += 1;
             }
         }
-        windows += usize::from(broken(&re, &out_re.clauses, &c).is_none());
+        let verdict = broken(&re, &out_re.clauses, &c);
+        windows += usize::from(verdict.is_none());
+        row(&plan, "move-after-old-edge-window", &drawn, &verdict);
         // Each move at a random point: `at[j]` session updates come before move `j`.
         let mut at: Vec<(usize, usize)> = (0..moves.len())
             .map(|j| (rng.below(k as u64 + 1) as usize, j))
@@ -318,7 +422,12 @@ fn main() -> ExitCode {
             }
             d.extend(u);
         }
-        anywhere += usize::from(broken(&re, &out_re.clauses, &d).is_none());
+        let verdict = broken(&re, &out_re.clauses, &d);
+        anywhere += usize::from(verdict.is_none());
+        row(&plan, "move-at-random-point", &drawn, &verdict);
+    }
+    if let Some(w) = csv.as_mut() {
+        w.flush().expect("write csv");
     }
     println!(
         "{plans} random maintenance-window plans for the sessions: {repaired_safe} safe for \
