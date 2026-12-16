@@ -540,9 +540,18 @@ def write_env(experiment, z3=None):
         "commit": cmd("git", "rev-parse", "HEAD"),
         "dirty": bool(cmd("git", "status", "--porcelain", "--untracked-files=no")),
         "z3": z3_version(z3) if z3 else None,
+        # Records the results file already held: a resumed run (after a restart, possibly on
+        # another machine) wrote only the records after these.
+        "records_before": len(load(experiment)),
     }
     RESULTS.mkdir(parents=True, exist_ok=True)
-    (RESULTS / f"env-{experiment}.json").write_text(json.dumps(env, indent=2) + "\n")
+    # A resumed run keeps the environment of the earlier part: env-<experiment>.json, then
+    # env-<experiment>.2.json and so on.
+    path, k = RESULTS / f"env-{experiment}.json", 1
+    while path.exists():
+        k += 1
+        path = RESULTS / f"env-{experiment}.{k}.json"
+    path.write_text(json.dumps(env, indent=2) + "\n")
     return env
 
 

@@ -25,7 +25,7 @@ TABLES = ROOT / "eval" / "tables"
 
 ORDER = ["stringent", "decomposition", "greedy", "solver"]
 CYCLIC = ["decomposition", "greedy", "solver", "none", "conflict-budget"]
-ANALYSED = ORDER + ["none", "conflict-budget"]
+ANALYSED = ORDER + ["none"]
 NOT_ANALYSED = ["cube-budget", "node-budget", "time-cap", "error"]
 BGP_SCENARIOS = ["fm2scrr", "scrr2fm", "fm2mcrr", "mcrr2fm", "fm2msrr", "acquisition", "split"]
 IGP_SCENARIOS = ["double-igp", "halve-igp"]
@@ -169,7 +169,7 @@ def tally(recs):
             if nontrivial else None),
         "fail_with_order": (
             (len(with_order) - c["stringent"]) / len(with_order) if with_order else None),
-        "solver_rate": (c["solver"] + c["none"] + c["conflict-budget"]) / len(analysed)
+        "solver_rate": (c["solver"] + c["none"]) / len(analysed)
         if analysed else None,
         "none_rate": c["none"] / len(analysed) if analysed else None,
     }
