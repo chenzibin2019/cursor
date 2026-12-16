@@ -26,7 +26,7 @@ import zipfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-EXPERIMENTS = ["corpus", "fallback", "scale", "igp-scale", "smt"]
+EXPERIMENTS = ["corpus", "fallback", "learn", "scale", "igp-scale", "smt"]
 
 INPUT_COLUMNS = [
     ("id", "input id: <scenario>/<topology>/<properties or flows-F>/s<seed>[/t1]"),
@@ -57,7 +57,8 @@ INPUT_COLUMNS = [
 
 RESULT_COLUMNS = [
     ("outcome", "stringent: the stringent rules are acyclic and give the order; decomposition, "
-                "greedy, solver: the step of the fallback that settled the A-B rules; none: no "
+                "greedy, solver: the step of the fallback that settled the A-B rules (learn.csv: "
+                "the learn search's, with learn when it needed a dead end); none: no "
                 "safe order exists (exit 5); conflict-budget: the fallback's conflict budget; "
                 "cube-budget, node-budget: a budget of the analysis (exit 1); time-cap: over the "
                 "time limit (60 s per corpus input); unsafe-end: the end configuration is unsafe "
@@ -77,6 +78,8 @@ RESULT_COLUMNS = [
     ("fb_solver_updates", "updates of the components handed to the solver"),
     ("fb_solver_rules", "rules handed to the solver"),
     ("fb_conflicts", "conflicts of the solver"),
+    ("corpus_outcome", "learn.csv: the outcome of the same input in corpus.csv"),
+    ("same_order", "learn.csv: both searches of the fallback returned the same sequence"),
 ]
 
 PREFIXES = [
@@ -86,7 +89,14 @@ PREFIXES = [
                "normalize, levels, check, synthesize (the whole engine), write"),
     ("cnt_*", "counters of cursor synth --stats (BDD nodes, cubes, clauses, labels, ...)"),
     ("fbs_*", "the fallback's own statistics from --stats (components, passes, conflicts, "
-              "decisions, ...)"),
+              "decisions, graphs explored, ...)"),
+    ("learn_*, solver_*", "learn.csv: the run under cursor synth --fallback-search learn and "
+                          "under --fallback-search solver, each with the columns above under "
+                          "its prefix (learn_engine_s, solver_fbs_conflicts, ...); *_search_*: "
+                          "the search line of --summary: graphs explored before the order or "
+                          "the proof, decomposed, candidates, hand-overs, dead ends, learnt "
+                          "rules, the updates of their one_of and before_last_of sides, proof "
+                          "rules, solver rounds"),
     ("conflict_*", "for outcome none: the rules of the minimal conflicting set (rules), whether "
                    "the message calls them minimal, how many it lists (at most 20), the "
                    "property instances among the listed ones, and how many it does not list"),
@@ -109,7 +119,7 @@ PREFIXES = [
 ]
 
 DICT_PREFIX = {"phases": "", "counters": "cnt_", "fb_stats": "fbs_", "conflict": "conflict_",
-               "z3": "z3_", "walk": "walk_", "walk_z3": "walk_z3_",
+               "search": "search_", "z3": "z3_", "walk": "walk_", "walk_z3": "walk_z3_",
                "walk_reversed": "walk_reversed_", "anatomy": "anatomy_"}
 
 
@@ -142,7 +152,11 @@ def flatten(rec):
     for k, v in rec.items():
         if k == "reps":
             continue
-        if isinstance(v, dict):
+        if isinstance(v, dict) and rec.get("exp") == "learn" and k in ("learn", "solver"):
+            # The two runs of one input: each run's fields under its prefix.
+            for k2, v2 in flatten(v).items():
+                row[f"{k}_{k2}"] = v2
+        elif isinstance(v, dict):
             pre = DICT_PREFIX.get(k, k + "_")
             for k2, v2 in v.items():
                 if not isinstance(v2, (dict, list)):
