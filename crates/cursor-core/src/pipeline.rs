@@ -28,8 +28,8 @@ use std::time::{Duration, Instant};
 use cursor_bdd::Bdd;
 use cursor_model::{Network, PropertyKind, RouterId, Target, UpdateId};
 use cursor_rules::{
-    check_sequence, sequence, synthesize_ab, synthesize_levels, AbError, AbOptions, AbStats,
-    ClauseDb, Lit, SubsumptionIndex, SynthError,
+    check_sequence, sequence, synthesize_ab, synthesize_levels, AbError, AbOptions, AbSearch,
+    AbStats, ClauseDb, Lit, SubsumptionIndex, SynthError,
 };
 use rayon::prelude::*;
 use serde::Serialize;
@@ -77,6 +77,13 @@ pub struct Options {
     /// Conflict budget of the exact search; 0 means no limit. A count, not a time, so that the
     /// outcome does not depend on the machine ([`Error::SearchBudget`]).
     pub max_conflicts: u64,
+    /// How the exact search goes on when the greedy order of a cyclic component is stuck: the
+    /// CDCL solver, or the learn search ([`AbSearch`]). Same verdicts either way.
+    #[serde(serialize_with = "serialize_search")]
+    pub fallback_search: AbSearch,
+    /// With [`AbSearch::Learn`]: dead ends per component before the solver takes over; 0 means
+    /// no limit. A count, like `max_conflicts`.
+    pub max_dead_ends: u64,
     /// Order of the BDD variables in the IGP runs (connectivity, IGP and BGP tasks alike;
     /// [`igp::VarOrder`]). `Boundary` applies to runs with targets; a run without targets
     /// allocates on first use under either value. The violations are the same functions under
@@ -99,6 +106,15 @@ pub struct Options {
     pub small_covers: bool,
 }
 
+/// [`AbSearch`] by its variant name, as the derived enums of the options serialize
+/// (`cursor-rules` has no serde dependency).
+fn serialize_search<S: serde::Serializer>(search: &AbSearch, s: S) -> Result<S::Ok, S::Error> {
+    s.serialize_str(match search {
+        AbSearch::Solver => "Solver",
+        AbSearch::Learn => "Learn",
+    })
+}
+
 impl Default for Options {
     fn default() -> Self {
         Options {
@@ -110,6 +126,8 @@ impl Default for Options {
             egress_waypoints: false,
             fallback: true,
             max_conflicts: 1_000_000,
+            fallback_search: AbSearch::Solver,
+            max_dead_ends: 1_000,
             igp_order: igp::VarOrder::Boundary,
             igp_refine: true,
             cover_order: CoverOrder::Weight,
@@ -291,12 +309,46 @@ pub struct FallbackStats {
     pub learnt_clauses: u64,
     /// Learnt clauses removed again.
     pub deleted_clauses: u64,
+    /// Dependency graphs on all updates explored before the order, or before the proof that
+    /// there is none: the stringent graph, the decomposed graph when the decomposition settled
+    /// a rule (`decomposed`), and the candidate orders tried after it (`candidates`).
+    pub graphs: u64,
+    /// 1 when the decomposition settled a rule (the decomposed graph differs from the
+    /// stringent one), else 0.
+    pub decomposed: u32,
+    /// Candidate orders of all updates tried after the decomposition: the first one when a
+    /// cyclic component is left, then one per dead end of the learn search that is not the
+    /// proof and one per solver round that returns an order.
+    pub candidates: u64,
+    /// The learn search's counters, when it ran ([`Options::fallback_search`]). Not serialized
+    /// when absent.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub learn: Option<LearnStats>,
     /// Wall time of the search, shrinking a conflicting subset included.
     pub time: Duration,
 }
 
+/// Counters of the learn search ([`AbSearch::Learn`], design.md, section 5).
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Serialize)]
+pub struct LearnStats {
+    /// Components settled by learning after at least one dead end, without the solver.
+    pub learn_components: u32,
+    /// Dead ends of the greedy order, summed over components.
+    pub dead_ends: u64,
+    /// Rules learnt at those dead ends.
+    pub learnt_rules: u64,
+    /// Updates in the `one_of` sides (the knots) of the learnt rules, summed.
+    pub learnt_a_updates: u64,
+    /// Updates in the `before_last_of` sides of the learnt rules, summed.
+    pub learnt_b_updates: u64,
+    /// Original rules behind a proof of no order, before shrinking.
+    pub proof_rules: u64,
+    /// Components handed to the solver when the dead-end budget ran out.
+    pub handoffs: u32,
+}
+
 impl FallbackStats {
-    fn new(s: &AbStats, time: Duration) -> FallbackStats {
+    fn new(s: &AbStats, time: Duration, search: AbSearch) -> FallbackStats {
         FallbackStats {
             rule_updates: s.rule_updates,
             passes: s.rounds,
@@ -317,6 +369,18 @@ impl FallbackStats {
             restarts: s.restarts,
             learnt_clauses: s.learnt_clauses,
             deleted_clauses: s.deleted_clauses,
+            graphs: s.graphs(),
+            decomposed: u32::from(s.settled_rules > 0),
+            candidates: s.candidates,
+            learn: (search == AbSearch::Learn).then_some(LearnStats {
+                learn_components: s.learn_components,
+                dead_ends: s.dead_ends,
+                learnt_rules: s.learnt_rules,
+                learnt_a_updates: s.learnt_a_updates,
+                learnt_b_updates: s.learnt_b_updates,
+                proof_rules: s.proof_rules,
+                handoffs: s.handoffs,
+            }),
             time,
         }
     }
@@ -1457,12 +1521,14 @@ pub fn synthesize_with(
                 n,
                 &AbOptions {
                     max_conflicts: opts.max_conflicts,
+                    search: opts.fallback_search,
+                    max_dead_ends: opts.max_dead_ends,
                 },
             );
             let time = tf.elapsed();
             match ab {
                 Ok(o) => {
-                    stats.fallback = Some(FallbackStats::new(&o.stats, time));
+                    stats.fallback = Some(FallbackStats::new(&o.stats, time, opts.fallback_search));
                     o.levels
                 }
                 Err(AbError::Unsatisfiable {
@@ -1474,13 +1540,13 @@ pub fn synthesize_with(
                         clauses: cs.iter().map(|&c| clauses.clause(c).to_vec()).collect(),
                         instances: cs.iter().map(|&c| clauses.provenance(c)).collect(),
                         minimal,
-                        fallback: Box::new(FallbackStats::new(&s, time)),
+                        fallback: Box::new(FallbackStats::new(&s, time, opts.fallback_search)),
                     })
                 }
                 Err(AbError::Budget { stats: s }) => {
                     return Err(Error::SearchBudget {
                         limit: opts.max_conflicts,
-                        fallback: Box::new(FallbackStats::new(&s, time)),
+                        fallback: Box::new(FallbackStats::new(&s, time, opts.fallback_search)),
                     })
                 }
                 // The same input checks as `synthesize_levels`, which accepted the clauses.

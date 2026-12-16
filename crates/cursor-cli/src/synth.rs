@@ -12,7 +12,7 @@ use cursor_core::igp::VarOrder;
 use cursor_core::pipeline::{
     synthesize_with, Corner, Error, FallbackStats, Options, Output, UnsafeInstance,
 };
-use cursor_core::rules::{write_smt2, ClauseDb, Lit};
+use cursor_core::rules::{write_smt2, AbSearch, ClauseDb, Lit};
 use cursor_core::sym::CoverOrder;
 use cursor_model::{Network, Spec};
 use serde::Serialize;
@@ -35,7 +35,10 @@ Output (one JSON object, compact):
   fallback    only when the fallback found the order: its deterministic counters, from the
               rules to what the solver was given (rule_updates, components, component_updates,
               component_rules, greedy_components, solver_components, solver_updates,
-              solver_rules, solver_rounds, conflicts)
+              solver_rules, solver_rounds, conflicts); with --fallback-search learn also
+              `learn`: the dependency graphs explored before the order (graphs, decomposed,
+              candidates) and the learn search's counters (learn_components, dead_ends,
+              learnt_rules, learnt_a_updates, learnt_b_updates, proof_rules, handoffs)
   rule_list   with --rules: each rule says one of `one_of` must be applied before the last
               of `before_last_of`, with the property instance behind it
   stats       with --stats: engine counters and phase times (`fallback` with all counters of
@@ -97,6 +100,17 @@ pub struct SynthArgs {
     /// Largest number of solver conflicts the exact search may spend; 0 means no limit.
     #[arg(long, value_name = "N", default_value_t = Options::default().max_conflicts)]
     pub max_conflicts: u64,
+    /// How the fallback goes on when the greedy order of a cyclic component is stuck: `solver`
+    /// (the default) gives the CDCL solver the rules that the candidate order violates; `learn`
+    /// runs the level-based synthesis's own loop on the order rules and learns a new rule at
+    /// every dead end, with the solver only when --max-dead-ends runs out. Both are exact and
+    /// give the same verdicts. Given explicitly, --summary adds a `search` line.
+    #[arg(long, value_name = "SEARCH", value_enum)]
+    pub fallback_search: Option<FallbackSearch>,
+    /// Dead ends per cyclic component that the learn search may meet before the solver takes
+    /// over from its last candidate order; 0 means no limit.
+    #[arg(long, value_name = "N", default_value_t = Options::default().max_dead_ends)]
+    pub max_dead_ends: u64,
     /// Order of the BDD variables in the IGP runs; the rules describe the same states either way.
     /// `boundary` applies to the runs with targets (the label DAGs of properties); runs
     /// without targets allocate on first use under either value.
@@ -129,10 +143,14 @@ pub struct SynthArgs {
     pub rules: bool,
     /// Also print one tab-separated line to standard error: `summary`, routers, updates,
     /// rules, levels, exit code, synthesis wall time in seconds; then what the fallback did
-    /// (`-` it did not run, `decomposition`, `greedy` or `solver`: the step that settled the
-    /// order, `none`: no safe order, `budget`), and its rule_updates, component_updates,
-    /// component_rules, solver_updates, solver_rules, conflicts and time in seconds. `-` where
-    /// unknown or not applicable.
+    /// (`-` it did not run, `decomposition`, `greedy`, `learn` or `solver`: the step that
+    /// settled the order, `none`: no safe order, `budget`), and its rule_updates,
+    /// component_updates, component_rules, solver_updates, solver_rules, conflicts and time in
+    /// seconds. With --fallback-search, a second line: `search`, the search (`solver` or
+    /// `learn`), the dependency graphs explored before the order or the proof of none (graphs,
+    /// decomposed, candidates), solver rounds, then the learn search's dead ends, learnt rules,
+    /// updates in their one_of and before_last_of sides, proof rules and hand-overs to the
+    /// solver. `-` where unknown or not applicable.
     #[arg(long)]
     pub summary: bool,
     /// Write the result to FILE instead of standard output.
@@ -154,6 +172,24 @@ impl From<IgpOrder> for VarOrder {
         match o {
             IgpOrder::FirstUse => VarOrder::FirstUse,
             IgpOrder::Boundary => VarOrder::Boundary,
+        }
+    }
+}
+
+/// `--fallback-search`: the values of [`AbSearch`].
+#[derive(Copy, Clone, Debug, PartialEq, Eq, ValueEnum)]
+pub enum FallbackSearch {
+    /// The CDCL solver on the rules that the candidate order violates
+    Solver,
+    /// Kahn's loop on the order rules, learning a rule at every dead end
+    Learn,
+}
+
+impl From<FallbackSearch> for AbSearch {
+    fn from(s: FallbackSearch) -> AbSearch {
+        match s {
+            FallbackSearch::Solver => AbSearch::Solver,
+            FallbackSearch::Learn => AbSearch::Learn,
         }
     }
 }
@@ -192,10 +228,12 @@ struct Summary {
 fn settled_by(f: &FallbackStats) -> &'static str {
     if f.components == 0 {
         "decomposition"
-    } else if f.solver_components == 0 {
-        "greedy"
-    } else {
+    } else if f.solver_components > 0 {
         "solver"
+    } else if f.learn.is_some_and(|l| l.learn_components > 0) {
+        "learn"
+    } else {
+        "greedy"
     }
 }
 
@@ -232,6 +270,38 @@ pub fn run(args: &SynthArgs) -> Result<(), Failure> {
             secs(summary.synthesize),
             fallback.join("\t"),
         );
+        if let Some(search) = args.fallback_search {
+            let name = match search {
+                FallbackSearch::Solver => "solver",
+                FallbackSearch::Learn => "learn",
+            };
+            let fields = match &summary.fallback {
+                None => vec!["-".to_string(); 10],
+                Some((_, f)) => {
+                    let l = f.learn.unwrap_or_default();
+                    let learn = |v: u64| {
+                        if f.learn.is_some() {
+                            v.to_string()
+                        } else {
+                            "-".to_string()
+                        }
+                    };
+                    vec![
+                        f.graphs.to_string(),
+                        f.decomposed.to_string(),
+                        f.candidates.to_string(),
+                        f.solver_rounds.to_string(),
+                        learn(l.dead_ends),
+                        learn(l.learnt_rules),
+                        learn(l.learnt_a_updates),
+                        learn(l.learnt_b_updates),
+                        learn(l.proof_rules),
+                        learn(u64::from(l.handoffs)),
+                    ]
+                }
+            };
+            eprintln!("search\t{name}\t{}", fields.join("\t"));
+        }
     }
     result
 }
@@ -266,6 +336,10 @@ fn run_inner(args: &SynthArgs, summary: &mut Summary) -> Result<(), Failure> {
         egress_waypoints: args.egress_waypoints,
         fallback: !args.no_fallback,
         max_conflicts: args.max_conflicts,
+        fallback_search: args
+            .fallback_search
+            .map_or(AbSearch::Solver, AbSearch::from),
+        max_dead_ends: args.max_dead_ends,
         igp_order: args.igp_order.into(),
         igp_refine: !args.no_igp_refine,
         cover_order: args.cover_order.into(),
@@ -362,6 +436,25 @@ struct FallbackReport {
     solver_rules: u64,
     solver_rounds: u64,
     conflicts: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    learn: Option<LearnReport>,
+}
+
+/// The learn search's deterministic counters: the dependency graphs explored before the order
+/// (the stringent graph, the decomposed one when it differs, the candidate orders) and what
+/// was learnt.
+#[derive(Serialize)]
+struct LearnReport {
+    graphs: u64,
+    decomposed: u32,
+    candidates: u64,
+    learn_components: u32,
+    dead_ends: u64,
+    learnt_rules: u64,
+    learnt_a_updates: u64,
+    learnt_b_updates: u64,
+    proof_rules: u64,
+    handoffs: u32,
 }
 
 impl From<&FallbackStats> for FallbackReport {
@@ -377,6 +470,18 @@ impl From<&FallbackStats> for FallbackReport {
             solver_rules: f.solver_rules,
             solver_rounds: f.solver_rounds,
             conflicts: f.conflicts,
+            learn: f.learn.map(|l| LearnReport {
+                graphs: f.graphs,
+                decomposed: f.decomposed,
+                candidates: f.candidates,
+                learn_components: l.learn_components,
+                dead_ends: l.dead_ends,
+                learnt_rules: l.learnt_rules,
+                learnt_a_updates: l.learnt_a_updates,
+                learnt_b_updates: l.learnt_b_updates,
+                proof_rules: l.proof_rules,
+                handoffs: l.handoffs,
+            }),
         }
     }
 }

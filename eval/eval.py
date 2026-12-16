@@ -13,6 +13,12 @@ Abilene, power-law and Topology Zoo topologies); no rule set is built by hand.
              rule list (which property instances the cycles come from), Z3 on the paper's
              formula (--z3) and a concrete walk of the order (test code that the tool does not
              link) when it has at most --walk-max updates.
+  learn      Every corpus input whose stringent rules are cyclic, under both searches of the
+             fallback (--fallback-search learn and solver): the dependency graphs each explored
+             before the order or the proof that there is none, dead ends, learnt rules, proofs
+             and times. The verdicts must agree with each other and with the corpus run; an
+             input settled before any dead end must get the same output; an order of the learn
+             search that differs from the solver search's is walked (all with --walk-all).
   scale      E1a. The seven BGP scenarios on ba:<n>:3 for growing n, timed runs with phases.
   igp-scale  E1b. double-igp with one waypoint flow on ba:<n>:2 for growing n.
   smt        E1d. Z3 on the rules of the scale inputs of seed 0: the paper's plain SMT route.
@@ -24,6 +30,7 @@ process's maximum resident set size. Run experiments one at a time on an otherwi
 """
 
 import argparse
+import gzip
 import json
 import os
 import platform
@@ -71,8 +78,8 @@ FLOWS = [1, 2, 3, 5, 10, 20]
 # What a run can end with. The first group has a rule set; the order outcomes are those with an
 # order. "conflict-budget" is the fallback's own budget; the others under "not analysed" stop
 # before there is a rule set.
-ORDER = ["stringent", "decomposition", "greedy", "solver"]
-CYCLIC = ["decomposition", "greedy", "solver", "none", "conflict-budget"]
+ORDER = ["stringent", "decomposition", "greedy", "learn", "solver"]
+CYCLIC = ["decomposition", "greedy", "learn", "solver", "none", "conflict-budget"]
 NOT_ANALYSED = ["cube-budget", "node-budget", "time-cap", "error"]
 
 SAFETY_CAP = 600.0  # seconds; the budgets end every run measured so far long before this
@@ -260,6 +267,24 @@ def parse_summary(text):
     return None
 
 
+SEARCH_KEYS = ["graphs", "decomposed", "candidates", "solver_rounds", "dead_ends",
+               "learnt_rules", "learnt_a_updates", "learnt_b_updates", "proof_rules",
+               "handoffs"]
+
+
+def parse_search(text):
+    """The fields of the `search` line of `cursor synth --summary --fallback-search` (README,
+    "Reproducing the numbers"): `-` where the fallback did not run or the field belongs to the
+    other search."""
+    for line in text.splitlines():
+        if line.startswith("search\t"):
+            f = line.split("\t")
+            out = {"search": f[1]}
+            out.update({k: num(v) for k, v in zip(SEARCH_KEYS, f[2:])})
+            return out
+    return None
+
+
 def read_stats(path):
     """The `stats` object of a result file without parsing the rest: it is written last."""
     size = path.stat().st_size
@@ -325,6 +350,9 @@ def synthesize(instance, tmp, flags, cap=SAFETY_CAP, stats=True, out=None):
     res = {"code": r["code"], "wall_s": r["wall_s"], "rss_kb": r["rss_kb"]}
     if summary:
         res.update({k: v for k, v in summary.items() if k != "code"})
+    search = parse_search(text)
+    if search:
+        res["search"] = search
     res["outcome"] = classify(r["code"], summary, text)
     if r["code"] == 0 and stats:
         st = read_stats(out)
@@ -483,11 +511,18 @@ def results_path(name):
     return RESULTS / f"{name}.jsonl"
 
 
-def load(name):
+def load(name, committed=True):
+    """The records of <name>.jsonl, or of the committed <name>.jsonl.gz when there is no
+    .jsonl (and `committed`)."""
     path = results_path(name)
-    if not path.exists():
+    gz = path.with_suffix(".jsonl.gz")
+    if path.exists():
+        f = open(path)
+    elif committed and gz.exists():
+        f = gzip.open(gz, "rt")
+    else:
         return []
-    with open(path) as f:
+    with f:
         return [json.loads(line) for line in f if line.strip()]
 
 
@@ -497,7 +532,7 @@ class Sink:
     def __init__(self, name):
         RESULTS.mkdir(parents=True, exist_ok=True)
         self.path = results_path(name)
-        self.done = {r["id"] for r in load(name)}
+        self.done = {r["id"] for r in load(name, committed=False)}
         self.lock = threading.Lock()
 
     def write(self, rec):
@@ -542,7 +577,7 @@ def write_env(experiment, z3=None):
         "z3": z3_version(z3) if z3 else None,
         # Records the results file already held: a resumed run (after a restart, possibly on
         # another machine) wrote only the records after these.
-        "records_before": len(load(experiment)),
+        "records_before": len(load(experiment, committed=False)),
     }
     RESULTS.mkdir(parents=True, exist_ok=True)
     # A resumed run keeps the environment of the earlier part: env-<experiment>.json, then
@@ -596,6 +631,11 @@ def run_corpus(args):
                 f" ({rec.get('engine_s') or 0:.3f} s)  so far {dict(tally)}")
 
 
+# The fields of a corpus record that describe its input.
+INPUT_KEYS = ("id", "exp", "family", "scenario", "topology", "topo_name", "topo_class", "props",
+              "flows", "seed", "n", "threads", "gen_flags", "synth_flags")
+
+
 def run_fallback(args):
     sink = Sink("fallback")
     corpus = load("corpus")
@@ -607,9 +647,7 @@ def run_fallback(args):
     reversed_left = args.reversed_controls - sum(
         1 for r in load("fallback") if r.get("walk_reversed"))
     for k, c in enumerate(todo, 1):
-        inp = {key: c[key] for key in ("id", "exp", "family", "scenario", "topology",
-                                       "topo_name", "topo_class", "props", "flows", "seed", "n",
-                                       "threads", "gen_flags", "synth_flags")}
+        inp = {key: c[key] for key in INPUT_KEYS}
         inp["exp"] = "fallback"
         with tempfile.TemporaryDirectory(prefix="cursor-eval-") as d:
             tmp = Path(d)
@@ -668,6 +706,62 @@ def run_fallback(args):
             raise SystemExit(f"{inp['id']}: the walk of the order failed: {w}")
         if rec.get("walk_z3") and not rec["walk_z3"]["ok"]:
             raise SystemExit(f"{inp['id']}: the walk of Z3's order failed: {rec['walk_z3']}")
+        if rec.get("walk_reversed", {}).get("violated") == 0:
+            raise SystemExit(f"{inp['id']}: the reversed control found no violation")
+
+
+def run_learn(args):
+    sink = Sink("learn")
+    picked = [r for r in load("corpus") if r["outcome"] in CYCLIC]
+    if args.filter:
+        picked = [r for r in picked if re.search(args.filter, r["id"])]
+    todo = [r for r in picked if r["id"] not in sink.done]
+    log(f"learn: {len(picked)} corpus inputs with cyclic stringent rules, {len(todo)} to run")
+    reversed_left = args.reversed_controls - sum(
+        1 for r in load("learn", committed=False) if r.get("walk_reversed"))
+    tally = Counter()
+    for k, c in enumerate(todo, 1):
+        inp = {key: c[key] for key in INPUT_KEYS}
+        inp["exp"] = "learn"
+        with tempfile.TemporaryDirectory(prefix="cursor-eval-") as d:
+            tmp = Path(d)
+            counts = generate(inp, tmp / "in.json", tmp)
+            rec = instance_record(inp, counts)
+            rec["corpus_outcome"] = c["outcome"]
+            out = {s: tmp / f"{s}.json" for s in ("learn", "solver")}
+            for s in out:
+                rec[s] = synthesize(tmp / "in.json", tmp,
+                                    [*inp["synth_flags"], "--fallback-search", s], out=out[s])
+            lo, so = rec["learn"]["outcome"], rec["solver"]["outcome"]
+            rec["outcome"], rec["rules"] = lo, rec["learn"].get("rules")
+            if so != c["outcome"]:
+                raise SystemExit(f"{inp['id']}: {so} now, {c['outcome']} in the corpus run: the "
+                                 "results are not deterministic")
+            if lo not in CYCLIC or (lo in ORDER) != (so in ORDER):
+                raise SystemExit(f"{inp['id']}: the learn search gives {lo}, the solver search "
+                                 f"{so}")
+            if lo in ORDER:
+                seqs = {s: json.loads(out[s].read_text())["sequence"] for s in out}
+                rec["same_order"] = seqs["learn"] == seqs["solver"]
+                if so in ("decomposition", "greedy") and (lo != so or not rec["same_order"]):
+                    raise SystemExit(f"{inp['id']}: settled by the {so} step, yet the learn "
+                                     f"search gives {lo} and another order")
+                if rec["updates"] <= args.walk_max and (args.walk_all or not rec["same_order"]):
+                    rec["walk"] = walk(inp, order=out["learn"])
+                    if reversed_left > 0 and rec["rules"]:
+                        rec["walk_reversed"] = walk(inp, reversed_=True, order=out["learn"])
+                        reversed_left -= 1
+        sink.write(rec)
+        tally[f"{c['outcome']}->{lo}"] += 1
+        ls, w = rec["learn"].get("search") or {}, rec.get("walk", {})
+        if lo not in ("decomposition", "greedy") or k % 200 == 0 or k == len(todo):
+            log(f"[{k}/{len(todo)}] {rec['id']}: {lo} (corpus: {c['outcome']}), "
+                f"{ls.get('graphs')} graphs, {ls.get('dead_ends')} dead ends, fallback "
+                f"{rec['learn'].get('fb_s') or 0:.4f} s (solver search "
+                f"{rec['solver'].get('fb_s') or 0:.4f} s); walk {w.get('violated', '-')} "
+                f"violated  so far {dict(tally)}")
+        if w and not w["ok"]:
+            raise SystemExit(f"{inp['id']}: the walk of the learn search's order failed: {w}")
         if rec.get("walk_reversed", {}).get("violated") == 0:
             raise SystemExit(f"{inp['id']}: the reversed control found no violation")
 
@@ -824,7 +918,8 @@ def run_smoke(args):
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("experiment",
-                    choices=["corpus", "fallback", "scale", "igp-scale", "smt", "smoke", "env"])
+                    choices=["corpus", "fallback", "learn", "scale", "igp-scale", "smt",
+                             "smoke", "env"])
     ap.add_argument("--filter", help="only inputs whose id matches this regular expression")
     ap.add_argument("--reps", type=int, help="timed runs per input (scale 5, igp-scale 3, "
                     "fallback 3)")
@@ -836,9 +931,11 @@ def main():
     ap.add_argument("--z3-cap", type=float, default=300.0, help="seconds Z3 may take (300)")
     ap.add_argument("--z3-mem-gb", type=float, default=12.0, help="memory Z3 may use (12)")
     ap.add_argument("--walk-max", type=int, default=25000,
-                    help="fallback: walk orders of at most this many updates (25000)")
+                    help="fallback, learn: walk orders of at most this many updates (25000)")
     ap.add_argument("--reversed-controls", type=int, default=5,
-                    help="fallback: inputs whose order is also walked backwards (5)")
+                    help="fallback, learn: inputs whose order is also walked backwards (5)")
+    ap.add_argument("--walk-all", action="store_true",
+                    help="learn: walk every order, also those equal to the solver search's")
     ap.add_argument("--cap", type=float, default=CORPUS_CAP,
                     help="corpus: seconds per input; a run over it is not analysed (60)")
     ap.add_argument("--no-build", action="store_true", help="use the binaries as they are")
@@ -862,6 +959,7 @@ def main():
     {
         "corpus": run_corpus,
         "fallback": run_fallback,
+        "learn": run_learn,
         "scale": run_scale,
         "igp-scale": run_igp_scale,
         "smt": run_smt,

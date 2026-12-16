@@ -557,6 +557,8 @@ fn help_lists_scenarios_topologies_and_exit_codes() {
         "--egress-waypoints",
         "--no-fallback",
         "--max-conflicts <N>",
+        "--fallback-search <SEARCH>",
+        "--max-dead-ends <N>",
         "--smt2 <FILE>",
     ] {
         assert!(r.stdout.contains(option), "synth help lists {option}");
@@ -711,6 +713,12 @@ fn fallback_finds_an_order() {
         assert!(f[key].is_u64(), "stats.fallback has {key}: {f:?}");
     }
     assert_eq!(f["greedy_components"].as_u64(), Some(2));
+    // The dependency graphs explored: the stringent graph, the decomposed one (it settled 3 of
+    // the 26 rules) and the greedy order as the one candidate. The learn search's counters only
+    // with --fallback-search learn.
+    let graphs = ["graphs", "decomposed", "candidates"].map(|k| f[k].as_u64());
+    assert_eq!(graphs, [Some(3), Some(1), Some(1)], "{f:?}");
+    assert!(!f.contains_key("learn"), "{f:?}");
     assert_eq!(
         &r.stdout[..without_stats(&r.stdout).len()],
         &one.stdout[..one.stdout.len() - 2]
@@ -720,6 +728,128 @@ fn fallback_finds_an_order() {
     let r = run(&["synth", s(&instance), "--max-conflicts", "0"]);
     assert_eq!(r.code, 0, "{}", r.stderr);
     assert_eq!(r.stdout, one.stdout);
+}
+
+/// The fields of the `search` line on standard error (with --summary and --fallback-search).
+fn search_fields(stderr: &str) -> Vec<String> {
+    let line = stderr
+        .lines()
+        .find(|l| l.starts_with("search\t"))
+        .expect("search line");
+    let fields: Vec<String> = line.split('\t').map(str::to_string).collect();
+    assert_eq!(fields.len(), 12, "{line}");
+    fields
+}
+
+/// `--fallback-search learn`. Acyclic stringent rules give the default output; so does an input
+/// that the greedy order settles, but for the `learn` object in `fallback`. On `halve-igp` on
+/// Abilene with 50 flows, seed 2, where the default search runs the solver, one dead end and one
+/// learnt rule give the order (4 graphs); with one dead end allowed, the solver takes over. On
+/// `double-igp` with 50 flows, seed 0, two dead ends and one learnt rule end in the proof that no
+/// order exists, with 6 rules where the default search names 10.
+#[test]
+fn fallback_search_learn() {
+    let dir = scratch("fallback_search_learn");
+    let learn = ["--summary", "--fallback-search", "learn"];
+    let synth = |instance: &Path, extra: &[&str]| {
+        let mut args = vec!["synth", s(instance)];
+        args.extend_from_slice(extra);
+        run(&args)
+    };
+
+    let file = dir.join("h.json");
+    std::fs::write(&file, HAND_WRITTEN).unwrap();
+    let default = synth(&file, &["--summary"]);
+    let r = synth(&file, &learn);
+    assert_eq!(r.code, 0, "{}", r.stderr);
+    assert_eq!(r.stdout, default.stdout);
+    assert!(!default.stderr.contains("search\t"), "{}", default.stderr);
+    assert_eq!(
+        &search_fields(&r.stderr)[1..],
+        ["learn", "-", "-", "-", "-", "-", "-", "-", "-", "-", "-"]
+    );
+
+    let instance = gen_with(&dir, "double-igp", "abilene", "1", &["--flows", "20"]);
+    let default = synth(&instance, &[]);
+    let r = synth(&instance, &learn);
+    assert_eq!(r.code, 0, "{}", r.stderr);
+    let mut out = check_order(&r.stdout, &instance);
+    assert_eq!(
+        out["fallback"]["learn"],
+        serde_json::json!({"graphs": 3, "decomposed": 1, "candidates": 1, "learn_components": 0,
+                           "dead_ends": 0, "learnt_rules": 0, "learnt_a_updates": 0,
+                           "learnt_b_updates": 0, "proof_rules": 0, "handoffs": 0})
+    );
+    out["fallback"].as_object_mut().unwrap().remove("learn");
+    assert_eq!(out, serde_json::from_str::<Value>(&default.stdout).unwrap());
+    assert_eq!(summary_fields(&r.stderr)[7], "greedy");
+    assert_eq!(
+        &search_fields(&r.stderr)[1..],
+        ["learn", "3", "1", "1", "0", "0", "0", "0", "0", "0", "0"]
+    );
+    let r = synth(&instance, &["--summary", "--fallback-search", "solver"]);
+    assert_eq!(r.stdout, default.stdout);
+    assert_eq!(
+        &search_fields(&r.stderr)[1..],
+        ["solver", "3", "1", "1", "0", "-", "-", "-", "-", "-", "-"]
+    );
+
+    let instance = gen_with(&dir, "halve-igp", "abilene", "2", &["--flows", "50"]);
+    let r = synth(&instance, &["--summary"]);
+    assert_eq!(summary_fields(&r.stderr)[7], "solver");
+    let r = synth(&instance, &learn);
+    assert_eq!(r.code, 0, "{}", r.stderr);
+    let out = check_order(&r.stdout, &instance);
+    assert_eq!(out["fallback"]["solver_components"].as_u64(), Some(0));
+    assert_eq!(
+        out["fallback"]["learn"]["learn_components"].as_u64(),
+        Some(1)
+    );
+    assert_eq!(summary_fields(&r.stderr)[7], "learn");
+    assert_eq!(
+        &search_fields(&r.stderr)[1..],
+        ["learn", "4", "1", "2", "0", "1", "1", "3", "2", "0", "0"]
+    );
+    let r = synth(
+        &instance,
+        &[
+            "--summary",
+            "--fallback-search",
+            "learn",
+            "--max-dead-ends",
+            "1",
+        ],
+    );
+    assert_eq!(r.code, 0, "{}", r.stderr);
+    check_order(&r.stdout, &instance);
+    assert_eq!(summary_fields(&r.stderr)[7], "solver");
+    let f = search_fields(&r.stderr);
+    assert_eq!(
+        (f[6].as_str(), f[7].as_str(), f[11].as_str()),
+        ("1", "0", "1"),
+        "{f:?}"
+    );
+
+    let instance = gen_with(&dir, "double-igp", "abilene", "0", &["--flows", "50"]);
+    let r = synth(&instance, &learn);
+    assert_eq!(r.code, 5, "{}", r.stderr);
+    assert!(
+        r.stderr.contains("these 6 rules exclude each other"),
+        "{}",
+        r.stderr
+    );
+    assert_eq!(summary_fields(&r.stderr)[7], "none");
+    assert_eq!(
+        &search_fields(&r.stderr)[1..],
+        ["learn", "4", "1", "2", "0", "2", "1", "3", "1", "6", "0"]
+    );
+    let r = synth(&instance, &[]);
+    assert_eq!(r.code, 5, "{}", r.stderr);
+    assert!(
+        r.stderr.contains("these 10 rules exclude each other"),
+        "{}",
+        r.stderr
+    );
 }
 
 /// `double-igp` on Abilene with 50 flows, seed 4: two rules that need each other's update first.

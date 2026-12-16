@@ -10,8 +10,13 @@
 //! the updates they involve. With `CURSOR_Z3` naming an SMT solver binary, the verdicts are also
 //! compared with that solver on the output of `write_smt2`.
 //!
+//! The learn search (`AbSearch::Learn`) runs on every input too: the same verdicts, orders
+//! checked the same way, and its counters asserted per step (dead ends where the solver runs,
+//! proofs where no order exists, no hand-over to the solver).
+//!
 //! `pipeline_runs_the_fallback` checks the wiring in `cursor_core::synthesize`: on a subset of
-//! the inputs the pipeline gives what `synthesize_ab` gives on the same rules.
+//! the inputs the pipeline gives what `synthesize_ab` gives on the same rules, under both
+//! searches.
 
 use std::sync::OnceLock;
 
@@ -22,7 +27,7 @@ use cursor_core::{
 use cursor_model::Network;
 use cursor_rules::{
     check_sequence, sequence, synthesize_ab, synthesize_ab_tuned, synthesize_levels, write_smt2,
-    AbError, AbOptions, AbOrder, AbStats, AbTuning, ClauseDb, Levels,
+    AbError, AbOptions, AbOrder, AbSearch, AbStats, AbTuning, ClauseDb, Levels,
 };
 use cursor_scenarios::{generate, topology, Params, Scenario};
 use cursor_testkit::brute::{prefix_assignment, safe_order_exists, State};
@@ -161,6 +166,15 @@ fn cases() -> &'static [Case] {
 
 fn opts() -> AbOptions {
     AbOptions::default()
+}
+
+/// The learn search with the dead-end budget of `cursor synth`.
+fn learn() -> AbOptions {
+    AbOptions {
+        search: AbSearch::Learn,
+        max_dead_ends: Options::default().max_dead_ends,
+        ..AbOptions::default()
+    }
 }
 
 fn stats_of(r: &Result<AbOrder, AbError>) -> AbStats {
@@ -368,28 +382,127 @@ fn every_step_is_reached() {
     );
 }
 
+/// The learn search on every input, step by step. The decomposition does the same work as under
+/// the solver search, and inputs that it or the first greedy order settles get the same levels
+/// and counters. The inputs on which the solver search runs the solver need dead ends here and
+/// are settled by learning alone; those without an order end with a knot that waits for nothing
+/// applied. No input reaches the solver (no hand-over), and some proof needs a learnt rule
+/// first, whose premises are unwound into the original rules.
+///
+/// Each pass of Kahn's loop on the A-B rules is one candidate order, so the dependency graphs
+/// explored are the stringent graph, the decomposed graph when the decomposition settled a rule,
+/// and one per pass: the first, then one per dead end that is not the proof.
+#[test]
+fn learn_search_steps() {
+    let mut learnt_before_proof = false;
+    for case in cases() {
+        let n = case.net.num_updates();
+        let r = synthesize_ab(&case.db, n, &learn());
+        let t = synthesize_ab(&case.db, n, &opts());
+        let (s, st) = (stats_of(&r), stats_of(&t));
+        eprintln!(
+            "{}: {:?}; {} graphs ({} decomposed, {} candidates; {} under the solver search), \
+             {} dead ends, {} learnt rules ({} + {} updates), {} proof rules",
+            case.name,
+            case.input.path,
+            s.graphs(),
+            u8::from(s.settled_rules > 0),
+            s.candidates,
+            st.graphs(),
+            s.dead_ends,
+            s.learnt_rules,
+            s.learnt_a_updates,
+            s.learnt_b_updates,
+            s.proof_rules
+        );
+        let decomposition = |s: &AbStats| {
+            (
+                s.rounds,
+                s.components,
+                s.component_updates,
+                s.component_clauses,
+                s.largest_updates,
+                s.largest_clauses,
+                s.rules,
+                s.rule_updates,
+                s.settled_rules,
+            )
+        };
+        assert_eq!(decomposition(&s), decomposition(&st), "{}", case.name);
+        assert_eq!(
+            (
+                s.handoffs,
+                s.solver_components,
+                s.solver_rounds,
+                s.conflicts
+            ),
+            (0, 0, 0, 0),
+            "{}",
+            case.name
+        );
+        match case.input.path {
+            D | G => {
+                assert_eq!(s, st, "{}", case.name);
+                assert_eq!(
+                    r.as_ref().unwrap().levels,
+                    t.as_ref().unwrap().levels,
+                    "{}",
+                    case.name
+                );
+            }
+            S => {
+                assert!(r.is_ok(), "{}", case.name);
+                assert!(s.dead_ends > 0 && s.learn_components > 0, "{}", case.name);
+                assert!(s.learnt_rules > 0 && s.proof_rules == 0, "{}", case.name);
+            }
+            X => {
+                assert!(
+                    matches!(r, Err(AbError::Unsatisfiable { .. })),
+                    "{}",
+                    case.name
+                );
+                assert!(s.proof_rules > 0, "{}", case.name);
+                learnt_before_proof |= s.learnt_rules > 0;
+            }
+        }
+        let first = u64::from(s.components > 0);
+        let proof = u64::from(s.proof_rules > 0);
+        assert_eq!(s.candidates, first + s.dead_ends - proof, "{}", case.name);
+        assert_eq!(
+            s.graphs(),
+            1 + u64::from(s.settled_rules > 0) + s.candidates,
+            "{}",
+            case.name
+        );
+    }
+    assert!(learnt_before_proof, "no proof needs a learnt rule first");
+}
+
+/// Under both searches.
 #[test]
 fn orders_are_safe() {
     for case in cases() {
         let n = case.net.num_updates();
-        match synthesize_ab(&case.db, n, &opts()) {
-            Ok(o) => {
-                assert_eq!(o.levels.level_of.len(), n);
-                for seq in variants(&o.levels) {
-                    assert_eq!(check_sequence(&case.db, &seq, n), Ok(()), "{}", case.name);
-                    walk(case, &seq);
+        for opts in [opts(), learn()] {
+            match synthesize_ab(&case.db, n, &opts) {
+                Ok(o) => {
+                    assert_eq!(o.levels.level_of.len(), n);
+                    for seq in variants(&o.levels) {
+                        assert_eq!(check_sequence(&case.db, &seq, n), Ok(()), "{}", case.name);
+                        walk(case, &seq);
+                    }
                 }
+                Err(AbError::Unsatisfiable {
+                    clauses, minimal, ..
+                }) => check_conflict(case, &clauses, minimal),
+                Err(e) => panic!("{} ({:?}): {e}", case.name, opts.search),
             }
-            Err(AbError::Unsatisfiable {
-                clauses, minimal, ..
-            }) => check_conflict(case, &clauses, minimal),
-            Err(e) => panic!("{}: {e}", case.name),
         }
     }
 }
 
-/// On Abilene the verdict equals the exhaustive search over all `2^14` configurations: the
-/// rules lose no order and admit no unsafe one.
+/// On Abilene the verdict equals the exhaustive search over all `2^14` configurations, under
+/// both searches: the rules lose no order and admit no unsafe one.
 #[test]
 fn abilene_verdicts_match_the_exhaustive_search() {
     let mut checked = 0;
@@ -397,8 +510,10 @@ fn abilene_verdicts_match_the_exhaustive_search() {
         let net = &case.net;
         let g = Graph::from_network(net);
         let exists = safe_order_exists(net, &g, Options::default().ecmp);
-        let r = synthesize_ab(&case.db, net.num_updates(), &opts());
-        assert_eq!(r.is_ok(), exists, "{}", case.name);
+        for opts in [opts(), learn()] {
+            let r = synthesize_ab(&case.db, net.num_updates(), &opts);
+            assert_eq!(r.is_ok(), exists, "{} ({:?})", case.name, opts.search);
+        }
         checked += 1;
     }
     assert_eq!(checked, 12);
@@ -544,8 +659,63 @@ fn every_setting_gives_the_same_verdict() {
     );
 }
 
-/// The counters of the pipeline equal those of `synthesize_ab`, under the pipeline's names.
-fn same_counters(name: &str, f: &FallbackStats, s: &AbStats) {
+/// The learn search with the decomposition off (on whole rule sets, up to 40,403 rules), and
+/// with one dead end allowed per component, so that the solver takes over from the last
+/// candidate order wherever more are needed: the same verdicts, valid orders, and conflicting
+/// rules that have no order. The test fails if no input reaches the hand-over.
+#[test]
+fn learn_search_settings() {
+    let capped = AbOptions {
+        max_dead_ends: 1,
+        ..learn()
+    };
+    let whole = AbTuning {
+        decompose: false,
+        ..AbTuning::default()
+    };
+    let settings = [
+        ("decompose off", learn(), whole),
+        ("one dead end", capped, AbTuning::default()),
+    ];
+    let mut handoffs = 0;
+    for case in cases() {
+        let n = case.net.num_updates();
+        let want = case.input.path != X;
+        for (label, o, tuning) in &settings {
+            let r = synthesize_ab_tuned(&case.db, n, o, tuning);
+            let s = stats_of(&r);
+            handoffs += s.handoffs;
+            eprintln!(
+                "{} ({label}): {} dead ends, {} learnt rules, {} hand-overs, {} conflicts",
+                case.name, s.dead_ends, s.learnt_rules, s.handoffs, s.conflicts
+            );
+            match r {
+                Ok(o) => {
+                    assert!(want, "{} ({label}): an order", case.name);
+                    let seq = sequence(&o.levels);
+                    assert_eq!(
+                        check_sequence(&case.db, &seq, n),
+                        Ok(()),
+                        "{} ({label})",
+                        case.name
+                    );
+                }
+                Err(AbError::Unsatisfiable {
+                    clauses, minimal, ..
+                }) => {
+                    assert!(!want, "{} ({label}): no order", case.name);
+                    check_conflict(case, &clauses, minimal);
+                }
+                Err(e) => panic!("{} ({label}): {e}", case.name),
+            }
+        }
+    }
+    assert!(handoffs > 0, "no hand-over with one dead end allowed");
+}
+
+/// The counters of the pipeline equal those of `synthesize_ab`, under the pipeline's names; the
+/// learn search's only when it ran.
+fn same_counters(name: &str, f: &FallbackStats, s: &AbStats, search: AbSearch) {
     let ours = [
         f.rule_updates,
         u64::from(f.passes),
@@ -566,6 +736,9 @@ fn same_counters(name: &str, f: &FallbackStats, s: &AbStats) {
         f.restarts,
         f.learnt_clauses,
         f.deleted_clauses,
+        f.graphs,
+        u64::from(f.decomposed),
+        f.candidates,
     ];
     let theirs = [
         s.rule_updates,
@@ -587,12 +760,36 @@ fn same_counters(name: &str, f: &FallbackStats, s: &AbStats) {
         s.restarts,
         s.learnt_clauses,
         s.deleted_clauses,
+        s.graphs(),
+        u64::from(s.settled_rules > 0),
+        s.candidates,
     ];
     assert_eq!(ours, theirs, "{name}: counters");
+    let learnt = f.learn.map(|l| {
+        [
+            u64::from(l.learn_components),
+            l.dead_ends,
+            l.learnt_rules,
+            l.learnt_a_updates,
+            l.learnt_b_updates,
+            l.proof_rules,
+            u64::from(l.handoffs),
+        ]
+    });
+    let want = (search == AbSearch::Learn).then_some([
+        u64::from(s.learn_components),
+        s.dead_ends,
+        s.learnt_rules,
+        s.learnt_a_updates,
+        s.learnt_b_updates,
+        s.proof_rules,
+        u64::from(s.handoffs),
+    ]);
+    assert_eq!(learnt, want, "{name}: counters of the learn search");
 }
 
-/// `cursor_core::synthesize` on the Abilene inputs and two `ba:50:2` ones: with the default
-/// options it returns the levels of `synthesize_ab` on the same rules and its counters in
+/// `cursor_core::synthesize` on the Abilene inputs and two `ba:50:2` ones, under both searches:
+/// it returns the levels of `synthesize_ab` on the same rules and its counters in
 /// `stats.fallback`, or `Error::NoSafeOrder` with the same subset; with `fallback: false` it
 /// reports the cycle as before; `synthesize_with` hands out the normalized rules exactly once,
 /// also when no order follows.
@@ -605,59 +802,66 @@ fn pipeline_runs_the_fallback() {
     };
     let (mut ordered, mut none) = (0, 0);
     for case in cases().iter().filter(picked) {
-        let (net, name) = (&case.net, &case.name);
-        let n = net.num_updates();
-        let mut calls = 0;
-        let r = synthesize_with(net, &Options::default(), &mut |db| {
-            calls += 1;
-            assert_eq!(db, &case.db, "{name}: rules handed to the hook");
-        });
-        assert_eq!(calls, 1, "{name}");
-        match (r, synthesize_ab(&case.db, n, &opts())) {
-            (Ok(out), Ok(o)) => {
-                assert_eq!(out.levels, o.levels.levels, "{name}");
-                assert_eq!(out.sequence, sequence(&o.levels), "{name}");
-                assert_eq!(out.clauses, case.db, "{name}");
-                assert_eq!(out.stats.levels, out.levels.len(), "{name}");
-                let f = out.stats.fallback.expect("fallback counters");
-                same_counters(name, &f, &o.stats);
-                ordered += 1;
-            }
-            (
-                Err(Error::NoSafeOrder {
-                    clauses,
-                    instances,
-                    minimal,
-                    fallback,
-                }),
-                Err(AbError::Unsatisfiable {
-                    clauses: want,
-                    minimal: want_minimal,
-                    stats,
-                }),
-            ) => {
-                let rules: Vec<Vec<_>> = want.iter().map(|&c| case.db.clause(c).to_vec()).collect();
-                let inst: Vec<u32> = want.iter().map(|&c| case.db.provenance(c)).collect();
-                assert_eq!(clauses, rules, "{name}");
-                assert_eq!(instances, inst, "{name}");
-                assert_eq!(minimal, want_minimal, "{name}");
-                same_counters(name, &fallback, &stats);
-                let text = Error::NoSafeOrder {
-                    clauses,
-                    instances,
-                    minimal,
-                    fallback,
+        let (net, n) = (&case.net, case.net.num_updates());
+        for (search, ab) in [(AbSearch::Solver, opts()), (AbSearch::Learn, learn())] {
+            let name = &format!("{} ({search:?})", case.name);
+            let options = Options {
+                fallback_search: search,
+                ..Options::default()
+            };
+            let mut calls = 0;
+            let r = synthesize_with(net, &options, &mut |db| {
+                calls += 1;
+                assert_eq!(db, &case.db, "{name}: rules handed to the hook");
+            });
+            assert_eq!(calls, 1, "{name}");
+            match (r, synthesize_ab(&case.db, n, &ab)) {
+                (Ok(out), Ok(o)) => {
+                    assert_eq!(out.levels, o.levels.levels, "{name}");
+                    assert_eq!(out.sequence, sequence(&o.levels), "{name}");
+                    assert_eq!(out.clauses, case.db, "{name}");
+                    assert_eq!(out.stats.levels, out.levels.len(), "{name}");
+                    let f = out.stats.fallback.expect("fallback counters");
+                    same_counters(name, &f, &o.stats, search);
+                    ordered += 1;
                 }
-                .describe(net)
-                .to_string();
-                assert!(text.starts_with("no update order is safe"), "{text}");
-                none += 1;
+                (
+                    Err(Error::NoSafeOrder {
+                        clauses,
+                        instances,
+                        minimal,
+                        fallback,
+                    }),
+                    Err(AbError::Unsatisfiable {
+                        clauses: want,
+                        minimal: want_minimal,
+                        stats,
+                    }),
+                ) => {
+                    let rules: Vec<Vec<_>> =
+                        want.iter().map(|&c| case.db.clause(c).to_vec()).collect();
+                    let inst: Vec<u32> = want.iter().map(|&c| case.db.provenance(c)).collect();
+                    assert_eq!(clauses, rules, "{name}");
+                    assert_eq!(instances, inst, "{name}");
+                    assert_eq!(minimal, want_minimal, "{name}");
+                    same_counters(name, &fallback, &stats, search);
+                    let text = Error::NoSafeOrder {
+                        clauses,
+                        instances,
+                        minimal,
+                        fallback,
+                    }
+                    .describe(net)
+                    .to_string();
+                    assert!(text.starts_with("no update order is safe"), "{text}");
+                    none += 1;
+                }
+                (r, o) => panic!(
+                    "{name}: the pipeline gives {:?}, the search {:?}",
+                    r.map(|_| ()),
+                    o.map(|_| ())
+                ),
             }
-            (r, o) => panic!(
-                "{name}: the pipeline gives {:?}, the search {:?}",
-                r.map(|_| ()),
-                o.map(|_| ())
-            ),
         }
         let level_based = Options {
             fallback: false,
@@ -665,15 +869,16 @@ fn pipeline_runs_the_fallback() {
         };
         let mut calls = 0;
         let r = synthesize_with(net, &level_based, &mut |_| calls += 1);
-        assert_eq!(calls, 1, "{name}");
+        assert_eq!(calls, 1, "{}", case.name);
         assert!(
             matches!(r, Err(Error::NoStringentOrder { .. })),
-            "{name}: {:?}",
+            "{}: {:?}",
+            case.name,
             r.map(|_| ())
         );
     }
     eprintln!("pipeline with the fallback: {ordered} orders, {none} without an order");
-    assert_eq!((ordered, none), (9, 5));
+    assert_eq!((ordered, none), (18, 10));
     // `synthesize` is `synthesize_with` with a hook that does nothing.
     let case = &cases()[0];
     assert_eq!(

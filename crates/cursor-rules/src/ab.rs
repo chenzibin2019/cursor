@@ -8,6 +8,11 @@
 //! connected components, which settles every rule that is not internal to one component, a
 //! greedy order settles what it can, and the solver gets only the rules that the current
 //! candidate order violates.
+//!
+//! [`AbSearch::Learn`] searches without the solver: the greedy order is Kahn's loop on the A-B
+//! rules, and at each dead end the updates that wait only for each other (a knot of the waiting
+//! graph) give a new A-B rule that every safe order satisfies. The loop restarts with it, until
+//! an order comes out or a learnt rule has no `P` side, which proves that there is none.
 
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap};
@@ -25,6 +30,23 @@ pub struct AbOptions {
     /// not a time, so that the outcome does not depend on the machine. A conflict at decision
     /// level 0 completes a proof and is reported even when it is one beyond the limit.
     pub max_conflicts: u64,
+    /// How an irreducible component is searched once its greedy order is stuck.
+    pub search: AbSearch,
+    /// With [`AbSearch::Learn`]: dead ends per component before the solver takes over from the
+    /// last candidate order; 0 means no limit. A count, like `max_conflicts`.
+    pub max_dead_ends: u64,
+}
+
+/// How [`synthesize_ab`] searches an irreducible component whose greedy order is stuck. Both
+/// are exact and give the same verdicts; the orders found and the rules named can differ.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum AbSearch {
+    /// The CDCL solver with the acyclicity theory, on the rules the candidate order violates.
+    #[default]
+    Solver,
+    /// Kahn's loop on the A-B rules, learning an A-B rule at every dead end (design.md, section
+    /// 5, "The learn search"); the solver takes over only when `max_dead_ends` runs out.
+    Learn,
 }
 
 /// Counters of one run of [`synthesize_ab`]. All are deterministic.
@@ -71,9 +93,39 @@ pub struct AbStats {
     pub solver_rules: u64,
     /// Distinct updates of those rules, summed over components.
     pub solver_updates: u64,
+    /// Rules settled by the decomposition: their updates lie in different components of the
+    /// stringent graph, or peeling placed one of their updates first or last.
+    pub settled_rules: u64,
+    /// Candidate orders of all updates tried after the decomposition (see [`AbStats::graphs`]):
+    /// the first one when an irreducible component is left, then one per dead end that is not
+    /// the proof (learn search) and one per solver round that returns an order.
+    pub candidates: u64,
+    /// Components settled by the learn search after at least one dead end, without the solver.
+    pub learn_components: u32,
+    /// Dead ends of the greedy order in the learn search, summed over components.
+    pub dead_ends: u64,
+    /// Rules learnt at those dead ends.
+    pub learnt_rules: u64,
+    /// Updates in the `N` sides (the knots) of the learnt rules, summed.
+    pub learnt_a_updates: u64,
+    /// Updates in the `P` sides of the learnt rules, summed.
+    pub learnt_b_updates: u64,
+    /// Original rules behind the learn search's proof of no order (the premises of its learnt
+    /// rules, unwound), before shrinking.
+    pub proof_rules: u64,
+    /// Components the learn search handed to the solver when `max_dead_ends` ran out.
+    pub handoffs: u32,
 }
 
 impl AbStats {
+    /// Dependency graphs on all updates explored before the order, or before the proof that
+    /// there is none, for a rule set whose stringent graph is cyclic: the stringent graph;
+    /// the decomposed graph, when the decomposition settled a rule (without it the two are the
+    /// same graph); then each candidate order (`candidates`).
+    pub fn graphs(&self) -> u64 {
+        1 + u64::from(self.settled_rules > 0) + self.candidates
+    }
+
     fn add(&mut self, c: &sat::Counters) {
         self.decisions += c.decisions;
         self.propagations += c.propagations;
@@ -375,6 +427,17 @@ enum Solved {
     Budget,
 }
 
+/// The outcome of the learn search on one component (local update ids).
+enum Learnt {
+    /// A valid order.
+    Order(Vec<u32>),
+    /// No order: original rules (global indices, ascending in the order of the component's
+    /// clauses) that alone admit none.
+    Proof(Vec<u32>),
+    /// `max_dead_ends` ran out: the last candidate order, its stuck prefix first.
+    Budget(Vec<u32>),
+}
+
 struct Engine<'a> {
     rules: &'a Rules,
     tuning: AbTuning,
@@ -382,16 +445,28 @@ struct Engine<'a> {
     loc: Vec<u32>,
     /// Absolute conflict limit (`u64::MAX`: none).
     limit: u64,
+    search: AbSearch,
+    /// Dead ends per component in the learn search (`u64::MAX`: none).
+    max_dead_ends: u64,
     stats: AbStats,
 }
 
 impl<'a> Engine<'a> {
-    fn new(rules: &'a Rules, n: usize, tuning: AbTuning, limit: u64) -> Self {
+    fn new(
+        rules: &'a Rules,
+        n: usize,
+        tuning: AbTuning,
+        limit: u64,
+        search: AbSearch,
+        max_dead_ends: u64,
+    ) -> Self {
         Engine {
             rules,
             tuning,
             loc: vec![u32::MAX; n],
             limit,
+            search,
+            max_dead_ends,
             stats: AbStats::default(),
         }
     }
@@ -452,11 +527,13 @@ impl<'a> Engine<'a> {
         stack: &mut Vec<Item>,
     ) {
         self.stats.rounds = self.stats.rounds.max(depth);
+        let given = clauses.len();
         let (head, updates, clauses, tail) = if depth > 1 {
             self.peel(updates, clauses)
         } else {
             (Vec::new(), updates, clauses, Vec::new())
         };
+        self.stats.settled_rules += (given - clauses.len()) as u64;
         let rules = self.rules;
         let k = updates.len();
         let total = k + clauses.len();
@@ -527,6 +604,8 @@ impl<'a> Engine<'a> {
                     internal.push(cl);
                 }
             }
+            // The other hubs of this component belong to rules that span components.
+            self.stats.settled_rules += (ms.len() - split - internal.len()) as u64;
             if internal.is_empty() {
                 emit.extend_from_slice(&ups);
                 continue;
@@ -703,9 +782,24 @@ impl<'a> Engine<'a> {
             local: &local,
         };
         let global = |order: Vec<u32>| order.iter().map(|&u| updates[u as usize]).collect();
+        // The first irreducible component starts the first candidate order of all updates;
+        // the other components' first orders belong to the same candidate.
+        if self.stats.components == 1 {
+            self.stats.candidates += 1;
+        }
 
-        // The greedy guess. A valid one is the answer: the solver would only confirm it.
-        let guess = if self.tuning.guided {
+        // The greedy guess. A valid one is the answer: the solver would only confirm it. The
+        // learn search starts from the same greedy order and goes on from its dead ends.
+        let guess = if self.search == AbSearch::Learn {
+            match self.learn(k, &cl, clauses) {
+                Learnt::Order(order) => return Ok(global(order)),
+                Learnt::Proof(given) => return Err((Outcome::Unsat, given)),
+                Learnt::Budget(last) => {
+                    self.stats.handoffs += 1;
+                    Some(last)
+                }
+            }
+        } else if self.tuning.guided {
             let (guess, valid) = greedy(k, &cstart, &nsplit, &local);
             if valid {
                 self.stats.initial_order_valid += 1;
@@ -720,7 +814,10 @@ impl<'a> Engine<'a> {
             let all: Vec<u32> = (0..mc as u32).collect();
             self.count_handed(k, &cl, &all);
             return match self.round(k, &cl, &all, guess.as_deref()) {
-                Ok(order) => Ok(global(order)),
+                Ok(order) => {
+                    self.stats.candidates += 1;
+                    Ok(global(order))
+                }
                 Err(o) => Err((o, clauses.to_vec())),
             };
         }
@@ -750,12 +847,160 @@ impl<'a> Engine<'a> {
             }
             chosen = (0..mc as u32).filter(|&j| selected[j as usize]).collect();
             match self.round(k, &cl, &chosen, Some(&cand)) {
-                Ok(order) => cand = order,
+                Ok(order) => {
+                    self.stats.candidates += 1;
+                    cand = order;
+                }
                 Err(o) => {
                     self.count_handed(k, &cl, &chosen);
                     return Err((o, chosen.iter().map(|&j| clauses[j as usize]).collect()));
                 }
             }
+        }
+    }
+
+    /// The learn search on one irreducible component (design.md, section 5, "The learn
+    /// search").
+    ///
+    /// The greedy order of [`greedy_pass`] is Kahn's loop on the A-B rules. When it is stuck,
+    /// every update `u` left is blocked by a rule `c_u` (`u` is its last unapplied `P` update
+    /// and none of its `N` is applied), so `u` waits for one of `N(c_u)`, all unapplied. In
+    /// this waiting graph every node has an edge and none points to itself (`N` is not empty,
+    /// and `N` and `P` are disjoint), so it has a sink component of two or more updates: a
+    /// knot `K`, whose updates wait only for each other. With `B` the other `P` updates of their
+    /// blockers (all applied), every safe order satisfies the A-B rule "one of `K` before the
+    /// last of `B`": the first update `u` of `K` in it has all of `N(c_u)` after it, so the last
+    /// update of `P(c_u)` is after it too and lies in `B`. The dead end is a bad state of the
+    /// learnt rule, so the loop, restarted with it, never reaches that state again; there are
+    /// finitely many states. A knot with an empty `B` waits for nothing applied: its first
+    /// update in any order breaks its rule, so there is no order, and the rules behind it
+    /// (premises of learnt rules unwound) are the proof.
+    fn learn(&mut self, k: usize, cl: &Local, clauses: &[u32]) -> Learnt {
+        let mc = cl.nsplit.len();
+        // The component's rules, then the learnt ones. Learnt rule `mc + i` follows from the
+        // rules `premises[pstart[i]..pstart[i + 1]]`, all of a lower index.
+        let mut cstart = cl.cstart.to_vec();
+        let mut nsplit = cl.nsplit.to_vec();
+        let mut local = cl.local.to_vec();
+        let mut pstart: Vec<u32> = vec![0];
+        let mut premises: Vec<u32> = Vec::new();
+        let mut mark = vec![u32::MAX; k];
+        let mut index = vec![u32::MAX; k];
+        let mut dead_ends = 0u64;
+        loop {
+            let stuck = match greedy_pass(k, &cstart, &nsplit, &local) {
+                Pass::Order(order) => {
+                    if dead_ends == 0 {
+                        self.stats.initial_order_valid += 1;
+                    } else {
+                        self.stats.learn_components += 1;
+                    }
+                    return Learnt::Order(order);
+                }
+                Pass::Stuck(s) => s,
+            };
+            dead_ends += 1;
+            self.stats.dead_ends += 1;
+
+            // The waiting graph on the updates left, in CSR form over their positions in
+            // `stuck.rest`.
+            let rest = &stuck.rest;
+            let r = rest.len();
+            for (i, &u) in rest.iter().enumerate() {
+                index[u as usize] = i as u32;
+            }
+            let neg = |j: u32| &local[cstart[j as usize] as usize..nsplit[j as usize] as usize];
+            let pos = |j: u32| &local[nsplit[j as usize] as usize..cstart[j as usize + 1] as usize];
+            let mut offsets = vec![0u32; r + 1];
+            let mut targets: Vec<u32> = Vec::new();
+            for (i, &j) in stuck.blocker.iter().enumerate() {
+                for &a in neg(j) {
+                    debug_assert!(index[a as usize] != u32::MAX, "a blocker has N applied");
+                    targets.push(index[a as usize]);
+                }
+                offsets[i + 1] = targets.len() as u32;
+            }
+            let (comp, count) = tarjan(r, &offsets, &targets);
+            let mut sink = vec![true; count as usize];
+            for i in 0..r {
+                for &t in &targets[offsets[i] as usize..offsets[i + 1] as usize] {
+                    if comp[i] != comp[t as usize] {
+                        sink[comp[i] as usize] = false;
+                    }
+                }
+            }
+            // One rule per knot, in ascending component id: (`N`, `P`, premises), the updates
+            // ascending.
+            let mut knots: Vec<(Vec<u32>, Vec<u32>, Vec<u32>)> = Vec::new();
+            for c in (0..count).filter(|&c| sink[c as usize]) {
+                let members: Vec<usize> = (0..r).filter(|&i| comp[i] == c).collect();
+                debug_assert!(members.len() >= 2, "a knot has two or more updates");
+                let mut b = Vec::new();
+                for &i in &members {
+                    for &w in pos(stuck.blocker[i]) {
+                        if w != rest[i] && mark[w as usize] != c {
+                            debug_assert!(index[w as usize] == u32::MAX, "B is applied");
+                            mark[w as usize] = c;
+                            b.push(w);
+                        }
+                    }
+                }
+                b.sort_unstable();
+                let a: Vec<u32> = members.iter().map(|&i| rest[i]).collect();
+                let why: Vec<u32> = members.iter().map(|&i| stuck.blocker[i]).collect();
+                knots.push((a, b, why));
+            }
+            for &u in rest {
+                index[u as usize] = u32::MAX;
+            }
+            for (_, b, _) in &knots {
+                for &w in b {
+                    mark[w as usize] = u32::MAX;
+                }
+            }
+
+            if let Some((_, _, why)) = knots.iter().find(|(_, b, _)| b.is_empty()) {
+                // The proof: the knot's blockers, learnt rules replaced by their premises.
+                let total = cstart.len() - 1;
+                let mut seen = vec![false; total];
+                let mut stack: Vec<u32> = why.clone();
+                let mut proof: Vec<u32> = Vec::new();
+                while let Some(j) = stack.pop() {
+                    if std::mem::replace(&mut seen[j as usize], true) {
+                        continue;
+                    }
+                    let j = j as usize;
+                    if j < mc {
+                        proof.push(j as u32);
+                    } else {
+                        let i = j - mc;
+                        stack.extend_from_slice(
+                            &premises[pstart[i] as usize..pstart[i + 1] as usize],
+                        );
+                    }
+                }
+                proof.sort_unstable();
+                self.stats.proof_rules += proof.len() as u64;
+                return Learnt::Proof(proof.iter().map(|&j| clauses[j as usize]).collect());
+            }
+            if dead_ends >= self.max_dead_ends {
+                let mut last = stuck.prefix;
+                last.extend_from_slice(&stuck.rest);
+                return Learnt::Budget(last);
+            }
+            for (a, b, why) in knots {
+                self.stats.learnt_rules += 1;
+                self.stats.learnt_a_updates += a.len() as u64;
+                self.stats.learnt_b_updates += b.len() as u64;
+                local.extend_from_slice(&a);
+                nsplit.push(local.len() as u32);
+                local.extend_from_slice(&b);
+                cstart.push(local.len() as u32);
+                premises.extend_from_slice(&why);
+                pstart.push(premises.len() as u32);
+            }
+            // The next candidate order: the loop again, under the learnt rules.
+            self.stats.candidates += 1;
         }
     }
 
@@ -947,12 +1192,46 @@ impl Local<'_> {
     }
 }
 
-/// The greedy guess of an order for one component, by the safe-prefix rule. Clause `j` has its
-/// `N` in `local[var_start[j]..nsplit[j]]` and its `P` in `local[nsplit[j]..var_start[j + 1]]`
-/// (local update ids below `k`). With `A` the applied set, applying `u` is unsafe iff some clause
-/// has `u` as its last unapplied `P` update and no `N` update applied. Returns the order and
-/// whether it is valid (the greedy never got stuck).
+/// The greedy guess of an order for one component, by the safe-prefix rule (see
+/// [`greedy_pass`]). Returns the order and whether it is valid (the greedy never got stuck);
+/// when stuck, the updates left follow the stuck prefix in ascending id.
 fn greedy(k: usize, var_start: &[u32], nsplit: &[u32], local: &[u32]) -> (Vec<u32>, bool) {
+    match greedy_pass(k, var_start, nsplit, local) {
+        Pass::Order(order) => (order, true),
+        Pass::Stuck(s) => {
+            let mut order = s.prefix;
+            order.extend_from_slice(&s.rest);
+            (order, false)
+        }
+    }
+}
+
+/// Where [`greedy_pass`] got stuck.
+struct Stuck {
+    /// The updates applied, in order.
+    prefix: Vec<u32>,
+    /// The updates left, ascending; each is blocked.
+    rest: Vec<u32>,
+    /// For each of `rest`, a clause that blocks it: it is the clause's last unapplied `P`
+    /// update and no `N` update is applied. The one with the fewest `P` updates, then the fewest
+    /// `N` updates, then the lowest index (small `P` sides make small learnt rules).
+    blocker: Vec<u32>,
+}
+
+/// The outcome of [`greedy_pass`].
+enum Pass {
+    /// A valid order.
+    Order(Vec<u32>),
+    /// Every update left is blocked.
+    Stuck(Stuck),
+}
+
+/// The greedy order of one component by the safe-prefix rule: Kahn's loop on the A-B rules.
+/// Clause `j` has its `N` in `local[var_start[j]..nsplit[j]]` and its `P` in
+/// `local[nsplit[j]..var_start[j + 1]]` (local update ids below `k`). With `A` the applied set,
+/// applying `u` is unsafe iff some clause has `u` as its last unapplied `P` update and no `N`
+/// update applied; any other update may come next, and the ranking below picks one.
+fn greedy_pass(k: usize, var_start: &[u32], nsplit: &[u32], local: &[u32]) -> Pass {
     let mc = nsplit.len();
     // Occurrences of each update in `N` and in `P` (CSR).
     let mut nstart = vec![0u32; k + 1];
@@ -1013,7 +1292,6 @@ fn greedy(k: usize, var_start: &[u32], nsplit: &[u32], local: &[u32]) -> (Vec<u3
         }
     }
     let mut order = Vec::with_capacity(k);
-    let mut valid = true;
     while order.len() < k {
         let mut pick = None;
         while let Some(Reverse(u)) = free.pop() {
@@ -1037,7 +1315,6 @@ fn greedy(k: usize, var_start: &[u32], nsplit: &[u32], local: &[u32]) -> (Vec<u3
             }
         }
         let Some(u) = pick else {
-            valid = false;
             break;
         };
         let ui = u as usize;
@@ -1086,10 +1363,27 @@ fn greedy(k: usize, var_start: &[u32], nsplit: &[u32], local: &[u32]) -> (Vec<u3
             }
         }
     }
-    if !valid {
-        order.extend((0..k as u32).filter(|&u| !applied[u as usize]));
+    if order.len() == k {
+        return Pass::Order(order);
     }
-    (order, valid)
+    let rest: Vec<u32> = (0..k as u32).filter(|&u| !applied[u as usize]).collect();
+    let blocker = rest
+        .iter()
+        .map(|&u| {
+            let ui = u as usize;
+            pocc[pstart[ui] as usize..pstart[ui + 1] as usize]
+                .iter()
+                .copied()
+                .filter(|&j| !sat[j as usize] && punapplied[j as usize] == 1)
+                .min_by_key(|&j| (pos(j as usize).len(), neg(j as usize).len(), j))
+                .expect("an update left at a dead end is blocked")
+        })
+        .collect();
+    Pass::Stuck(Stuck {
+        prefix: order,
+        rest,
+        blocker,
+    })
 }
 
 /// Exact synthesis on the A-B rules: an order of `0..num_updates` that satisfies the A-B rule
@@ -1104,10 +1398,12 @@ fn greedy(k: usize, var_start: &[u32], nsplit: &[u32], local: &[u32]) -> (Vec<u3
 /// The stringent graph is decomposed into strongly connected components first (repeatedly,
 /// until each remaining component is irreducible); a greedy order settles a component when it
 /// can, and otherwise the solver gets the rules that its candidate order violates, a few at a
-/// time, until a candidate satisfies every rule or the rules given admit no order. On an
-/// unsatisfiable rule set the error names a subset of the rules given to the solver for the
-/// first unsatisfiable component that is unsatisfiable on its own, shrunk by chunked deletion
-/// within a bounded number of further conflicts.
+/// time, until a candidate satisfies every rule or the rules given admit no order. With
+/// [`AbSearch::Learn`] the greedy order goes on from its dead ends instead, learning an A-B rule
+/// at each, and the solver takes over only when `max_dead_ends` runs out. On an unsatisfiable
+/// rule set the error names a subset of the rules given to the solver (or behind the learn
+/// search's proof) for the first unsatisfiable component that is unsatisfiable on its own,
+/// shrunk by chunked deletion within a bounded number of further conflicts.
 pub fn synthesize_ab(
     db: &ClauseDb,
     num_updates: usize,
@@ -1137,7 +1433,12 @@ pub fn synthesize_ab_tuned(
         0 => u64::MAX,
         m => m,
     };
-    let mut engine = Engine::new(&rules, n, *tuning, limit);
+    let max_dead_ends = match opts.max_dead_ends {
+        0 => u64::MAX,
+        m => m,
+    };
+    let search = (opts.search, max_dead_ends);
+    let mut engine = Engine::new(&rules, n, *tuning, limit, search.0, search.1);
     let mut in_rule = vec![false; n];
     for &c in &active {
         for &u in rules.all(c) {
@@ -1172,7 +1473,8 @@ pub fn synthesize_ab_tuned(
                     .map(|&c| rules.all(c).len() as u64)
                     .sum::<u64>();
             let work = size.saturating_mul(64).saturating_add(100_000_000);
-            let (clauses, minimal) = shrink(&rules, n, *tuning, updates, clauses, budget, work);
+            let (clauses, minimal) =
+                shrink(&rules, n, *tuning, search, updates, clauses, budget, work);
             Err(AbError::Unsatisfiable {
                 clauses: clauses.into_iter().map(|c| c as usize).collect(),
                 minimal,
@@ -1190,16 +1492,18 @@ pub fn synthesize_ab_tuned(
 /// satisfiable. Conflicts are bounded by `budget`, and the size of the inputs solved (updates
 /// plus literals, summed over the attempts) by `work`, since satisfiable attempts can cost much
 /// time without a conflict; when either runs out the current set is returned with `false`.
+#[allow(clippy::too_many_arguments)]
 fn shrink(
     rules: &Rules,
     n: usize,
     tuning: AbTuning,
+    (search, max_dead_ends): (AbSearch, u64),
     mut updates: Vec<u32>,
     mut cur: Vec<u32>,
     budget: u64,
     work: u64,
 ) -> (Vec<u32>, bool) {
-    let mut engine = Engine::new(rules, n, tuning, budget);
+    let mut engine = Engine::new(rules, n, tuning, budget, search, max_dead_ends);
     let mut spent = 0u64;
     let mut chunk = cur.len().div_ceil(2).max(1);
     loop {

@@ -23,8 +23,8 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 TABLES = ROOT / "eval" / "tables"
 
-ORDER = ["stringent", "decomposition", "greedy", "solver"]
-CYCLIC = ["decomposition", "greedy", "solver", "none", "conflict-budget"]
+ORDER = ["stringent", "decomposition", "greedy", "learn", "solver"]
+CYCLIC = ["decomposition", "greedy", "learn", "solver", "none", "conflict-budget"]
 ANALYSED = ORDER + ["none"]
 NOT_ANALYSED = ["cube-budget", "node-budget", "time-cap", "error"]
 BGP_SCENARIOS = ["fm2scrr", "scrr2fm", "fm2mcrr", "mcrr2fm", "fm2msrr", "acquisition", "split"]
@@ -393,6 +393,116 @@ def e3_tables(fb):
 
 
 # ---------------------------------------------------------------------------------------------
+# The learn search against the solver search (eval.py learn)
+
+# (outcome of the learn search, row label)
+LEARN_ROWS = [("decomposition", "order: decomposition"), ("greedy", "order: greedy order"),
+              ("learn", "order: learning"), ("solver", "order: solver (hand-over)"),
+              ("none", "no safe order (proof)")]
+GRAPH_BINS = [("2", 2, 2), ("3", 3, 3), ("4", 4, 4), ("5–10", 5, 10), ("11–100", 11, 100),
+              ("> 100", 101, math.inf)]
+
+
+def search_of(rec, s):
+    return rec[s].get("search") or {}
+
+
+def learn_tables(recs):
+    tables = []
+    groups = [(label, [r for r in recs if r["outcome"] == o]) for o, label in LEARN_ROWS]
+    groups = [(label, g) for label, g in groups if g] + [("all", recs)]
+
+    def graphs(r, s="learn"):
+        return search_of(r, s).get("graphs")
+
+    top = sorted(recs, key=lambda r: (-(graphs(r) or 0), r["id"]))[:5]
+    t = Table("learn_graphs",
+              "Dependency graphs explored before the order (or before the proof that there is "
+              "none), learn search, on every input with cyclic stringent rules",
+              ["outcome", "inputs"] + [f"{b} graphs" for b, _, _ in GRAPH_BINS]
+              + ["median", "max", "solver search: median", "solver search: max"],
+              "Graphs: the stringent graph (cyclic on every one of these inputs), the decomposed "
+              "graph when the decomposition settled a rule, then one candidate order of all "
+              "updates per pass of Kahn's loop on the A-B rules (the first, then one per dead "
+              "end that is not the proof). Under the solver search each solver round that "
+              "returns an order is a candidate instead of a dead end. Most graphs: "
+              + "; ".join(f"`{r['id']}` ({graphs(r)}, solver search {graphs(r, 'solver')})"
+                          for r in top) + ".")
+    for label, g in groups:
+        gs = [graphs(r) for r in g]
+        t.add(label, fmt_int(len(g)),
+              *[fmt_int(sum(1 for x in gs if x is not None and lo <= x <= hi))
+                for _, lo, hi in GRAPH_BINS],
+              fmt_int(median(gs)), fmt_int(max((x for x in gs if x is not None), default=None)),
+              fmt_int(median(graphs(r, "solver") for r in g)),
+              fmt_int(max((graphs(r, "solver") or 0 for r in g), default=None)))
+    tables.append(t)
+
+    t = Table("learn_work", "The learn search against the solver search, on the same inputs",
+              ["outcome", "inputs", "same verdict", "same order", "hand-overs",
+               "dead ends: median", "max", "learnt rules: max", "solver search conflicts: median",
+               "max", "fallback time: median", "max", "solver search: median", "max",
+               "orders walked", "violated"],
+              "The outcome is the learn search's; the solver search ran on the same generated "
+              "input, right after it, and gave the corpus run's verdict on every input. *Same "
+              "order*: the two searches returned the same sequence. Fallback times are "
+              "`cursor synth`'s own measurement of the fallback (`--summary`), one run each. An "
+              "order of the learn search that differs from the solver search's is walked "
+              "concretely (every configuration along it, every property checked).")
+    for label, g in groups:
+        def ok(r):
+            return (r["learn"]["outcome"] in ORDER) == (r["solver"]["outcome"] in ORDER)
+        de = [search_of(r, "learn").get("dead_ends") for r in g]
+        lr = [search_of(r, "learn").get("learnt_rules") for r in g]
+        cf = [r["solver"].get("fb_conflicts") for r in g]
+        tl = [r["learn"].get("fb_s") for r in g]
+        ts = [r["solver"].get("fb_s") for r in g]
+        w = [r["walk"] for r in g if r.get("walk")]
+        with_order = [r for r in g if "same_order" in r]
+        t.add(label, fmt_int(len(g)), fmt_int(sum(1 for r in g if ok(r))),
+              fmt_int(sum(1 for r in with_order if r["same_order"])) if with_order else "",
+              fmt_int(sum(search_of(r, "learn").get("handoffs") or 0 for r in g)),
+              fmt_int(median(de)), fmt_int(max((x or 0 for x in de), default=None)),
+              fmt_int(max((x or 0 for x in lr), default=None)),
+              fmt_int(median(cf)), fmt_int(max((x or 0 for x in cf), default=None)),
+              fmt_time(median(tl)), fmt_time(max((x for x in tl if x is not None), default=None)),
+              fmt_time(median(ts)), fmt_time(max((x for x in ts if x is not None), default=None)),
+              fmt_int(len(w)), fmt_int(sum(x.get("violated") or 0 for x in w)))
+    tables.append(t)
+
+    none = [r for r in recs if r["outcome"] == "none"]
+    if none:
+        t = Table("learn_proofs", "Proofs that no safe order exists: learn search and solver "
+                  "search",
+                  ["inputs", "learnt rules: median", "max", "rules behind the proof: median",
+                   "max", "after shrinking: median", "max", "minimal",
+                   "solver search, after shrinking: median", "max", "minimal", "smaller",
+                   "same size", "larger"],
+                  "*Rules behind the proof*: the original rules that the learn search's proof "
+                  "rests on (the blockers of the last knot, learnt rules replaced by the rules "
+                  "they were learnt from). Both searches then shrink their set by deletion; "
+                  "*smaller*, *same size* and *larger* compare the learn search's shrunk set "
+                  "with the solver search's.")
+        pr = [search_of(r, "learn").get("proof_rules") for r in none]
+        lr = [search_of(r, "learn").get("learnt_rules") for r in none]
+        cl = [(r["learn"].get("conflict") or {}).get("rules") for r in none]
+        cs = [(r["solver"].get("conflict") or {}).get("rules") for r in none]
+        pairs = [(a, b) for a, b in zip(cl, cs) if a is not None and b is not None]
+        t.add(fmt_int(len(none)), fmt_int(median(lr)), fmt_int(max(x or 0 for x in lr)),
+              fmt_int(median(pr)), fmt_int(max(x or 0 for x in pr)), fmt_int(median(cl)),
+              fmt_int(max((x for x in cl if x is not None), default=None)),
+              fmt_int(sum(1 for r in none if (r["learn"].get("conflict") or {}).get("minimal"))),
+              fmt_int(median(cs)), fmt_int(max((x for x in cs if x is not None), default=None)),
+              fmt_int(sum(1 for r in none
+                          if (r["solver"].get("conflict") or {}).get("minimal"))),
+              fmt_int(sum(1 for a, b in pairs if a < b)),
+              fmt_int(sum(1 for a, b in pairs if a == b)),
+              fmt_int(sum(1 for a, b in pairs if a > b)))
+        tables.append(t)
+    return tables
+
+
+# ---------------------------------------------------------------------------------------------
 # E1: scaling
 
 
@@ -573,11 +683,14 @@ def main():
     scale = load(results, "scale")
     igp_scale = load(results, "igp-scale")
     smt = load(results, "smt")
+    learn = load(results, "learn")
     tables = []
     if corpus:
         tables += e2_tables(corpus)
     if fb:
         tables += e3_tables(fb)
+    if learn:
+        tables += learn_tables(learn)
     tables += e1_tables(scale, igp_scale, smt, corpus)
     for t in tables:
         t.write()
