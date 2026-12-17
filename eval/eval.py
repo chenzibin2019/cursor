@@ -16,6 +16,10 @@ Abilene, power-law and Topology Zoo topologies); no rule set is built by hand.
   scale      E1a. The seven BGP scenarios on ba:<n>:3 for growing n, timed runs with phases.
   igp-scale  E1b. double-igp with one waypoint flow on ba:<n>:2 for growing n.
   smt        E1d. Z3 on the rules of the scale inputs of seed 0: the paper's plain SMT route.
+  heuristic  E4. What the stringent rules save: fm2msrr and fm2scrr on ba:<n>:3 for growing n,
+             CURSOR as built against a solver alone on the same rules (the built-in solver
+             with `--solver-only`, and Z3 on the paper's plain formula), each solver until it
+             exceeds --solver-cap (600 s).
   smoke      A few inputs whose results the README states, checked against it.
 
 Times: the engine time is `cursor synth`'s own measurement of the synthesis (the `--summary`
@@ -172,6 +176,15 @@ def igp_scale_inputs(sizes, seeds):
         for seed in range(seeds):
             yield make_input("igp-scale", "double-igp", f"ba:{n}:2", f"ba:{n}:2", "power-law",
                              "flows", seed, flows=1, n=n)
+
+
+# E4: what the stringent rules save over a solver alone. Routers of the size series (ba:<n>:3,
+# seed 0, reachability): the solvers run until they exceed --solver-cap, CURSOR at every size.
+HEURISTIC_SIZES = [50, 100, 142, 200, 320, 450, 640, 775, 1000, 1200, 1415, 1700, 2000, 2300,
+                   2600, 3000, 3500, 4000, 4500, 5000]
+HEURISTIC_SCENARIOS = ["fm2msrr", "fm2scrr"]
+HEURISTIC_CAP = 600.0  # seconds a solver may take
+FAST_RUN = 10.0  # seconds; a solver run shorter than this is repeated (--reps)
 
 
 # ---------------------------------------------------------------------------------------------
@@ -358,22 +371,32 @@ def z3_version(z3):
         return None
 
 
-def run_z3(z3, smt2, tmp, cap, mem_gb):
+Z3_STAT_RE = re.compile(r":(time|total-time|max-memory|decisions|conflicts|arith-pivots)\s+"
+                        r"([0-9.]+)")
+
+
+def run_z3(z3, smt2, tmp, cap, mem_gb, stats=False):
     """Z3 on an SMT-LIB file: its verdict (sat, unsat, or over: the cap, the memory limit or no
-    answer), wall time including reading the file, and peak memory."""
+    answer), wall time including reading the file, and peak memory. With `stats`, Z3 also
+    prints its statistics (-st), and a few of them are kept."""
     outp = tmp / "z3.out"
+    cmd = [z3, "-smt2", *(["-st"] if stats else []), str(smt2)]
     with open(outp, "w") as fo:
-        r = run_process([z3, "-smt2", str(smt2)], cap=cap, mem_bytes=int(mem_gb * 2**30),
-                        stdout=fo, stderr=subprocess.STDOUT)
-    first = outp.read_text(errors="replace").strip().splitlines()
+        r = run_process(cmd, cap=cap, mem_bytes=int(mem_gb * 2**30), stdout=fo,
+                        stderr=subprocess.STDOUT)
+    text = outp.read_text(errors="replace")
+    first = text.strip().splitlines()
     verdict = first[0].strip() if first else ""
     if r["code"] is None:
         verdict = "over-cap"
     elif verdict not in ("sat", "unsat"):
         verdict = "failed"
-    return {"verdict": verdict, "s": r["wall_s"], "rss_kb": r["rss_kb"],
-            "smt2_bytes": smt2.stat().st_size,
-            "detail": None if verdict in ("sat", "unsat") else " ".join(first)[:300]}
+    res = {"verdict": verdict, "s": r["wall_s"], "rss_kb": r["rss_kb"],
+           "smt2_bytes": smt2.stat().st_size,
+           "detail": None if verdict in ("sat", "unsat") else " ".join(first)[:300]}
+    if stats and verdict in ("sat", "unsat"):
+        res["stats"] = {k: float(v) for k, v in Z3_STAT_RE.findall(text)}
+    return res
 
 
 MODEL_RE = re.compile(r"\(define-fun x(\d+) \(\) Int\s+(?:\(- (\d+)\)|(\d+))\s*\)")
@@ -708,19 +731,25 @@ def run_igp_scale(args):
         timed(inp, sink, args.reps, SAFETY_CAP, f"[{k}/{len(todo)}]")
 
 
+def z3_floor(z3):
+    """Z3's time on a trivial formula: starting the process, the floor under every Z3 time.
+    Measured once into z3-floor.json."""
+    floor = RESULTS / "z3-floor.json"
+    if floor.exists():
+        return
+    with tempfile.TemporaryDirectory(prefix="cursor-eval-") as d:
+        f = Path(d) / "trivial.smt2"
+        f.write_text("(set-logic QF_IDL)\n(declare-const x0 Int)\n(check-sat)\n")
+        times = sorted(run_z3(z3, f, Path(d), 60, 1)["s"] for _ in range(7))
+    floor.write_text(json.dumps({"median_s": times[3], "runs_s": times}) + "\n")
+    log(f"Z3 on a trivial formula: {times[3] * 1000:.1f} ms (median of 7)")
+
+
 def run_smt(args):
     if not args.z3:
         sys.exit("eval.py smt: needs --z3")
     sink = Sink("smt")
-    floor = RESULTS / "z3-floor.json"
-    if not floor.exists():
-        # Z3's time on a trivial formula: starting the process, the floor under every Z3 time.
-        with tempfile.TemporaryDirectory(prefix="cursor-eval-") as d:
-            f = Path(d) / "trivial.smt2"
-            f.write_text("(set-logic QF_IDL)\n(declare-const x0 Int)\n(check-sat)\n")
-            times = sorted(run_z3(args.z3, f, Path(d), 60, 1)["s"] for _ in range(7))
-        floor.write_text(json.dumps({"median_s": times[3], "runs_s": times}) + "\n")
-        log(f"smt: Z3 on a trivial formula: {times[3] * 1000:.1f} ms (median of 7)")
+    z3_floor(args.z3)
     over = {}  # configuration -> the size at which Z3 first exceeded its cap
     for rec in load("smt"):
         if rec["z3"]["verdict"] in ("over-cap", "failed"):
@@ -750,6 +779,124 @@ def run_smt(args):
             sink.write(rec)
             log(f"smt {rec['id']}: {rec.get('rules')} rules, z3 {rec['z3']['verdict']} "
                 f"{rec['z3']['s']:.2f} s, peak {rec['z3']['rss_kb'] // 1024} MiB")
+
+
+SOLVER_ONLY_FLAGS = ["--solver-only", "--max-conflicts", "0"]
+SOLVED = ORDER + ["none"]
+
+
+def repeat(run, reps, ok, seconds):
+    """Up to `reps` results of `run()`; stops after a result that is not `ok` or that took
+    over FAST_RUN seconds (a long run is measured well enough once)."""
+    out = []
+    for _ in range(reps):
+        out.append(run())
+        if not ok(out[-1]) or seconds(out[-1]) > FAST_RUN:
+            break
+    return out
+
+
+def run_heuristic(args):
+    """E4. Per scenario and size (ba:<n>:3, seed 0, reachability): CURSOR as built, where the
+    stringent rules order the updates; the built-in solver alone (`--solver-only`: every A-B
+    rule at once, without the level-based synthesis or the steps of the exact search that come
+    before its solver); and Z3 alone on the paper's plain formula of the same rules (`--smt2`).
+    A solver that exceeds --solver-cap (or fails) at one size is not run at larger sizes of
+    that scenario; CURSOR runs at every size."""
+    if not args.z3:
+        sys.exit("eval.py heuristic: needs --z3")
+    sink = Sink("heuristic")
+    z3_floor(args.z3)
+    stopped = {}  # (scenario, solver) -> the smallest size at which it did not finish
+    for rec in load("heuristic"):
+        for solver in ("solver_only", "z3"):
+            if (rec.get(solver) or {}).get("finished") is False:
+                key = (rec["scenario"], solver)
+                stopped[key] = min(stopped.get(key, rec["n"]), rec["n"])
+    for sc in args.scenarios:
+        for n in args.sizes:
+            inp = make_input("heuristic", sc, f"ba:{n}:3", f"ba:{n}:3", "power-law", "reach", 0,
+                             n=n)
+            if inp["id"] in sink.done or (args.filter and not re.search(args.filter, inp["id"])):
+                continue
+            with tempfile.TemporaryDirectory(prefix="cursor-eval-") as d:
+                tmp = Path(d)
+                counts = generate(inp, tmp / "in.json", tmp)
+                rec = instance_record(inp, counts)
+                if "gen_error" in counts:
+                    rec["outcome"] = "n/a"
+                    sink.write(rec)
+                    log(f"heuristic {inp['id']}: generation failed: {counts['gen_error']}")
+                    continue
+                inst = tmp / "in.json"
+                # CURSOR as built.
+                runs = repeat(lambda: synthesize(inst, tmp, [], cap=SAFETY_CAP), args.reps,
+                              lambda r: r["outcome"] in SOLVED, lambda r: 0)
+                rec.update(runs[0])
+                rec["reps"] = [{k: r.get(k) for k in ("engine_s", "wall_s", "rss_kb", "phases")}
+                               for r in runs]
+                # The built-in solver alone.
+                key = (sc, "solver_only")
+                if key in stopped and n > stopped[key]:
+                    rec["solver_only"] = {"finished": None, "not_run_after": stopped[key]}
+                else:
+                    so = repeat(lambda: synthesize(inst, tmp, SOLVER_ONLY_FLAGS,
+                                                   cap=args.solver_cap),
+                                args.reps, lambda r: r["outcome"] in SOLVED,
+                                lambda r: r["wall_s"])
+                    first = so[0]
+                    rec["solver_only"] = {
+                        "finished": first["outcome"] in SOLVED,
+                        **{k: first.get(k) for k in (
+                            "outcome", "code", "levels", "fb_conflicts", "fb_solver_rules",
+                            "fb_solver_updates", "fb_stats", "message")},
+                        "reps": [{k: r.get(k) for k in ("engine_s", "wall_s", "rss_kb", "fb_s",
+                                                         "phases")} for r in so],
+                    }
+                    if not rec["solver_only"]["finished"]:
+                        stopped[key] = n
+                # Z3 alone, on the paper's formula of the same rules.
+                key = (sc, "z3")
+                if key in stopped and n > stopped[key]:
+                    rec["z3"] = {"finished": None, "not_run_after": stopped[key]}
+                else:
+                    smt2 = tmp / "rules.smt2"
+                    synthesize(inst, tmp, ["--smt2", str(smt2)], stats=False)
+                    inst.unlink()  # room for Z3 at the largest sizes
+                    zs = repeat(lambda: run_z3(args.z3, smt2, tmp, args.solver_cap,
+                                               args.z3_mem_gb, stats=True),
+                                args.reps, lambda z: z["verdict"] in ("sat", "unsat"),
+                                lambda z: z["s"])
+                    rec["z3"] = dict(zs[0])
+                    rec["z3"]["finished"] = zs[0]["verdict"] in ("sat", "unsat")
+                    rec["z3"]["reps_s"] = [z["s"] for z in zs]
+                    if rec["z3"]["finished"]:
+                        ours = "unsat" if rec["outcome"] == "none" else "sat"
+                        rec["z3"]["agrees"] = rec["z3"]["verdict"] == ours
+                    else:
+                        stopped[key] = n
+            sink.write(rec)
+            so, z = rec["solver_only"], rec["z3"]
+            so_s = so["reps"][0]["wall_s"] if so.get("reps") else None
+            log(f"heuristic {rec['id']}: {rec.get('updates')} updates, {rec.get('rules')} rules; "
+                f"CURSOR {rec['outcome']}, engine {rec.get('engine_s')} s, whole run "
+                f"{rec.get('wall_s'):.2f} s; solver alone {show_solver(so, so_s)}; "
+                f"Z3 {show_solver(z, z.get('s'))}")
+            if z.get("agrees") is False:
+                raise SystemExit(f"{rec['id']}: Z3 says {z['verdict']}, CURSOR {rec['outcome']}")
+            if so.get("finished"):
+                want = "none" if rec["outcome"] == "none" else "solver"
+                if so["outcome"] != want:
+                    raise SystemExit(f"{rec['id']}: the solver alone ends with {so['outcome']}, "
+                                     f"CURSOR with {rec['outcome']}")
+
+
+def show_solver(v, seconds):
+    if v.get("finished") is None:
+        return f"not run (did not finish at {v['not_run_after']} routers)"
+    if v["finished"]:
+        return f"{seconds:.3f} s (whole process)"
+    return f"did not finish ({seconds:.0f} s)"
 
 
 def run_smoke(args):
@@ -815,16 +962,21 @@ def run_smoke(args):
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("experiment",
-                    choices=["corpus", "fallback", "scale", "igp-scale", "smt", "smoke", "env"])
+                    choices=["corpus", "fallback", "scale", "igp-scale", "smt", "heuristic",
+                             "smoke", "env"])
     ap.add_argument("--filter", help="only inputs whose id matches this regular expression")
     ap.add_argument("--reps", type=int, help="timed runs per input (scale 5, igp-scale 3, "
-                    "fallback 3)")
+                    "fallback 3, heuristic 3)")
     ap.add_argument("--seeds", type=int, help="seeds per size (scale 3, igp-scale 5)")
     ap.add_argument("--sizes", type=int, nargs="+", help="router counts of the size series")
     ap.add_argument("--one-thread-at", type=int, nargs="*", default=[1000],
                     help="scale: sizes also run on one thread (default 1000)")
     ap.add_argument("--z3", default=os.environ.get("Z3"), help="Z3 binary (or $Z3)")
     ap.add_argument("--z3-cap", type=float, default=300.0, help="seconds Z3 may take (300)")
+    ap.add_argument("--solver-cap", type=float, default=HEURISTIC_CAP,
+                    help="heuristic: seconds each solver may take (600)")
+    ap.add_argument("--scenarios", nargs="+", default=HEURISTIC_SCENARIOS,
+                    help="heuristic: scenarios (fm2msrr fm2scrr)")
     ap.add_argument("--z3-mem-gb", type=float, default=12.0, help="memory Z3 may use (12)")
     ap.add_argument("--walk-max", type=int, default=25000,
                     help="fallback: walk orders of at most this many updates (25000)")
@@ -845,7 +997,8 @@ def main():
     if env["dirty"]:
         log("eval.py: note: the working tree has uncommitted changes to tracked files")
     defaults = {"scale": (5, 3, SCALE_SIZES), "igp-scale": (3, 5, IGP_SCALE_SIZES),
-                "fallback": (3, None, None), "smt": (None, None, SCALE_SIZES)}
+                "fallback": (3, None, None), "smt": (None, None, SCALE_SIZES),
+                "heuristic": (3, None, HEURISTIC_SIZES)}
     reps, seeds, sizes = defaults.get(args.experiment, (None, None, None))
     args.reps = args.reps or reps
     args.seeds = args.seeds or seeds
@@ -856,6 +1009,7 @@ def main():
         "scale": run_scale,
         "igp-scale": run_igp_scale,
         "smt": run_smt,
+        "heuristic": run_heuristic,
         "smoke": run_smoke,
         "env": lambda a: log(json.dumps(env, indent=2)),
     }[args.experiment](args)
