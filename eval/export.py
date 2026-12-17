@@ -66,8 +66,8 @@ RESULT_COLUMNS = [
                 "solver after a hand-over); none: no "
                 "safe order exists (exit 5); conflict-budget: the fallback's conflict budget; "
                 "cube-budget, node-budget: a budget of the analysis (exit 1); time-cap: over the "
-                "time limit (60 s per corpus input; corpus_unlimited.csv: over the first pass's "
-                "600 s, not yet run in the second); memory-cap (corpus_unlimited.csv): stopped "
+                "time limit (60 s per corpus input; corpus_unlimited.csv: still running at the "
+                "limit of its pass, cap_s, and not yet run in the next); memory-cap (corpus_unlimited.csv): stopped "
                 "at the resident-memory limit; signal: died of a signal it was not sent; "
                 "unsafe-end: the end configuration is unsafe (exit 3); n/a: cursor gen cannot "
                 "build the input; error: anything else"),
@@ -97,16 +97,24 @@ RESULT_COLUMNS = [
                                     "the safety cap (600 s), the first attempt's outcome and "
                                     "wall time"),
     ("cap_s", "corpus_unlimited.csv, corpus_end_to_end.csv: the time limit of the run, seconds "
-              "(600 in the first pass, empty in the second: none); a run that finished within "
-              "it is the same as one without"),
+              "(600 in the first pass, then 3600, then 21600, empty in the last: none); a run "
+              "that finished within it is the same as one without"),
     ("tasks_at_stop", "corpus_unlimited.csv: for a run stopped at the time or memory limit, its "
-                      "threads then (1: past the analysis's thread pool, building the rules or "
-                      "in the fallback)"),
+                      "threads then (1: past the analysis's thread pool, normalizing the rules "
+                      "or in the fallback)"),
+    ("phase_at_stop", "corpus_unlimited.csv, corpus_end_to_end.csv: for a run stopped at the "
+                      "time or memory limit, where it was: analysis (more than one thread), "
+                      "and past it, by a stack sample, normalize (removing the rules that "
+                      "shorter rules imply), levels (Kahn's algorithm on the stringent rules), "
+                      "fallback (the exact search on the A-B rules), check or other; empty "
+                      "when there is no sample"),
     ("attempt1_*, attempt2_*", "corpus_unlimited.csv, corpus_end_to_end.csv: the earlier "
                                "attempts of an input that ran again, in order: over the node "
-                               "budget or the memory, again on one thread with 2^28 nodes; over "
-                               "the first pass's 600 s, again without a time limit. Each with "
-                               "its outcome, wall_s, rss_kb, threads, cap_s and tasks_at_stop"),
+                               "budget or the memory, again on one thread with 2^28 nodes; "
+                               "still running at the limit of its pass, again from the start "
+                               "with the next limit (600 s, 3600 s, 21600 s, none). Each with "
+                               "its outcome, wall_s, rss_kb, threads, cap_s, tasks_at_stop and "
+                               "phase_at_stop"),
     ("same_order", "learn.csv: both searches of the fallback returned the same sequence"),
 ]
 

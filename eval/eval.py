@@ -23,15 +23,19 @@ Abilene, power-law and Topology Zoo topologies); no rule set is built by hand.
              limits: no cube or conflict limit, and the node budget at 2^27 (four times the
              default; it also decides when an IGP task collects garbage, so it cannot go away).
              Only the machine's memory bounds a run: a watchdog stops a run whose resident
-             memory passes --rss-cap-gib. Two passes, so that no input holds up the others: the
+             memory passes --rss-cap-gib. In passes, so that no input holds up the others: the
              first gives every input --first-cap seconds (600), cheapest first (the inputs over
-             the cube budget, then over the node budget, then over the time limit); a run that
-             ends over the node budget or the memory then runs once more on one thread with a
-             budget of 2^28, so that its largest task has the memory to itself; the second pass
-             runs every input still running at the cap again without a time limit, those
-             stopped in the analysis first and those stopped after it (building the rules, or
-             in the exact search of the fallback, which can take exponential time) last. A
-             record that replaces another lists the earlier attempts.
+             the cube budget, then over the node budget, then over the time limit); each later
+             pass runs every input still running at the last pass's limit again, from the
+             start, with the next limit of --late-caps (1 h, then 6 h, then none). In each,
+             those stopped in the analysis come first, then those stopped while normalizing the
+             rules, and those stopped in the exact search of the fallback, which can take
+             exponential time, last. After each pass, a run that ended over the node budget or
+             the memory runs once more, with that pass's limit, on one thread with a budget of
+             2^28, so that its largest task has the memory to itself. Where a stopped run was
+             comes from its thread count (one thread left: past the analysis) and, past the
+             analysis, from a stack sample by gdb, when there is one. A record that replaces
+             another lists the earlier attempts.
   fallback   E3. Every corpus input whose stringent rules are cyclic, again: timed runs, the
              rule list (which property instances the cycles come from), Z3 on the paper's
              formula (--z3) and a concrete walk of the order (test code that the tool does not
@@ -115,9 +119,21 @@ UNLIMITED_CUBES = 10**12
 UNLIMITED_NODES = 2**27
 UNLIMITED_NODES_ONE_THREAD = 2**28
 UNLIMITED_FIRST_CAP = SAFETY_CAP  # seconds per input in the first pass of corpus-unlimited
+UNLIMITED_LATE_CAPS = (3600.0, 21600.0, 0.0)  # the later passes' limits (0: none)
 RSS_CAP_GIB = 13.0  # of the 16 GB of the machine the rerun ran on
 # What an attempt that a later record replaces keeps of itself (corpus-unlimited).
-ATTEMPT_KEYS = ("outcome", "wall_s", "rss_kb", "threads", "cap_s", "tasks_at_stop")
+ATTEMPT_KEYS = ("outcome", "wall_s", "rss_kb", "threads", "cap_s", "tasks_at_stop",
+                "phase_at_stop")
+# Where a stopped `cursor synth` past its analysis was, by the functions on its stack: the first
+# phase with a function there (see synthesize_with in crates/cursor-core/src/pipeline.rs).
+STACK_PHASES = (
+    ("normalize", ("ClauseDb::normalize", "ClauseDb::remove_subsumed")),
+    ("fallback", ("cursor_rules::ab::", "cursor_rules::sat::", "cursor_rules::acyclic::")),
+    ("levels", ("synthesize_levels",)),
+    ("check", ("check_sequence",)),
+)
+# The order in which a later pass of corpus-unlimited runs the inputs, by where they stopped.
+PHASE_RANK = {"analysis": 0, "normalize": 1, "fallback": 3}
 SLOW_RUN = 10.0  # seconds; E3 gives an input whose run takes longer one timed run, not three
 
 
@@ -231,18 +247,38 @@ def resident_kb(pid):
     return 0
 
 
+def stack_phase(pid):
+    """Where the `cursor synth` process `pid`, past its analysis, is: the phase of STACK_PHASES
+    of a stack sample by gdb ("other" for none of them), or None without gdb or a sample."""
+    gdb = shutil.which("gdb")
+    if not gdb:
+        return None
+    try:
+        out = subprocess.run([gdb, "-batch", "-p", str(pid), "-ex", "bt 40"], cwd=ROOT,
+                             stdin=subprocess.DEVNULL, capture_output=True, text=True,
+                             timeout=60).stdout
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if not re.search(r"^#0 ", out, re.M):
+        return None
+    return next((phase for phase, marks in STACK_PHASES if any(m in out for m in marks)),
+                "other")
+
+
 def run_process(cmd, cap=None, mem_bytes=None, stdout=None, stderr=None, cwd=ROOT,
-                rss_cap_kb=None):
+                rss_cap_kb=None, probe=False):
     """Runs `cmd` to completion and returns its exit code (None when stopped by `cap` seconds or
     by `rss_cap_kb` of resident memory; `stopped` says which, and `tasks_at_stop` how many
-    threads the process had then), its wall time and its peak resident set size in KiB. stdout
-    and stderr go to the given open files, or nowhere."""
+    threads the process had then), its wall time (of a stopped run: until the stop) and its
+    peak resident set size in KiB. With `probe`, a stopped run with one thread left is sampled
+    first (`phase_at_stop`, stack_phase). stdout and stderr go to the given open files, or
+    nowhere."""
     preexec = None
     if mem_bytes:
         def preexec():
             resource.setrlimit(resource.RLIMIT_AS, (mem_bytes, mem_bytes))
     lock = threading.Lock()
-    state = {"done": False, "killed": None, "tasks": None}
+    state = {"done": False, "killed": None, "tasks": None, "phase": None, "stop": None}
     t0 = time.perf_counter()
     p = subprocess.Popen(cmd, cwd=cwd, stdin=subprocess.DEVNULL,
                          stdout=stdout if stdout else subprocess.DEVNULL,
@@ -252,13 +288,17 @@ def run_process(cmd, cap=None, mem_bytes=None, stdout=None, stderr=None, cwd=ROO
         with lock:
             if not state["done"] and not state["killed"]:
                 state["killed"] = why
+                state["stop"] = time.perf_counter()
                 # cursor synth runs its analysis on a thread pool that it drops afterwards: one
-                # thread left means the run was past the analysis (building the rules from the
-                # cubes, or in the fallback).
+                # thread left means the run was past the analysis (normalizing the rules, or in
+                # the fallback).
                 try:
                     state["tasks"] = len(os.listdir(f"/proc/{p.pid}/task"))
                 except OSError:
                     pass
+                if probe and state["tasks"] is not None:
+                    state["phase"] = (stack_phase(p.pid) if state["tasks"] == 1
+                                      else "analysis")
                 p.kill()
 
     timer = threading.Timer(cap, kill, ("time",)) if cap else None
@@ -284,6 +324,8 @@ def run_process(cmd, cap=None, mem_bytes=None, stdout=None, stderr=None, cwd=ROO
     wall = time.perf_counter() - t0
     with lock:
         state["done"] = True
+        if state["stop"] is not None:
+            wall = state["stop"] - t0
     if timer:
         timer.cancel()
     if watchdog:
@@ -291,7 +333,7 @@ def run_process(cmd, cap=None, mem_bytes=None, stdout=None, stderr=None, cwd=ROO
     p.returncode = os.waitstatus_to_exitcode(status)
     code = None if state["killed"] else p.returncode
     return {"code": code, "wall_s": wall, "rss_kb": usage.ru_maxrss, "stopped": state["killed"],
-            "tasks_at_stop": state["tasks"]}
+            "tasks_at_stop": state["tasks"], "phase_at_stop": state["phase"]}
 
 
 GEN_RE = re.compile(
@@ -406,12 +448,14 @@ def classify(code, summary, stderr_text):
     raise RuntimeError(f"cursor synth exited with {code}: {stderr_text[-600:]}")
 
 
-def synthesize(instance, tmp, flags, cap=SAFETY_CAP, stats=True, out=None, rss_cap_kb=None):
+def synthesize(instance, tmp, flags, cap=SAFETY_CAP, stats=True, out=None, rss_cap_kb=None,
+               probe=False):
     """One `cursor synth` run. Returns the summary fields, the outcome, the process's wall time
     and peak memory, the phase times and counters (`--stats`) and, for no-order results, the
     conflicting rules that the message lists. With `rss_cap_kb` a run over that resident memory
     is stopped ("memory-cap"), and one that dies of a signal is recorded ("signal") rather
-    than ending the experiment."""
+    than ending the experiment. With `probe`, a stopped run records where it was
+    (`phase_at_stop`: analysis, normalize, fallback, levels, check or other)."""
     out = out or tmp / "out.json"
     if out.exists():
         out.unlink()
@@ -420,12 +464,14 @@ def synthesize(instance, tmp, flags, cap=SAFETY_CAP, stats=True, out=None, rss_c
         cmd.append("--stats")
     err = tmp / "synth.err"
     with open(err, "w") as fe:
-        r = run_process(cmd, cap=cap, stderr=fe, rss_cap_kb=rss_cap_kb)
+        r = run_process(cmd, cap=cap, stderr=fe, rss_cap_kb=rss_cap_kb, probe=probe)
     text = err.read_text(errors="replace")
     summary = parse_summary(text)
     res = {"code": r["code"], "wall_s": r["wall_s"], "rss_kb": r["rss_kb"]}
     if r["stopped"] and r["tasks_at_stop"] is not None:
         res["tasks_at_stop"] = r["tasks_at_stop"]
+    if r["stopped"] and r["phase_at_stop"]:
+        res["phase_at_stop"] = r["phase_at_stop"]
     if summary:
         res.update({k: v for k, v in summary.items() if k != "code"})
     search = parse_search(text)
@@ -827,7 +873,7 @@ def run_corpus_unlimited(args):
             rec["corpus_outcome"] = corpus[i["id"]]["outcome"]
             rec["cap_s"] = cap
             rec.update(synthesize(tmp / "in.json", tmp, inp["synth_flags"], cap=cap,
-                                  rss_cap_kb=rss))
+                                  rss_cap_kb=rss, probe=True))
         o = rec["outcome"]
         rec["graphs"] = 1 if o == "stringent" else (rec.get("search") or {}).get("graphs")
         return rec
@@ -838,7 +884,8 @@ def run_corpus_unlimited(args):
             f"{rec['graphs']} graphs, {rec.get('updates')} updates, {rec.get('rules')} rules, "
             f"engine {rec.get('engine_s') or 0:.1f} s, wall {rec['wall_s']:.1f} s, "
             f"{(rec.get('rss_kb') or 0) / 2**20:.2f} GiB"
-            + (f", {stop} thread{'s' if stop != 1 else ''} at the stop" if stop else ""))
+            + (f", {stop} thread{'s' if stop != 1 else ''} at the stop" if stop else "")
+            + (f" ({rec['phase_at_stop']})" if rec.get("phase_at_stop") else ""))
 
     def replace(rec, earlier):
         """Puts `rec` in the place of `earlier`, the record of the same input that it reruns,
@@ -860,35 +907,47 @@ def run_corpus_unlimited(args):
         if k % 20 == 0 or k == len(todo):
             log(f"corpus-unlimited: so far {dict(tally)}")
 
-    # A run over the node budget or the memory, or one that died of a signal, runs once more on
-    # one thread with twice the budget: its largest task then has the memory to itself.
-    again = [r for r in load("corpus-unlimited", committed=False)
-             if r["outcome"] in ("node-budget", "memory-cap", "signal") and r.get("threads") != 1
-             and r["id"] in by_id]
-    if again:
-        log(f"corpus-unlimited: {len(again)} inputs over the node budget or the memory, run "
-            f"again on one thread with a budget of {UNLIMITED_NODES_ONE_THREAD:,} nodes")
-    for k, r in enumerate(again, 1):
-        rec = run(by_id[r["id"]], first, one_thread=True)
-        replace(rec, r)
-        show(f"[again {k}/{len(again)}]", rec)
+    def again(cap):
+        """A run over the node budget or the memory, or one that died of a signal, runs once
+        more on one thread with twice the budget: its largest task then has the memory to
+        itself."""
+        todo = [r for r in load("corpus-unlimited", committed=False)
+                if r["outcome"] in ("node-budget", "memory-cap", "signal")
+                and r.get("threads") != 1 and r["id"] in by_id]
+        if todo:
+            log(f"corpus-unlimited: {len(todo)} inputs over the node budget or the memory, run "
+                f"again on one thread with a budget of {UNLIMITED_NODES_ONE_THREAD:,} nodes")
+        for k, r in enumerate(todo, 1):
+            rec = run(by_id[r["id"]], cap, one_thread=True)
+            replace(rec, r)
+            show(f"[again {k}/{len(todo)}]", rec)
 
-    # The second pass: every input still running at the first pass's time limit, again without
-    # one, on the threads of that attempt. Those stopped in the analysis (on its thread pool)
-    # first, those stopped after it (building the rules, or in the fallback) last: the exact
-    # search of the fallback can take exponential time, while the analysis ends at the latest at
-    # the node budget or the memory.
-    late = [r for r in load("corpus-unlimited", committed=False)
-            if r["outcome"] == "time-cap" and r.get("cap_s") and r["id"] in by_id]
-    late.sort(key=lambda r: (r.get("tasks_at_stop") == 1, cost(by_id[r["id"]])))
-    if late:
-        log(f"corpus-unlimited: {len(late)} inputs over {first:g} s, again without a time "
-            f"limit ({sum(1 for r in late if r.get('tasks_at_stop') == 1)} of them stopped "
-            "after the analysis)")
-    for k, r in enumerate(late, 1):
-        rec = run(by_id[r["id"]], None, one_thread=r.get("threads") == 1)
-        replace(rec, r)
-        show(f"[late {k}/{len(late)}]", rec)
+    def where(r):
+        """Where a stopped run was, as PHASE_RANK ranks it: before the sample, by the threads
+        alone (the analysis, or past it)."""
+        phase = r.get("phase_at_stop") or ("analysis" if r.get("tasks_at_stop") != 1 else None)
+        return PHASE_RANK.get(phase, 2)
+
+    again(first)
+    # The later passes: every input still running at the last limit runs again, from the start,
+    # with the next one, on the threads of that attempt. Those stopped in the analysis first, as
+    # it ends at the latest at the node budget or the memory; those in the exact search of the
+    # fallback, which can take exponential time, last.
+    for cap in [c or None for c in args.late_caps] if first else []:
+        late = [r for r in load("corpus-unlimited", committed=False)
+                if r["outcome"] == "time-cap" and r.get("cap_s") and r["id"] in by_id
+                and (cap is None or r["cap_s"] < cap)]
+        if not late:
+            continue
+        late.sort(key=lambda r: (where(r), cost(by_id[r["id"]])))
+        log(f"corpus-unlimited: {len(late)} inputs still running at the last limit, again "
+            f"{f'with {cap:g} s' if cap else 'without a time limit'} "
+            f"({dict(Counter(r.get('phase_at_stop') or '?' for r in late))} at the stop)")
+        for k, r in enumerate(late, 1):
+            rec = run(by_id[r["id"]], cap, one_thread=r.get("threads") == 1)
+            replace(rec, r)
+            show(f"[{f'{cap:g} s' if cap else 'no limit'} {k}/{len(late)}]", rec)
+        again(cap)
 
 
 # The fields of a corpus record that describe its input.
@@ -1200,9 +1259,12 @@ def main():
                     help="corpus, corpus-learn: seconds per input; a run over it is not "
                     "analysed (60)")
     ap.add_argument("--first-cap", type=float, default=UNLIMITED_FIRST_CAP,
-                    help="corpus-unlimited: seconds per input in the first pass; the second "
-                    f"runs the inputs over it without a time limit ({UNLIMITED_FIRST_CAP:g}; 0: "
-                    "one pass, without a time limit)")
+                    help="corpus-unlimited: seconds per input in the first pass "
+                    f"({UNLIMITED_FIRST_CAP:g}; 0: one pass, without a time limit)")
+    ap.add_argument("--late-caps", type=float, nargs="*", default=list(UNLIMITED_LATE_CAPS),
+                    help="corpus-unlimited: seconds per input in each later pass, which runs "
+                    "the inputs still running at the last limit again (0: no limit; "
+                    f"{' '.join(f'{c:g}' for c in UNLIMITED_LATE_CAPS)})")
     ap.add_argument("--rss-cap-gib", type=float, default=RSS_CAP_GIB,
                     help="corpus-unlimited: resident memory a run may reach before it is "
                     f"stopped ({RSS_CAP_GIB:g})")
