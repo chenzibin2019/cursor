@@ -66,7 +66,8 @@ RESULT_COLUMNS = [
                 "solver after a hand-over); none: no "
                 "safe order exists (exit 5); conflict-budget: the fallback's conflict budget; "
                 "cube-budget, node-budget: a budget of the analysis (exit 1); time-cap: over the "
-                "time limit (60 s per corpus input); memory-cap (corpus_unlimited.csv): stopped "
+                "time limit (60 s per corpus input; corpus_unlimited.csv: over the first pass's "
+                "600 s, not yet run in the second); memory-cap (corpus_unlimited.csv): stopped "
                 "at the resident-memory limit; signal: died of a signal it was not sent; "
                 "unsafe-end: the end configuration is unsafe (exit 3); n/a: cursor gen cannot "
                 "build the input; error: anything else"),
@@ -94,9 +95,18 @@ RESULT_COLUMNS = [
     ("first_outcome, first_wall_s", "corpus_learn.csv: for an input the corpus run decided that "
                                     "went over the time limit of the rerun and ran again with "
                                     "the safety cap (600 s), the first attempt's outcome and "
-                                    "wall time; corpus_unlimited.csv: for an input over the "
-                                    "node budget or the memory that ran again on one thread, "
-                                    "the first attempt's (also first_rss_kb)"),
+                                    "wall time"),
+    ("cap_s", "corpus_unlimited.csv, corpus_end_to_end.csv: the time limit of the run, seconds "
+              "(600 in the first pass, empty in the second: none); a run that finished within "
+              "it is the same as one without"),
+    ("tasks_at_stop", "corpus_unlimited.csv: for a run stopped at the time or memory limit, its "
+                      "threads then (1: past the analysis's thread pool, building the rules or "
+                      "in the fallback)"),
+    ("attempt1_*, attempt2_*", "corpus_unlimited.csv, corpus_end_to_end.csv: the earlier "
+                               "attempts of an input that ran again, in order: over the node "
+                               "budget or the memory, again on one thread with 2^28 nodes; over "
+                               "the first pass's 600 s, again without a time limit. Each with "
+                               "its outcome, wall_s, rss_kb, threads, cap_s and tasks_at_stop"),
     ("same_order", "learn.csv: both searches of the fallback returned the same sequence"),
 ]
 
@@ -171,7 +181,12 @@ def flatten(rec):
     for k, v in rec.items():
         if k == "reps":
             continue
-        if isinstance(v, dict) and rec.get("exp") == "learn" and k in ("learn", "solver"):
+        if k == "attempts":
+            # corpus-unlimited: the earlier attempts of the input, in order.
+            for n, a in enumerate(v, 1):
+                for k2, v2 in a.items():
+                    row[f"attempt{n}_{k2}"] = scalar(v2)
+        elif isinstance(v, dict) and rec.get("exp") == "learn" and k in ("learn", "solver"):
             # The two runs of one input: each run's fields under its prefix.
             for k2, v2 in flatten(v).items():
                 row[f"{k}_{k2}"] = v2

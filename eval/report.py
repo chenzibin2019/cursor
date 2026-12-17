@@ -587,18 +587,29 @@ def corpus_unlimited_tables(learned, unlimited, corpus):
     groups = [("order: stringent rules", ["stringent"]),
               ("order: fallback", ["decomposition", "greedy", "learn", "solver"]),
               ("no safe order", ["none"]), ("node budget", ["node-budget"]),
-              ("memory", ["memory-cap"]), ("other", ["signal", "error", "time-cap", "cube-budget"])]
+              ("memory", ["memory-cap"]),
+              ("over 10 min, second pass to come", ["time-cap"]),
+              ("other", ["signal", "error", "cube-budget"])]
     groups = [(h, os) for h, os in groups if h.startswith(("order", "no safe"))
               or any(r["outcome"] in os for r in unlimited)]
-    again = [r for r in unlimited if r.get("first_outcome")]
-    note = ("No time limit, no cube or conflict limit, the node budget at 2^27 on the default "
-            "threads; only the memory of the machine bounds a run (*memory*: stopped at the "
-            "resident-memory limit). *Time*: engine time of the inputs with an order or a proof.")
-    if again:
-        done = sum(1 for r in again if r["outcome"] in ANALYSED)
-        note += (f" {len(again):,} input{'s' if len(again) > 1 else ''} over the node budget or "
-                 f"the memory ran again on one thread with 2^28 nodes; {done:,} of them then "
-                 "finished.")
+
+    def tried(r, outcomes):
+        return any(a.get("outcome") in outcomes for a in r.get("attempts") or [])
+
+    one_thread = [r for r in unlimited if tried(r, ("node-budget", "memory-cap", "signal"))]
+    uncapped = [r for r in unlimited if tried(r, ("time-cap",))]
+    note = ("No cube or conflict limit, the node budget at 2^27 on the default threads; only the "
+            "memory of the machine bounds a run (*memory*: stopped at the resident-memory "
+            "limit). Every input had 10 min in a first pass; those still running then run "
+            "again without a time limit in a second. *Time*: engine time of the inputs with an "
+            "order or a proof.")
+    for rs, what in ((one_thread, "over the node budget or the memory ran again on one thread "
+                                  "with 2^28 nodes"),
+                     (uncapped, "over 10 min ran again without a time limit")):
+        if rs:
+            done = sum(1 for r in rs if r["outcome"] in ANALYSED)
+            note += (f" {len(rs):,} input{'s' if len(rs) > 1 else ''} {what}; {done:,} of them "
+                     "then finished.")
     t = Table("corpus_unlimited",
               "Inputs the corpus run did not decide, again without its limits (learn search)",
               ["corpus run", "inputs"] + [h for h, _ in groups]
@@ -619,10 +630,13 @@ def corpus_unlimited_tables(learned, unlimited, corpus):
 
     merged = end_to_end(learned, unlimited)
     waiting = {r["id"] for r in pending}
+    # Over the first pass's 10 min and not yet run in the second.
+    later = {r["id"] for r in unlimited if r["outcome"] == "time-cap"}
     t = Table("corpus_unlimited_graphs",
               "Dependency graphs explored per input, every corpus input end to end, without the "
               "corpus run's limits (learn search)",
               ["family", "inputs", "not analysed"] + (["not run yet"] if pending else [])
+              + (["over 10 min, second pass to come"] if later else [])
               + [b for b, _, _ in CORPUS_GRAPH_BINS],
               "The inputs the corpus run decided as corpus-learn ran them (none hit a limit "
               "there), the others without the limits. *Not analysed*: the analysis did not "
@@ -636,8 +650,9 @@ def corpus_unlimited_tables(learned, unlimited, corpus):
         gs = [r.get("graphs") for r in rs if r["outcome"] in ANALYSED]
         t.add(label, fmt_int(len(rs)),
               fmt_int(sum(1 for r in rs if r["outcome"] not in ANALYSED
-                          and r["id"] not in waiting)),
+                          and r["id"] not in waiting and r["id"] not in later)),
               *([fmt_int(sum(1 for r in rs if r["id"] in waiting))] if pending else []),
+              *([fmt_int(sum(1 for r in rs if r["id"] in later))] if later else []),
               *[fmt_int(sum(1 for g in gs if g is not None and lo <= g <= hi))
                 for _, lo, hi in CORPUS_GRAPH_BINS])
     tables.append(t)
