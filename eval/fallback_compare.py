@@ -34,6 +34,7 @@ import argparse
 import csv
 import importlib.util
 import json
+import math
 import re
 import statistics
 import sys
@@ -173,8 +174,404 @@ def main():
         report(args)
 
 
+# ---------------------------------------------------------------------------------------------
+# Report
+
+# The groups of the figure, by what the SMT fallback needed in the corpus run. Both searches run
+# the same code until the first dead end, so on the first group their times differ by noise only.
+GROUPS = [
+    ("same", "Settled before any search (decomposition or first greedy order)"),
+    ("order", "Order found by the search"),
+    ("none", "No safe order (proof)"),
+]
+GROUP_OF = {"decomposition": "same", "greedy": "same", "solver": "order", "none": "none",
+            "conflict-budget": "order"}
+# What settled the input under the graph-based search (`learn` outcome: `solver` there means
+# that a component was handed to the solver after --max-dead-ends).
+GRAPH_SETTLED = {"decomposition": "decomposition", "greedy": "first greedy order",
+                 "learn": "learning", "solver": "hand-over to the solver", "none": "no safe order"}
+
+
+def load_records():
+    recs = ev.load(EXP)
+    if not recs:
+        sys.exit(f"fallback_compare.py: no records in {ev.results_path(EXP)}(.gz)")
+    return recs
+
+
+def med(vals):
+    vals = [v for v in vals if v is not None]
+    return statistics.median(vals) if vals else None
+
+
+def ms(v):
+    return None if v is None else v * 1e3
+
+
+def fmt_ms(v):
+    """A time in milliseconds, as the README writes times."""
+    if v is None:
+        return "-"
+    if v >= 1000:
+        return f"{v / 1000:.1f} s" if v < 100_000 else f"{v / 1000:.0f} s"
+    if v >= 100:
+        return f"{v:.0f} ms"
+    if v >= 10:
+        return f"{v:.1f} ms"
+    if v >= 1:
+        return f"{v:.2f} ms"
+    return f"{v:.3f} ms"
+
+
+def row_of(r):
+    """One CSV row per input: the times in milliseconds, medians over the rounds and every
+    round."""
+    s, g = r["solver"], r["learn"]
+    sr, gr = s["runs"], g["runs"]
+    sf, gf = ms(med(x["fb_s"] for x in sr)), ms(med(x["fb_s"] for x in gr))
+    ss, gs = s.get("search") or {}, g.get("search") or {}
+    sfs = s.get("fb_stats") or {}
+    row = {
+        "id": r["id"],
+        "family": r["family"],
+        "scenario": r["scenario"],
+        "props": r["props"],
+        "topology": r["topology"],
+        "topo_class": r["topo_class"],
+        "topo_name": r["topo_name"],
+        "flows": r["flows"],
+        "seed": r["seed"],
+        "routers": r.get("routers"),
+        "links": r.get("links"),
+        "updates": r.get("updates"),
+        "rules": s.get("rules"),
+        "corpus_outcome": r["corpus"]["outcome"],
+        "group": GROUP_OF[r["corpus"]["outcome"]],
+        "smt_outcome": s["outcome"],
+        "graph_outcome": g["outcome"],
+        "verdicts_agree": r["agree"],
+        "deterministic": r["deterministic"],
+        "same_order": r.get("same_order"),
+        "rounds": r["rounds"],
+        "smt_fallback_ms": sf,
+        "graph_fallback_ms": gf,
+        "speedup": (sf / gf) if sf and gf else None,
+    }
+    for name, runs in (("smt", sr), ("graph", gr)):
+        for k in range(3):
+            row[f"{name}_fallback_ms_r{k + 1}"] = ms(runs[k]["fb_s"]) if k < len(runs) else None
+    row["smt_synth_ms"] = ms(med(x["engine_s"] for x in sr))
+    row["graph_synth_ms"] = ms(med(x["engine_s"] for x in gr))
+    for name, runs in (("smt", sr), ("graph", gr)):
+        for k in range(3):
+            row[f"{name}_synth_ms_r{k + 1}"] = ms(runs[k]["engine_s"]) if k < len(runs) else None
+    row["smt_wall_ms"] = ms(med(x["wall_s"] for x in sr))
+    row["graph_wall_ms"] = ms(med(x["wall_s"] for x in gr))
+    row.update({
+        "component_updates": s.get("fb_component_updates"),
+        "component_rules": s.get("fb_component_rules"),
+        "smt_solver_rules": s.get("fb_solver_rules"),
+        "smt_solver_rounds": ss.get("solver_rounds", sfs.get("solver_rounds")),
+        "smt_conflicts": s.get("fb_conflicts"),
+        "smt_graphs": ss.get("graphs"),
+        "graph_graphs": gs.get("graphs"),
+        "graph_dead_ends": gs.get("dead_ends"),
+        "graph_learnt_rules": gs.get("learnt_rules"),
+        "graph_handoffs": gs.get("handoffs"),
+        "smt_conflict_rules": (s.get("conflict") or {}).get("rules"),
+        "graph_conflict_rules": (g.get("conflict") or {}).get("rules"),
+    })
+    return row
+
+
+COLUMNS = [
+    ("id", "input id: <scenario>/<topology>/<properties or flows-F>/s<seed>, as in the corpus run"),
+    ("family", "bgp or igp"),
+    ("scenario", "cursor gen scenario"),
+    ("props", "property set (flows: IGP waypoint flows; waypoint-eq9: --primary-prefix "
+              "--waypoints-only)"),
+    ("topology", "cursor gen --topology"),
+    ("topo_class", "abilene, power-law (ba:n:m) or zoo (Topology Zoo)"),
+    ("topo_name", "topology name"),
+    ("flows", "IGP: waypoint flows (--flows)"),
+    ("seed", "generator seed"),
+    ("routers", "routers of the instance"),
+    ("links", "links"),
+    ("updates", "updates to order"),
+    ("rules", "A-B rules after normalization"),
+    ("corpus_outcome", "what settled the input in the corpus run (its fallback was the SMT "
+                       "one): decomposition, greedy (first greedy order), solver (the exact "
+                       "search) or none (no safe order)"),
+    ("group", "the figure's group: same (corpus_outcome decomposition or greedy: both "
+              "fallbacks run the same code), order (an order found by the search), none (no "
+              "safe order)"),
+    ("smt_outcome", "outcome with --fallback-search solver"),
+    ("graph_outcome", "outcome with --fallback-search learn: decomposition, greedy, learn "
+                      "(order after learning), solver (a component handed to the solver after "
+                      "1,000 dead ends) or none"),
+    ("verdicts_agree", "both give an order, or both prove that none exists"),
+    ("deterministic", "the SMT fallback's outcome is the corpus run's, and every round gives "
+                      "its search's outcome"),
+    ("same_order", "both orders are the same sequence (empty: no order)"),
+    ("rounds", "timed rounds (3; 1 when a run of the first round took over 10 s)"),
+    ("smt_fallback_ms", "fallback time with --fallback-search solver, ms, median over the "
+                        "rounds (cursor synth --summary)"),
+    ("graph_fallback_ms", "fallback time with --fallback-search learn, ms, median"),
+    ("speedup", "smt_fallback_ms / graph_fallback_ms: over 1, the graph-based fallback is "
+                "faster"),
+    ("smt_fallback_ms_r1..r3", "fallback time of each round (round 1 and 3: SMT first; round "
+                               "2: graph-based first)"),
+    ("graph_fallback_ms_r1..r3", "the same for the graph-based fallback"),
+    ("smt_synth_ms, graph_synth_ms", "synthesis time (analysis, rules, order, check), ms, "
+                                     "median"),
+    ("smt_synth_ms_r1..r3, graph_synth_ms_r1..r3", "synthesis time of each round"),
+    ("smt_wall_ms, graph_wall_ms", "wall time of the cursor synth process, ms, median"),
+    ("component_updates, component_rules", "updates and rules of the cyclic components left "
+                                           "after the decomposition"),
+    ("smt_solver_rules, smt_solver_rounds, smt_conflicts", "rules given to the CDCL solver, "
+                                                           "its rounds and conflicts"),
+    ("smt_graphs, graph_graphs", "dependency graphs explored before the order or the proof, "
+                                 "the stringent graph included"),
+    ("graph_dead_ends, graph_learnt_rules, graph_handoffs", "dead ends of the graph-based "
+                                                            "search, rules it learnt, "
+                                                            "components handed to the solver"),
+    ("smt_conflict_rules, graph_conflict_rules", "no safe order: rules in the minimal "
+                                                 "conflicting set that each reports"),
+]
+
+
+def write_csv(rows, path):
+    fields = list(rows[0].keys())
+    with open(path, "w", newline="") as f:
+        w = csv.DictWriter(f, fieldnames=fields, lineterminator="\n")
+        w.writeheader()
+        for row in rows:
+            w.writerow({k: ("" if v is None else
+                            f"{v:.6g}" if isinstance(v, float) else v)
+                        for k, v in row.items()})
+
+
+def quantile(vals, q):
+    vals = sorted(vals)
+    if not vals:
+        return None
+    i = (len(vals) - 1) * q
+    lo, hi = int(i), min(int(i) + 1, len(vals) - 1)
+    return vals[lo] + (vals[hi] - vals[lo]) * (i - lo)
+
+
+def tables(rows):
+    out = []
+    p = out.append
+    n = len(rows)
+    tot_s = sum(r["smt_fallback_ms"] for r in rows)
+    tot_g = sum(r["graph_fallback_ms"] for r in rows)
+    p(f"{n} inputs; verdicts agree on {sum(1 for r in rows if r['verdicts_agree'])}, "
+      f"deterministic on {sum(1 for r in rows if r['deterministic'])}; "
+      f"fallback time in all: SMT {fmt_ms(tot_s)}, graph-based {fmt_ms(tot_g)}")
+    # Noise: on the inputs that both fallbacks settle with the same code, the ratio is noise.
+    same = [r["speedup"] for r in rows if r["group"] == "same" and r["speedup"]]
+    lo, hi = quantile(same, 0.05), quantile(same, 0.95)
+    p(f"noise (same code, {len(same)} inputs): speedup median {med(same):.3f}, 5th to 95th "
+      f"percentile {lo:.3f} to {hi:.3f}")
+    band = (min(lo, 1 / hi), max(hi, 1 / lo)) if lo and hi else (0.9, 1.1)
+    p("")
+    p("| What the SMT fallback needed (corpus run) | Inputs | SMT: median | Max | Total "
+      "| Graph-based: median | Max | Total | Graph-based faster | Within noise | Slower |")
+    p("|---|---|---|---|---|---|---|---|---|---|---|")
+    groups = [("decomposition", "Decomposition"), ("greedy", "First greedy order"),
+              ("solver", "Exact search (CDCL solver)"), ("none", "No safe order (proof)")]
+    for key, label in groups + [(None, "All")]:
+        rs = [r for r in rows if key is None or r["corpus_outcome"] == key]
+        if not rs:
+            continue
+        sf = [r["smt_fallback_ms"] for r in rs]
+        gf = [r["graph_fallback_ms"] for r in rs]
+        faster = sum(1 for r in rs if r["speedup"] > band[1])
+        slower = sum(1 for r in rs if r["speedup"] < band[0])
+        p(f"| {label} | {len(rs):,} | {fmt_ms(med(sf))} | {fmt_ms(max(sf))} | "
+          f"{fmt_ms(sum(sf))} | {fmt_ms(med(gf))} | {fmt_ms(max(gf))} | {fmt_ms(sum(gf))} | "
+          f"{faster:,} | {len(rs) - faster - slower:,} | {slower:,} |")
+    p("")
+    p(f"Faster or slower: the speedup (SMT time / graph-based time) outside {band[0]:.2f} to "
+      f"{band[1]:.2f}, the spread of the inputs on which both run the same code.")
+    p("")
+    # The inputs on which the searches differ, by what settled them under the graph-based one.
+    diff = [r for r in rows if r["group"] != "same"]
+    p("| Settled under the graph-based fallback | Inputs | Graph-based faster | Within noise "
+      "| Slower | Speedup: median | Geometric mean | Min | Max | SMT total | Graph-based total |")
+    p("|---|---|---|---|---|---|---|---|---|---|---|")
+    for key in ["learn", "solver", "none", None]:
+        rs = [r for r in diff if key is None or r["graph_outcome"] == key]
+        if not rs:
+            continue
+        sp = [r["speedup"] for r in rs]
+        faster = sum(1 for v in sp if v > band[1])
+        slower = sum(1 for v in sp if v < band[0])
+        label = GRAPH_SETTLED[key].capitalize() if key else "All that reach a search"
+        p(f"| {label} | {len(rs):,} | {faster:,} | {len(rs) - faster - slower:,} | {slower:,} "
+          f"| {med(sp):.2f} | {math.exp(statistics.fmean(map(math.log, sp))):.2f} "
+          f"| {min(sp):.4f} | {max(sp):.2f} | "
+          f"{fmt_ms(sum(r['smt_fallback_ms'] for r in rs))} | "
+          f"{fmt_ms(sum(r['graph_fallback_ms'] for r in rs))} |")
+    p("")
+    edges = [0, 1, 10, 100, 1000, 10_000, float("inf")]
+    names = ["under 1 ms", "1 to 10 ms", "10 to 100 ms", "0.1 to 1 s", "1 to 10 s",
+             "over 10 s"]
+    p("| Fallback time | " + " | ".join(names) + " |")
+    p("|---|" + "---|" * len(names))
+    for key, label in (("smt_fallback_ms", "SMT"), ("graph_fallback_ms", "Graph-based")):
+        counts = [sum(1 for r in rows if edges[i] <= r[key] < edges[i + 1])
+                  for i in range(len(names))]
+        p(f"| {label} | " + " | ".join(f"{c:,}" for c in counts) + " |")
+    p("")
+    slow = sorted(rows, key=lambda r: -max(r["smt_fallback_ms"], r["graph_fallback_ms"]))[:12]
+    p("| Slowest inputs (either fallback) | Settled (SMT / graph-based) | Updates | Rules | "
+      "SMT | Graph-based | Speedup | Dead ends | Synthesis, SMT | Graph-based |")
+    p("|---|---|---|---|---|---|---|---|---|---|")
+    for r in slow:
+        p(f"| `{r['id']}` | {r['smt_outcome']} / {r['graph_outcome']} | {r['updates']:,} | "
+          f"{r['rules']:,} | {fmt_ms(r['smt_fallback_ms'])} | {fmt_ms(r['graph_fallback_ms'])} "
+          f"| {r['speedup']:.3g} | {r['graph_dead_ends']} | {fmt_ms(r['smt_synth_ms'])} | "
+          f"{fmt_ms(r['graph_synth_ms'])} |")
+    return "\n".join(out), band
+
+
+def short_id(r):
+    """`double-igp ba:50:2, 50 flows, seed 14` for a label."""
+    topo = r["topo_name"].removeprefix("zoo:")
+    what = f"{r['flows']} flows" if r["flows"] else r["props"]
+    return f"{r['scenario']} {topo}, {what}, seed {r['seed']}"
+
+
+def figure(rows, band, path):
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+    from matplotlib.lines import Line2D
+
+    ink, ink2, grid, axis = "#191919", "#666666", "#e7e7e7", "#c2c2c2"
+    style = {
+        "same": dict(color="#a8a8a8", marker="o", s=9, alpha=0.55, linewidths=0, zorder=2),
+        "order": dict(color="#257de0", marker="o", s=26, alpha=0.95, edgecolors="#ffffff",
+                      linewidths=0.6, zorder=4),
+        "none": dict(color="#f47230", marker="^", s=30, alpha=0.95, edgecolors="#ffffff",
+                     linewidths=0.6, zorder=3),
+    }
+    floor = 1e-3  # ms: cursor synth prints its times in microseconds
+    plt.rcParams.update({"font.family": "DejaVu Sans", "font.size": 9})
+    fig, axes = plt.subplots(1, 2, figsize=(11.6, 6.0), dpi=200)
+    panels = [("smt_fallback_ms", "graph_fallback_ms", "Fallback time",
+               "SMT fallback (--fallback-search solver), ms",
+               "Graph-based fallback (--fallback-search learn), ms"),
+              ("smt_synth_ms", "graph_synth_ms",
+               "Whole synthesis (analysis, rules, order, check)",
+               "Synthesis with the SMT fallback, ms",
+               "Synthesis with the graph-based fallback, ms")]
+    for ax, (xk, yk, title, xlabel, ylabel) in zip(axes, panels):
+        xs = [max(r[xk], floor) for r in rows]
+        ys = [max(r[yk], floor) for r in rows]
+        lo = min(xs + ys) / 1.6
+        hi = max(xs + ys) * 1.6
+        for key, _ in GROUPS:
+            sel = [(x, y) for x, y, r in zip(xs, ys, rows) if r["group"] == key]
+            if sel:
+                ax.scatter([a for a, _ in sel], [b for _, b in sel], **style[key])
+        ax.plot([lo, hi], [lo, hi], color=ink2, lw=1.1, ls=(0, (6, 4)), zorder=1)
+        ax.set_xscale("log")
+        ax.set_yscale("log")
+        ax.set_xlim(lo, hi)
+        ax.set_ylim(lo, hi)
+        ax.set_aspect("equal")
+        ax.grid(True, which="major", color=grid, lw=0.6)
+        ax.set_axisbelow(True)
+        for side in ("top", "right"):
+            ax.spines[side].set_visible(False)
+        for side in ("left", "bottom"):
+            ax.spines[side].set_color(axis)
+        ax.tick_params(colors=ink2, which="both", length=3)
+        ax.set_xlabel(xlabel, color=ink2)
+        ax.set_ylabel(ylabel, color=ink2)
+        ax.set_title(title, color=ink, loc="left", fontsize=10.5, pad=8)
+        ax.text(0.98, 0.02, "graph-based faster \u2198", transform=ax.transAxes,
+                ha="right", va="bottom", color=ink2, fontsize=8)
+        ax.text(0.02, 0.98, "\u2196 SMT faster", transform=ax.transAxes,
+                ha="left", va="top", color=ink2, fontsize=8)
+    # Direct labels on the two extremes of the fallback panel: the largest slowdown (left of
+    # its point, above the line) and the largest speedup (right of its point, below the line).
+    ax = axes[0]
+    lo, hi = ax.get_xlim()
+    span = math.log10(hi) - math.log10(lo)
+    worst = min(rows, key=lambda r: r["speedup"])
+    best = max(rows, key=lambda r: r["speedup"])
+    for r in (worst, best):
+        x, y = max(r["smt_fallback_ms"], floor), max(r["graph_fallback_ms"], floor)
+        fx, fy = ((math.log10(v) - math.log10(lo)) / span for v in (x, y))
+        if r is worst:  # above the line: label to its left, below it when near the top
+            off, ha, va = ((-10, -8), "right", "top") if fy > 0.75 else ((-10, 6), "right",
+                                                                           "bottom")
+        else:  # below the line: label to its right, to its left when near the right edge
+            off, ha, va = ((-14, 0), "right", "center") if fx > 0.6 else ((14, 0), "left",
+                                                                           "center")
+        ratio = r["speedup"]
+        what = (f"{1 / ratio:,.0f}x slower" if ratio < 1 else f"{ratio:,.1f}x faster")
+        ax.annotate(f"{short_id(r)}\nSMT {fmt_ms(r['smt_fallback_ms'])}, graph-based "
+                    f"{fmt_ms(r['graph_fallback_ms'])}\ngraph-based {what}",
+                    xy=(x, y), xycoords="data", xytext=off, textcoords="offset points",
+                    ha=ha, va=va, fontsize=7.5, color=ink,
+                    arrowprops=dict(arrowstyle="-", color=ink2, lw=0.7, shrinkA=0,
+                                    shrinkB=3))
+    counts = Counter(r["group"] for r in rows)
+    handles = [Line2D([], [], ls="", marker=style[k]["marker"], color=style[k]["color"],
+                      markersize=6 if k != "same" else 4.5, label=f"{label} ({counts[k]:,})")
+               for k, label in GROUPS]
+    handles.append(Line2D([], [], color=ink2, lw=1.1, ls=(0, (6, 4)), label="equal time"))
+    fig.legend(handles=handles, loc="lower center", ncol=4, frameon=False, fontsize=8.5,
+               labelcolor=ink, bbox_to_anchor=(0.5, 0.0), handletextpad=0.4,
+               columnspacing=1.6)
+    tot_s = sum(r["smt_fallback_ms"] for r in rows)
+    tot_g = sum(r["graph_fallback_ms"] for r in rows)
+    fig.suptitle(f"SMT fallback vs. graph-based fallback: the {len(rows):,} corpus inputs whose "
+                 "stringent rules are cyclic", x=0.01, ha="left", color=ink, fontsize=11.5)
+    diff = [r for r in rows if r["group"] != "same"]
+    faster = sum(1 for r in diff if r["speedup"] > band[1])
+    slower = sum(1 for r in diff if r["speedup"] < band[0])
+    fig.text(0.01, 0.935, "One point per input, the median of up to 3 runs of cursor synth "
+             f"per fallback. Fallback time in all: SMT {fmt_ms(tot_s)}, graph-based "
+             f"{fmt_ms(tot_g)}.\nOf the {len(diff)} inputs that reach a search (not settled "
+             f"by the decomposition or the first greedy order), the graph-based fallback is "
+             f"faster on {faster}, slower on {slower} and within noise on "
+             f"{len(diff) - faster - slower}.", ha="left", va="top", color=ink2, fontsize=8.5,
+             linespacing=1.5)
+    fig.subplots_adjust(left=0.065, right=0.985, top=0.81, bottom=0.16, wspace=0.22)
+    for suffix in (".png", ".pdf"):
+        fig.savefig(path.with_suffix(suffix))
+    plt.close(fig)
+
+
 def report(args):
-    raise SystemExit("not yet")
+    recs = [r for r in load_records() if r.get("outcome") != "n/a"]
+    if args.filter:
+        recs = [r for r in recs if re.search(args.filter, r["id"])]
+    rows = [row_of(r) for r in recs]
+    csv_path = ev.RESULTS / f"{EXP}.csv"
+    write_csv(rows, csv_path)
+    text, band = tables(rows)
+    print(text)
+    env = ev.RESULTS / f"env-{EXP}.json"
+    md = [f"# {EXP}", "", __doc__.split("\n\n")[0].strip(), "",
+          "Written by `python3 eval/fallback_compare.py report` from "
+          f"`eval/results/{EXP}.jsonl(.gz)`; the environment of the run is "
+          f"`eval/results/{env.name}`.", "", text, "", f"## Columns of {EXP}.csv", "",
+          "Times are in milliseconds. `smt` is `--fallback-search solver`, `graph` is "
+          "`--fallback-search learn`.", "", "| Column | Meaning |", "|---|---|"]
+    md += [f"| `{c}` | {m} |" for c, m in COLUMNS]
+    (ev.RESULTS / f"{EXP}.md").write_text("\n".join(md) + "\n")
+    # eval/figures, or next to $EVAL_RESULTS when that redirects the results (trial runs).
+    fig_path = ev.RESULTS.parent / "figures" / "f9_fallback_compare"
+    fig_path.parent.mkdir(parents=True, exist_ok=True)
+    figure(rows, band, fig_path)
+    print(f"\nwrote {csv_path} ({len(rows):,} rows), {EXP}.md and {fig_path}.png/.pdf")
 
 
 if __name__ == "__main__":

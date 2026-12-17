@@ -828,6 +828,53 @@ analysis, which the fallback does not change: the slowest BGP input (`fm2msrr` w
 on Kdl, 283,333 updates, 27.6 s) and the slowest IGP inputs with acyclic stringent rules (on
 Cogentco, up to 20.6 s) never run it.
 
+#### The two searches timed side by side (`eval/fallback_compare.py`)
+
+`python3 eval/fallback_compare.py run` times both searches of the fallback on the same 2,834
+corpus inputs with cyclic stringent rules: `--fallback-search solver`, the CDCL solver (the
+paper's SMT fallback, built in), and `--fallback-search learn`, the graph-based search above. Each
+input runs three rounds of both searches, the search that goes first alternating from round to
+round; the 36 inputs with a run over 10 s get one round. The times are the median over the rounds
+of `cursor synth`'s own measurement of the fallback (`--summary`), on an Intel Xeon at 2.30 GHz
+with 4 cores. Every verdict agrees, and the solver search's is the corpus run's on every input.
+`eval/results/fallback-compare.csv` has one row per input, every round included, and
+`eval/results/fallback-compare.md` lists its columns.
+
+![Fallback time and synthesis time per input under both searches, 2,834 inputs](eval/figures/f9_fallback_compare.png)
+
+| What the SMT fallback needed (corpus run) | Inputs | SMT: median | Max | Total | Graph-based: median | Max | Total | Graph-based faster | Within noise | Slower |
+|---|---|---|---|---|---|---|---|---|---|---|
+| Decomposition | 1,920 | 0.078 ms | 82.9 ms | 2.6 s | 0.076 ms | 75.7 ms | 2.6 s | 96 | 1,716 | 108 |
+| First greedy order | 651 | 0.219 ms | 367 ms | 2.4 s | 0.221 ms | 573 ms | 2.7 s | 17 | 613 | 21 |
+| Exact search (CDCL solver) | 63 | 0.998 ms | 212 ms | 1.3 s | 1.16 ms | 30.5 s | 70.1 s | 11 | 26 | 26 |
+| No safe order (proof) | 200 | 0.255 ms | 61.2 ms | 439 ms | 0.098 ms | 675 ms | 2.8 s | 114 | 55 | 31 |
+| All | 2,834 | 0.113 ms | 367 ms | 6.8 s | 0.105 ms | 30.5 s | 78.1 s | 238 | 2,410 | 186 |
+
+On the 2,571 inputs that the decomposition or the first greedy order settles, both searches run
+the same code, so the ratio of their times measures the noise: a median of 1.000, and 0.71 to 1.40
+from the 5th to the 95th percentile. A search counts as faster or slower here only outside 0.71 to
+1.42 (that band, made symmetric), which is why the first two rows still have about 5% of their
+inputs on either side. The inputs that reach a search, by what settled them under the graph-based
+one (speedup: the SMT time over the graph-based time):
+
+| Settled under the graph-based fallback | Inputs | Graph-based faster | Within noise | Slower | Speedup: median | Geometric mean | Min | Max | SMT total | Graph-based total |
+|---|---|---|---|---|---|---|---|---|---|---|
+| Learning | 61 | 11 | 26 | 24 | 0.85 | 0.58 | 0.0075 | 2.40 | 956 ms | 18.2 s |
+| Hand-over to the solver | 2 | 0 | 0 | 2 | 0.01 | 0.01 | 0.0043 | 0.01 | 305 ms | 51.9 s |
+| No safe order | 200 | 114 | 55 | 31 | 1.55 | 1.41 | 0.0071 | 18.68 | 439 ms | 2.8 s |
+| All that reach a search | 263 | 125 | 81 | 57 | 1.37 | 1.10 | 0.0043 | 18.68 | 1.7 s | 72.8 s |
+
+Where a search runs, the graph-based one is faster on more inputs than it is slower (125 against
+57), mostly on the proofs that no order exists (114 of 200, median speedup 1.55; at most 18.7
+times faster, `double-igp` on Pern with 20 flows, seed 2: 0.047 ms against 0.878 ms). Those times
+are small: the 125 inputs save 49.5 ms in all. The 57 inputs on which it is slower cost 71.2 s,
+19 of them over 100 ms and 5 over 1 s with the graph-based search, against at most 212 ms with
+the SMT one: the two hand-overs (30.5 s and 21.4 s, against 212 ms and 93 ms) and `double-igp` on
+Geant2012 with 20 flows, seed 0 (10.9 s, against 97.5 ms) above all. Over all 2,834 inputs the
+fallback takes 78.1 s with the graph-based search and 6.8 s with the SMT one (26.2 s and 6.5 s
+without the two hand-overs), and the whole synthesis 1,150 s and 1,072 s. The single runs of the
+learn experiment above, on a slower machine, gave the same picture (98.6 s and 7.8 s).
+
 ### A data-center change: hardware refresh of a Clos fabric (`clos-refresh`)
 
 Not one of the paper's scenarios; added to this repository as a realistic data-center change.
@@ -1444,6 +1491,20 @@ python3 -c 'import gzip, json; [print(r["scenario"], r["topology"], r["flows"], 
 cargo run -p cursor-testkit --release --example learn_ranking -- ranking-inputs.txt
 ```
 
+The two searches timed side by side on the same inputs, three rounds each (about 65 minutes on
+4 cores; it needs the Topology Zoo files of `eval/fetch-zoo.sh`). `run` writes
+`eval/results/fallback-compare.jsonl`; `report` writes `eval/results/fallback-compare.csv` (one row
+per input), `eval/results/fallback-compare.md` (the tables and the columns) and the figure
+`eval/figures/f9_fallback_compare.png` (it needs matplotlib):
+
+```bash
+python3 eval/fallback_compare.py run
+```
+
+```bash
+python3 eval/fallback_compare.py report
+```
+
 One input by hand under the learn search; the `search` line of `--summary` gives the graphs
 explored, the dead ends and the learnt rules:
 
@@ -1559,8 +1620,9 @@ docs/plan.md         the plan
 docs/design.md       implementation notes: interfaces, algorithms, why each pruning rule is exact
 eval/                the evaluation harness (eval.py: corpus, the corpus under the learn search,
                      fallback, learn search, scaling, SMT; report.py and plot.py: tables and
-                     figures; export.py: CSV files; fetch-zoo.sh: the Topology Zoo)
-eval/figures/        the figure of synthesis time against updates shown above (plot.py)
+                     figures; export.py: CSV files; fallback_compare.py: the two searches of the
+                     fallback timed side by side; fetch-zoo.sh: the Topology Zoo)
+eval/figures/        the figures shown above (plot.py, fallback_compare.py)
 examples/            small instances
 scripts/scale.sh     the scaling table
 scripts/sweep.sh     every scenario on a list of topologies, one table
