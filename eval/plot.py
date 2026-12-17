@@ -627,7 +627,8 @@ def f8_corpus_learn(recs):
                       mew=RING,
                       label=f"{lab} ({sum(1 for r in dec if r['family'] == f):,})")
                for f, lab, c in fams]
-    ax.legend(handles=handles, loc="upper right")
+    # Lower right: no input of either family is that fast at that size.
+    ax.legend(handles=handles, loc="lower right")
     save(fig, "f8_corpus_learn")
 
 

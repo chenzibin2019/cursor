@@ -738,6 +738,77 @@ against every rule once per round (at most 60 rounds here) and resolves its conf
 handed to it (at most 432). `--fallback-search learn` stays available: what it learns are A-B
 rules over update names, and its count of graphs is the measure of this section.
 
+**The whole corpus under the learn search.** `python3 eval/eval.py corpus-learn` runs the corpus
+again with `--fallback-search learn`, each input once, with the same budgets and the same limit of
+60 s per input as the corpus run. It reruns the 28,802 inputs whose analysis gave rules there
+(19,200 of the 19,206 BGP inputs and 9,602 of the 10,076 IGP inputs). The 480 others hit a budget
+or the time limit before there were rules; they never reach the fallback, and the table gives
+their outcome in the corpus run (`--undecided` runs them too). Every verdict is the corpus run's,
+the stringent rules, the decomposition and the first greedy order settle the same inputs, and each
+of the 2,834 inputs with cyclic stringent rules explores as many graphs, after as many dead ends,
+as in the learn experiment above. The dependency graphs explored per input, the stringent graph
+included, so that 1 graph means that the stringent rules gave the order and 2 graphs one graph
+after the stringent one:
+
+| Inputs | All | Not analysed | 1 graph (stringent rules) | 2 graphs | 3 | 4 | 5 | 6 to 10 | 11 to 100 | 101 to 1,000 | Over 1,000 |
+|---|---|---|---|---|---|---|---|---|---|---|---|
+| BGP | 19,206 | 6 | 19,172 | 28 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
+| IGP, 1 flow | 1,666 | 20 | 1,598 | 48 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
+| IGP, 2 flows | 1,666 | 42 | 1,492 | 130 | 2 | 0 | 0 | 0 | 0 | 0 | 0 |
+| IGP, 3 flows | 1,666 | 68 | 1,364 | 222 | 12 | 0 | 0 | 0 | 0 | 0 | 0 |
+| IGP, 5 flows | 1,666 | 86 | 1,082 | 440 | 53 | 3 | 0 | 1 | 1 | 0 | 0 |
+| IGP, 10 flows | 1,666 | 112 | 754 | 597 | 177 | 9 | 1 | 6 | 8 | 2 | 0 |
+| IGP, 20 flows | 1,666 | 146 | 506 | 526 | 387 | 34 | 14 | 17 | 30 | 5 | 1 |
+| IGP, 50 flows | 80 | 0 | 0 | 13 | 34 | 6 | 4 | 11 | 9 | 2 | 1 |
+| IGP, all flow counts | 10,076 | 474 | 6,796 | 1,976 | 665 | 52 | 19 | 35 | 48 | 9 | 2 |
+
+The counts include the 200 IGP inputs with no safe order, with the graphs explored before the proof
+(`eval/report.py` also splits the inputs by what settled them and lists every count). No BGP input
+explores more than 2 graphs: the stringent rules order 19,172 of them and the decomposition the
+other 28 (`fm2msrr` with waypoints only). Among the IGP inputs the stringent rules order fewer as
+flows are added: 1,598 of the 1,646 analysed inputs with one flow, 754 of 1,554 with 10, 506 of
+1,520 with 20 and none of the 80 with 50. Up to 3 flows no input explores more than 3 graphs; with
+5 flows at most 12, with 10 at most 258, and with 20 and 50 the most are the two inputs that the
+learn search hands to the solver (1,046 and 1,023 graphs).
+
+The synthesis time of every input whose analysis gave rules, against its number of updates
+(`eval/plot.py`):
+
+![Synthesis time against the number of updates: 19,200 BGP and 9,602 IGP inputs, learn search](eval/figures/f8_corpus_learn.png)
+
+| Inputs | Count | Median | 90th percentile | Max | Over 1 s | Over 10 s | Over 60 s | Fallback, total | Time against the corpus run, median |
+|---|---|---|---|---|---|---|---|---|---|
+| BGP | 19,200 | 2.2 ms | 4.2 ms | 27.6 s | 15 | 2 | 0 | 224 ms | 1.76 |
+| IGP, acyclic stringent rules | 6,796 | 2.1 ms | 7.0 ms | 20.6 s | 60 | 8 | 0 | - | 1.55 |
+| IGP, cyclic stringent rules | 2,806 | 9.4 ms | 474 ms | 66.6 s | 218 | 37 | 2 | 120.8 s | 1.69 |
+
+Times are `cursor synth`'s engine time (analysis, rules, order and check), one run per input. The
+rerun ran on another machine than the corpus run, an Intel Xeon at 2.80 GHz with 4 cores (the corpus
+run's were at 2.30 and 2.10 GHz, also with 4 cores), and a slower one on these inputs: the same
+input took a median of 1.55 to 1.76 times as long, by family (last column, over the inputs that
+took at least 10 ms in both runs), and between 1.1 and 2.6 times on four inputs in five (10th to
+90th percentile). On inputs whose stringent rules give the order no fallback code runs, so their
+ratio is the machine's alone. Compare the figure with the corpus run's times only through that
+ratio.
+
+Four inputs that the corpus run decided within 60 s went over the limit here; each ran once more
+with the safety cap of 600 s and got the corpus run's outcome. Three of them spend about a minute
+here in the analysis alone (33 to 41 s in the corpus run): `double-igp` and `halve-igp` on
+`ba:100:3` with 2 flows (seed 9) and `double-igp` on UsSignal with 20 flows (seed 1). The fourth,
+`double-igp` on `ba:50:2` with 50 flows (seed 13), is the slowest input here, 66.6 s, of which
+51.5 s in the fallback: the learn search hands it to the solver after 1,000 dead ends (1,023
+graphs), where the corpus run took 10.3 s in all with the solver search.
+
+The fallback takes little time on most inputs with cyclic stringent rules: under 10 ms on 2,639 of
+the 2,834 and under 100 ms on 2,800, and 121.0 s over all of them, 82.1 s of it on the two
+hand-overs (the input above, and `halve-igp` on Ntelos with 20 flows, seed 0: 30.5 s). It takes
+more than 1 s on 8 inputs, against at most 0.38 s with the solver search in the corpus run. Of the
+47 inputs over 10 s, only three spend most of it in the fallback (the two hand-overs, and
+`double-igp` on Geant2012 with 20 flows, seed 0: 15.5 s of 18.3 s); the others spend it in the
+analysis, which the fallback does not change: the slowest BGP input (`fm2msrr` with waypoints only
+on Kdl, 283,333 updates, 27.6 s) and the slowest IGP inputs with acyclic stringent rules (on
+Cogentco, up to 20.6 s) never run it.
+
 ### A data-center change: hardware refresh of a Clos fabric (`clos-refresh`)
 
 Not one of the paper's scenarios; added to this repository as a realistic data-center change.
@@ -1365,6 +1436,29 @@ explored, the dead ends and the learnt rules:
 ./target/release/cursor synth learn.json --fallback-search learn --summary --stats -o learn.out.json
 ```
 
+The whole corpus again under the learn search, every input whose analysis gave rules in the corpus
+run (about 50 minutes on the rerun's machine; `--undecided` adds the 480 others, several hours,
+nearly all of it spent reaching the budgets and the time limit again). It writes
+`eval/results/corpus-learn.jsonl`; `eval/report.py` writes its tables to `eval/tables`,
+`eval/plot.py` (which needs matplotlib) the figure to `eval/figures`, and `eval/export.py` every
+record as a row of `eval/export/corpus_learn.csv`, for plotting elsewhere:
+
+```bash
+python3 eval/eval.py corpus-learn
+```
+
+```bash
+python3 eval/report.py
+```
+
+```bash
+python3 eval/plot.py
+```
+
+```bash
+python3 eval/export.py
+```
+
 The table of `fm2mcrr-rehome` (best of five runs per cell; `REPS=1 scripts/rehome.sh 450` runs one
 row once), and the plans checked against its rules for one size:
 
@@ -1444,8 +1538,10 @@ crates/
 ci.sh                formatting, lints and the test suite
 docs/plan.md         the plan
 docs/design.md       implementation notes: interfaces, algorithms, why each pruning rule is exact
-eval/                the evaluation harness (eval.py: corpus, fallback, learn search, scaling, SMT;
-                     report.py and plot.py: tables and figures; fetch-zoo.sh: the Topology Zoo)
+eval/                the evaluation harness (eval.py: corpus, the corpus under the learn search,
+                     fallback, learn search, scaling, SMT; report.py and plot.py: tables and
+                     figures; export.py: CSV files; fetch-zoo.sh: the Topology Zoo)
+eval/figures/        the figure of synthesis time against updates shown above (plot.py)
 examples/            small instances
 scripts/scale.sh     the scaling table
 scripts/sweep.sh     every scenario on a list of topologies, one table

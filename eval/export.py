@@ -26,7 +26,7 @@ import zipfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-EXPERIMENTS = ["corpus", "fallback", "learn", "scale", "igp-scale", "smt"]
+EXPERIMENTS = ["corpus", "corpus-learn", "fallback", "learn", "scale", "igp-scale", "smt"]
 
 INPUT_COLUMNS = [
     ("id", "input id: <scenario>/<topology>/<properties or flows-F>/s<seed>[/t1]"),
@@ -57,8 +57,9 @@ INPUT_COLUMNS = [
 
 RESULT_COLUMNS = [
     ("outcome", "stringent: the stringent rules are acyclic and give the order; decomposition, "
-                "greedy, solver: the step of the fallback that settled the A-B rules (learn.csv: "
-                "the learn search's, with learn when it needed a dead end); none: no "
+                "greedy, solver: the step of the fallback that settled the A-B rules (learn.csv, "
+                "corpus_learn.csv: the learn search's, with learn when it needed a dead end, and "
+                "solver after a hand-over); none: no "
                 "safe order exists (exit 5); conflict-budget: the fallback's conflict budget; "
                 "cube-budget, node-budget: a budget of the analysis (exit 1); time-cap: over the "
                 "time limit (60 s per corpus input); unsafe-end: the end configuration is unsafe "
@@ -78,7 +79,15 @@ RESULT_COLUMNS = [
     ("fb_solver_updates", "updates of the components handed to the solver"),
     ("fb_solver_rules", "rules handed to the solver"),
     ("fb_conflicts", "conflicts of the solver"),
-    ("corpus_outcome", "learn.csv: the outcome of the same input in corpus.csv"),
+    ("corpus_outcome", "learn.csv, corpus_learn.csv: the outcome of the same input in "
+                       "corpus.csv"),
+    ("graphs", "corpus_learn.csv: dependency graphs explored before the order or the proof that "
+               "there is none, the stringent graph included (1: the stringent rules give the "
+               "order); empty when the analysis gave no rules"),
+    ("first_outcome, first_wall_s", "corpus_learn.csv: for an input the corpus run decided that "
+                                    "went over the time limit of the rerun and ran again with "
+                                    "the safety cap (600 s), the first attempt's outcome and "
+                                    "wall time"),
     ("same_order", "learn.csv: both searches of the fallback returned the same sequence"),
 ]
 
@@ -92,7 +101,8 @@ PREFIXES = [
               "decisions, graphs explored, ...)"),
     ("learn_*, solver_*", "learn.csv: the run under cursor synth --fallback-search learn and "
                           "under --fallback-search solver, each with the columns above under "
-                          "its prefix (learn_engine_s, solver_fbs_conflicts, ...); *_search_*: "
+                          "its prefix (learn_engine_s, solver_fbs_conflicts, ...); *_search_* "
+                          "(corpus_learn.csv: search_*): "
                           "the search line of --summary: graphs explored before the order or "
                           "the proof, decomposed, candidates, hand-overs, dead ends, learnt "
                           "rules, the updates of their one_of and before_last_of sides, proof "

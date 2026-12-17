@@ -681,6 +681,13 @@ never takes more than 0.30 s. Each dead end runs Kahn's loop again over every ru
 component (26 to 39 ms a pass with 41,660 to 71,951 rules), while a solver round checks every rule
 once and resolves its conflicts on the rules handed to it (at most 432 on these inputs).
 
+Over the whole corpus (`eval/eval.py corpus-learn`: the 28,802 inputs whose analysis gave rules,
+again under the learn search), the stringent rules order 19,172 of the 19,200 BGP inputs (1 graph;
+the decomposition orders the other 28, 2 graphs) and 6,796 of the 9,602 IGP inputs; of the other
+IGP inputs 1,976 explore 2 graphs, 665 explore 3 and 165 more than 3. The fallback takes under
+10 ms on 2,639 of the 2,834 inputs with cyclic stringent rules. The tables by flow count and the
+figure of synthesis time against the number of updates are in the README.
+
 **Levels.** A valid order fixes levels by `levels_from_order`: with `pos` from the order, each
 rule keeps these edges of its stringent rule:
 
