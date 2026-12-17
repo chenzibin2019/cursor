@@ -466,10 +466,10 @@ def corpus_learn_tables(recs, corpus):
     fams = [("BGP", "bgp", None), ("IGP", "igp", None)] + [
         (f"IGP, {f} flow{'s' if f > 1 else ''}", "igp", f)
         for f in sorted({r["flows"] for r in corpus if r["family"] == "igp"})]
-    for label, fam, flows in fams + [("all", None, None)]:
+    # Per family and flow count, with no row blended across the families.
+    for label, fam, flows in fams:
         def keep(r):
-            return ((fam is None or r["family"] == fam)
-                    and (flows is None or r["flows"] == flows))
+            return r["family"] == fam and (flows is None or r["flows"] == flows)
         t.add(label, *cells(decided, keep))
     tables.append(t)
 
@@ -486,11 +486,11 @@ def corpus_learn_tables(recs, corpus):
             fmt_int(sum(1 for g in gs if g is not None and lo <= g <= hi))
             for _, lo, hi in CORPUS_GRAPH_BINS]
 
-    for o, label in CORPUS_OUTCOME_ROWS:
-        g = [r for r in decided if r["outcome"] == o]
-        if g:
-            t.add(label, *bins(g))
-    t.add("all", *bins(decided))
+    for fam, flab in (("bgp", "BGP"), ("igp", "IGP")):
+        for o, label in CORPUS_OUTCOME_ROWS:
+            g = [r for r in decided if r["family"] == fam and r["outcome"] == o]
+            if g:
+                t.add(f"{flab}, {label}", *bins(g))
     tables.append(t)
 
     rerun_undecided = [r for r in recs if r["corpus_outcome"] in NOT_ANALYSED]
@@ -518,11 +518,11 @@ def corpus_learn_tables(recs, corpus):
         tables.append(t)
 
     t = Table("corpus_graphs_exact", "Inputs by the exact number of graphs explored",
-              ["graphs", "BGP", "IGP", "all"])
+              ["graphs", "BGP", "IGP"])
     for v in sorted({r.get("graphs") for r in decided if r.get("graphs") is not None}):
         b = sum(1 for r in decided if r["family"] == "bgp" and r.get("graphs") == v)
         i = sum(1 for r in decided if r["family"] == "igp" and r.get("graphs") == v)
-        t.add(fmt_int(v), fmt_int(b), fmt_int(i), fmt_int(b + i))
+        t.add(fmt_int(v), fmt_int(b), fmt_int(i))
     tables.append(t)
 
     base = {r["id"]: r for r in corpus}
@@ -539,8 +539,7 @@ def corpus_learn_tables(recs, corpus):
             ("IGP, stringent rules acyclic", lambda r: r["family"] == "igp"
              and r["outcome"] == "stringent"),
             ("IGP, stringent rules cyclic (the fallback ran)", lambda r: r["family"] == "igp"
-             and r["outcome"] != "stringent"),
-            ("all", lambda r: True)]
+             and r["outcome"] != "stringent")]
     for label, keep in rows:
         rs = [r for r in decided if keep(r) and r.get("engine_s") is not None]
         if not rs:
