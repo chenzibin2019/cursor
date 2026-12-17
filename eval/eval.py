@@ -20,6 +20,11 @@ Abilene, power-law and Topology Zoo topologies); no rule set is built by hand.
              CURSOR as built against a solver alone on the same rules (the built-in solver
              with `--solver-only`, and Z3 on the paper's plain formula), each solver until it
              exceeds --solver-cap (600 s).
+  heuristic-dl
+             E4 continued. Z3 with its difference-logic solver on the formulas of the same
+             inputs, until it exceeds --solver-cap or its memory limit (--z3-mem-gb). For these
+             formulas Z3's automatic configuration picks its simplex-based arithmetic, which is
+             how `heuristic` ran it.
   smoke      A few inputs whose results the README states, checked against it.
 
 Times: the engine time is `cursor synth`'s own measurement of the synthesis (the `--summary`
@@ -185,6 +190,9 @@ HEURISTIC_SIZES = [50, 100, 142, 200, 320, 450, 640, 775, 1000, 1200, 1415, 1700
 HEURISTIC_SCENARIOS = ["fm2msrr", "fm2scrr"]
 HEURISTIC_CAP = 600.0  # seconds a solver may take
 FAST_RUN = 10.0  # seconds; a solver run shorter than this is repeated (--reps)
+# Z3 with its solver for difference logic (Bellman-Ford based). The option takes effect only
+# with the automatic configuration off, which otherwise picks the simplex-based arithmetic.
+Z3_DL_OPTS = ["smt.auto_config=false", "smt.arith.solver=1"]
 
 
 # ---------------------------------------------------------------------------------------------
@@ -375,12 +383,13 @@ Z3_STAT_RE = re.compile(r":(time|total-time|max-memory|decisions|conflicts|arith
                         r"([0-9.]+)")
 
 
-def run_z3(z3, smt2, tmp, cap, mem_gb, stats=False):
+def run_z3(z3, smt2, tmp, cap, mem_gb, stats=False, opts=()):
     """Z3 on an SMT-LIB file: its verdict (sat, unsat, or over: the cap, the memory limit or no
     answer), wall time including reading the file, and peak memory. With `stats`, Z3 also
-    prints its statistics (-st), and a few of them are kept."""
+    prints its statistics (-st), and a few of them are kept. `opts` are Z3 parameters
+    (name=value)."""
     outp = tmp / "z3.out"
-    cmd = [z3, "-smt2", *(["-st"] if stats else []), str(smt2)]
+    cmd = [z3, "-smt2", *opts, *(["-st"] if stats else []), str(smt2)]
     with open(outp, "w") as fo:
         r = run_process(cmd, cap=cap, mem_bytes=int(mem_gb * 2**30), stdout=fo,
                         stderr=subprocess.STDOUT)
@@ -552,6 +561,8 @@ def write_env(experiment, z3=None):
                 mem = int(line.split()[1]) * 1024
     except OSError:
         pass
+    # Tracked files with uncommitted changes when the experiment started.
+    changed = cmd("git", "status", "--porcelain", "--untracked-files=no")
     env = {
         "date": datetime.now(timezone.utc).isoformat(timespec="seconds"),
         "cpu": cpu,
@@ -561,7 +572,8 @@ def write_env(experiment, z3=None):
         "python": platform.python_version(),
         "rustc": cmd("rustc", "--version"),
         "commit": cmd("git", "rev-parse", "HEAD"),
-        "dirty": bool(cmd("git", "status", "--porcelain", "--untracked-files=no")),
+        "dirty": bool(changed),
+        "changed_files": [line.split(maxsplit=1)[-1] for line in (changed or "").splitlines()],
         "z3": z3_version(z3) if z3 else None,
     }
     RESULTS.mkdir(parents=True, exist_ok=True)
@@ -850,8 +862,8 @@ def run_heuristic(args):
                         **{k: first.get(k) for k in (
                             "outcome", "code", "levels", "fb_conflicts", "fb_solver_rules",
                             "fb_solver_updates", "fb_stats", "message")},
-                        "reps": [{k: r.get(k) for k in ("engine_s", "wall_s", "rss_kb", "fb_s",
-                                                         "phases")} for r in so],
+                        "reps": [{k: r.get(k) for k in (
+                            "engine_s", "wall_s", "rss_kb", "fb_s", "phases")} for r in so],
                     }
                     if not rec["solver_only"]["finished"]:
                         stopped[key] = n
@@ -889,6 +901,62 @@ def run_heuristic(args):
                 if so["outcome"] != want:
                     raise SystemExit(f"{rec['id']}: the solver alone ends with {so['outcome']}, "
                                      f"CURSOR with {rec['outcome']}")
+
+
+def run_heuristic_dl(args):
+    """E4 continued: Z3 with its difference-logic solver (Z3_DL_OPTS) on the paper's formula of
+    the inputs of `heuristic` (the same ids), per scenario until it exceeds --solver-cap or its
+    memory limit; the larger sizes are then not run."""
+    if not args.z3:
+        sys.exit("eval.py heuristic-dl: needs --z3")
+    sink = Sink("heuristic-dl")
+    stopped = {}  # scenario -> the smallest size at which Z3 did not finish
+    for rec in load("heuristic-dl"):
+        if (rec.get("z3") or {}).get("finished") is False:
+            stopped[rec["scenario"]] = min(stopped.get(rec["scenario"], rec["n"]), rec["n"])
+    for sc in args.scenarios:
+        for n in args.sizes:
+            inp = make_input("heuristic-dl", sc, f"ba:{n}:3", f"ba:{n}:3", "power-law", "reach",
+                             0, n=n)
+            if inp["id"] in sink.done or (args.filter and not re.search(args.filter, inp["id"])):
+                continue
+            if sc in stopped and n > stopped[sc]:
+                continue
+            with tempfile.TemporaryDirectory(prefix="cursor-eval-") as d:
+                tmp = Path(d)
+                inst, smt2 = tmp / "in.json", tmp / "rules.smt2"
+                counts = generate(inp, inst, tmp)
+                rec = instance_record(inp, counts)
+                if "gen_error" in counts:
+                    rec["outcome"] = "n/a"
+                    sink.write(rec)
+                    log(f"heuristic-dl {inp['id']}: generation failed: {counts['gen_error']}")
+                    continue
+                r = synthesize(inst, tmp, ["--smt2", str(smt2)], stats=False)
+                rec.update({k: r.get(k) for k in ("outcome", "code", "rules", "levels")})
+                inst.unlink()  # room for Z3 at the largest sizes
+                if not smt2.exists():
+                    sink.write(rec)
+                    log(f"heuristic-dl {inp['id']}: no formula ({rec['outcome']})")
+                    continue
+                zs = repeat(lambda: run_z3(args.z3, smt2, tmp, args.solver_cap, args.z3_mem_gb,
+                                           stats=True, opts=Z3_DL_OPTS),
+                            args.reps, lambda z: z["verdict"] in ("sat", "unsat"),
+                            lambda z: z["s"])
+                z = rec["z3"] = dict(zs[0])
+                z["opts"] = Z3_DL_OPTS
+                z["finished"] = zs[0]["verdict"] in ("sat", "unsat")
+                z["reps_s"] = [x["s"] for x in zs]
+                if z["finished"]:
+                    z["agrees"] = z["verdict"] == ("unsat" if rec["outcome"] == "none" else "sat")
+                else:
+                    stopped[sc] = n
+            sink.write(rec)
+            log(f"heuristic-dl {rec['id']}: {rec.get('updates')} updates, {rec.get('rules')} "
+                f"rules; CURSOR {rec['outcome']}; Z3, difference logic: "
+                f"{show_solver(z, z['s'])}" + ("" if z["finished"] else f", {z['verdict']}"))
+            if z.get("agrees") is False:
+                raise SystemExit(f"{rec['id']}: Z3 says {z['verdict']}, CURSOR {rec['outcome']}")
 
 
 def show_solver(v, seconds):
@@ -963,10 +1031,10 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("experiment",
                     choices=["corpus", "fallback", "scale", "igp-scale", "smt", "heuristic",
-                             "smoke", "env"])
+                             "heuristic-dl", "smoke", "env"])
     ap.add_argument("--filter", help="only inputs whose id matches this regular expression")
     ap.add_argument("--reps", type=int, help="timed runs per input (scale 5, igp-scale 3, "
-                    "fallback 3, heuristic 3)")
+                    "fallback 3, heuristic and heuristic-dl 3)")
     ap.add_argument("--seeds", type=int, help="seeds per size (scale 3, igp-scale 5)")
     ap.add_argument("--sizes", type=int, nargs="+", help="router counts of the size series")
     ap.add_argument("--one-thread-at", type=int, nargs="*", default=[1000],
@@ -974,9 +1042,9 @@ def main():
     ap.add_argument("--z3", default=os.environ.get("Z3"), help="Z3 binary (or $Z3)")
     ap.add_argument("--z3-cap", type=float, default=300.0, help="seconds Z3 may take (300)")
     ap.add_argument("--solver-cap", type=float, default=HEURISTIC_CAP,
-                    help="heuristic: seconds each solver may take (600)")
+                    help="heuristic, heuristic-dl: seconds each solver may take (600)")
     ap.add_argument("--scenarios", nargs="+", default=HEURISTIC_SCENARIOS,
-                    help="heuristic: scenarios (fm2msrr fm2scrr)")
+                    help="heuristic, heuristic-dl: scenarios (fm2msrr fm2scrr)")
     ap.add_argument("--z3-mem-gb", type=float, default=12.0, help="memory Z3 may use (12)")
     ap.add_argument("--walk-max", type=int, default=25000,
                     help="fallback: walk orders of at most this many updates (25000)")
@@ -998,7 +1066,8 @@ def main():
         log("eval.py: note: the working tree has uncommitted changes to tracked files")
     defaults = {"scale": (5, 3, SCALE_SIZES), "igp-scale": (3, 5, IGP_SCALE_SIZES),
                 "fallback": (3, None, None), "smt": (None, None, SCALE_SIZES),
-                "heuristic": (3, None, HEURISTIC_SIZES)}
+                "heuristic": (3, None, HEURISTIC_SIZES),
+                "heuristic-dl": (3, None, HEURISTIC_SIZES)}
     reps, seeds, sizes = defaults.get(args.experiment, (None, None, None))
     args.reps = args.reps or reps
     args.seeds = args.seeds or seeds
@@ -1010,6 +1079,7 @@ def main():
         "igp-scale": run_igp_scale,
         "smt": run_smt,
         "heuristic": run_heuristic,
+        "heuristic-dl": run_heuristic_dl,
         "smoke": run_smoke,
         "env": lambda a: log(json.dumps(env, indent=2)),
     }[args.experiment](args)

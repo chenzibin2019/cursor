@@ -553,6 +553,264 @@ def e1_tables(scale, igp_scale, smt, corpus):
 Z3_FLOOR = None  # Z3's time on a trivial formula, set by main()
 
 
+# ---------------------------------------------------------------------------------------------
+# E4: the stringent rules against a solver alone
+
+
+def fmt_secs(s):
+    """Seconds, with a thousands separator from 100 s on."""
+    return fmt_time(s) if s < 100 else f"{s:,.0f} s"
+
+
+def fmt_us(s):
+    """A short time in microseconds below a millisecond."""
+    return f"{s * 1e6:.0f} µs" if s < 1e-3 else fmt_time(s)
+
+
+def fmt_bytes(b):
+    return f"{b / 1e3:,.0f} kB" if b < 1e6 else f"{b / 1e6:,.1f} MB"
+
+
+def fmt_long(s):
+    """Seconds in the unit that keeps a long time readable: s, min, h, days, years."""
+    if s is None:
+        return ""
+    if s < 120:
+        return fmt_time(s)
+    if s < 7200:
+        return f"{s / 60:.0f} min"
+    if s < 2 * 86400:
+        return f"{s / 3600:.1f} h"
+    if s < 2 * 365.25 * 86400:
+        return f"{s / 86400:.1f} days"
+    return f"{s / (365.25 * 86400):.1f} years"
+
+
+# Two-sided 95% quantiles of Student's t by degrees of freedom (larger: the next smaller key).
+T95 = {1: 12.71, 2: 4.30, 3: 3.18, 4: 2.78, 5: 2.57, 6: 2.45, 7: 2.36, 8: 2.31, 9: 2.26,
+       10: 2.23, 12: 2.18, 15: 2.13, 20: 2.09, 30: 2.04, 60: 2.00, 120: 1.98}
+
+
+class PowerFit:
+    """Least squares of log t on log x, t = a * x^b, with a 95% prediction interval."""
+
+    def __init__(self, points):
+        self.n = len(points)
+        xs = [math.log(x) for x, _ in points]
+        ys = [math.log(t) for _, t in points]
+        self.mx = sum(xs) / self.n
+        my = sum(ys) / self.n
+        self.sxx = sum((x - self.mx) ** 2 for x in xs)
+        self.b = sum((x - self.mx) * (y - my) for x, y in zip(xs, ys)) / self.sxx
+        self.la = my - self.b * self.mx
+        res = sum((y - self.la - self.b * x) ** 2 for x, y in zip(xs, ys))
+        tot = sum((y - my) ** 2 for y in ys)
+        self.r2 = 1 - res / tot if tot else 1.0
+        dof = self.n - 2
+        self.s = math.sqrt(res / dof) if dof > 0 else 0.0
+        self.t = T95[max(k for k in T95 if k <= dof)] if dof > 0 else float("inf")
+
+    def __call__(self, x):
+        return math.exp(self.la + self.b * math.log(x))
+
+    def interval(self, x):
+        lx = math.log(x)
+        half = self.t * self.s * math.sqrt(1 + 1 / self.n + (lx - self.mx) ** 2 / self.sxx)
+        mid = self.la + self.b * lx
+        return math.exp(mid - half), math.exp(mid + half)
+
+    def reaches(self, t):
+        """The x at which the fit reaches time t."""
+        return math.exp((math.log(t) - self.la) / self.b)
+
+
+FIT_FROM = 1.0  # seconds; solver times below this are dominated by fixed costs and not fitted
+
+
+def ordering_s(phases):
+    """Time of the ordering once the rules exist: levels (or the solver) and the check."""
+    if not phases or "time_synth" not in phases:
+        return None
+    return phases["time_synth"] - phases.get("time_normalize", 0.0)
+
+
+# The two runs of Z3 on the paper's formula: its default configuration (experiment heuristic)
+# and its difference-logic solver (experiment heuristic-dl).
+Z3_RUNS = {"z3": "Z3 alone, default", "dl": "Z3 alone, difference logic"}
+
+
+def z3_cells(z):
+    """One run of Z3 on an input: whether it finished (None: not run), its median time, the
+    time it spent when it did not finish, its verdict and a few of its statistics."""
+    z = z or {}
+    done = z.get("finished")
+    return {
+        "state": done,
+        "t": median(z.get("reps_s") or []) if done else None,
+        "spent": z.get("s") if done is False else None,
+        "verdict": z.get("verdict"),
+        "detail": z.get("detail"),
+        "smt2_bytes": z.get("smt2_bytes"),
+        # Z3 leaves a counter out of its statistics while it is zero.
+        "stats": {k: (z.get("stats") or {}).get(k, 0) for k in (
+            "decisions", "conflicts", "arith-pivots", "max-memory")} if done else None,
+    }
+
+
+def z3_fit(rows, key):
+    """The power fit of one Z3 run's finished times of at least FIT_FROM on the updates, two
+    holdouts (fits without the largest finished point: on all the others and on the three
+    smallest only, each asked for that point) and the largest finished row."""
+    pts = [(w["updates"], w[key]["t"]) for w in rows if w[key]["t"] and w[key]["t"] >= FIT_FROM]
+    hold = {}
+    if len(pts) >= 4:
+        for name, k in (("rest", len(pts) - 1), ("first3", 3)):
+            f = PowerFit(pts[:k])
+            hold[name] = {"fitted": k, "upto": pts[k - 1][0], "updates": pts[-1][0],
+                          "measured": pts[-1][1], "predicted": f(pts[-1][0]),
+                          "interval": f.interval(pts[-1][0]), "b": f.b}
+    last = max((w for w in rows if w[key]["t"]), key=lambda w: w["updates"], default=None)
+    return {"fit": PowerFit(pts) if len(pts) >= 3 else None, "points": pts, "holdout": hold,
+            "last": last}
+
+
+def e4_series(heur, dl=None):
+    """Per scenario: rows in size order with the times of CURSOR, the built-in solver alone and
+    the two runs of Z3 alone, and for each run of Z3 the power fit of its finished times."""
+    dl_by_id = {r["id"]: r for r in dl or []}
+    out = {}
+    # The scenario of the paper's scalability experiment first.
+    first = ["fm2msrr", "fm2scrr"]
+    for sc in sorted({r["scenario"] for r in heur},
+                     key=lambda sc: (first + BGP_SCENARIOS).index(sc)):
+        rows = []
+        for r in sorted((r for r in heur if r["scenario"] == sc), key=lambda r: r["n"]):
+            if r.get("outcome") not in ORDER + ["none"]:
+                continue
+            so = r.get("solver_only") or {}
+            rows.append({
+                "n": r["n"], "updates": r["updates"], "rules": r["rules"],
+                "levels": r["levels"],
+                "engine": per_input(r, "engine_s"), "wall": per_input(r, "wall_s"),
+                "rss_kb": per_input(r, "rss_kb"),
+                "order": median(ordering_s(x.get("phases")) for x in r.get("reps", [])),
+                "so_state": so.get("finished"), "so_conflicts": so.get("fb_conflicts"),
+                "so_decisions": (so.get("fb_stats") or {}).get("decisions"),
+                "so_engine": median(x.get("engine_s") for x in so.get("reps", [])),
+                "so_order": median(ordering_s(x.get("phases")) for x in so.get("reps", [])),
+                "so_wall": median(x.get("wall_s") for x in so.get("reps", [])),
+                "so_rss_kb": median(x.get("rss_kb") for x in so.get("reps", [])),
+                "z3": z3_cells(r.get("z3")),
+                "dl": z3_cells((dl_by_id.get(r["id"]) or {}).get("z3")),
+            })
+        out[sc] = {"rows": rows, **{k: z3_fit(rows, k) for k in Z3_RUNS}}
+    return out
+
+
+def z3_text(c, fit, last, w, cap):
+    """The cell of one run of Z3 at row w: measured, over the cap, out of memory, or the fit's
+    value beyond its largest finished size; and the ratio to CURSOR's whole run."""
+    if c["t"] is not None:
+        return fmt_time(c["t"]), f"{c['t'] / w['wall']:,.0f}×"
+    if c["state"] is False and c["verdict"] == "over-cap":
+        return f"over {cap:.0f} s", f"over {cap / w['wall']:,.0f}×"
+    if c["state"] is False:
+        return f"no answer ({c['verdict']}, {fmt_time(c['spent'])})", ""
+    if fit and last and w["updates"] > last["updates"]:
+        t = fit(w["updates"])
+        return f"projected {fmt_long(t)}", f"{t / w['wall']:,.0f}× (projected)"
+    return "", ""
+
+
+def e4_tables(heur, dl, cap):
+    tables = []
+    series = e4_series(heur, dl)
+    for sc, ser in series.items():
+        t = Table(f"e4_{sc}", f"E4. {sc} on ba:n:3: the stringent rules against a solver alone",
+                  ["routers", "updates", "rules", "CURSOR: ordering", "CURSOR: whole run",
+                   "built-in solver alone: ordering", "built-in solver alone: whole run",
+                   "Z3 alone, default", "Z3 alone, difference logic",
+                   "Z3 default / CURSOR whole run", "Z3 difference logic / CURSOR whole run"],
+                  "Ordering: the time from the normalized rules to the checked order (the "
+                  "stringent levels for CURSOR, the solver for the solver alone), both with the "
+                  "final check. Whole run: the `cursor synth` process, reading the instance "
+                  "included. Z3 alone: Z3 on the paper's plain formula of the same rules, "
+                  "reading the formula included, without the analysis that derives the rules; "
+                  "default: its default configuration; difference logic: "
+                  "smt.auto_config=false smt.arith.solver=1. Each run of Z3 is capped at "
+                  f"{cap:.0f} s and 12 GiB and not run at larger sizes after it first does not "
+                  "finish; a value marked projected comes from the power fit of its finished "
+                  "times of at least 1 s on the number of updates." + floor_note())
+        for w in ser["rows"]:
+            cells = {k: z3_text(w[k], ser[k]["fit"], ser[k]["last"], w, cap) for k in Z3_RUNS}
+            if w["so_state"] is True:
+                so_o, so_w = fmt_time(w["so_order"]), fmt_time(w["so_wall"])
+            elif w["so_state"] is False:
+                so_o, so_w = f"over {cap:.0f} s", ""
+            else:
+                so_o, so_w = "not run", ""
+            t.add(fmt_int(w["n"]), fmt_int(w["updates"]), fmt_int(w["rules"]),
+                  fmt_time(w["order"]), fmt_time(w["wall"]), so_o, so_w, cells["z3"][0],
+                  cells["dl"][0], cells["z3"][1], cells["dl"][1])
+        tables.append(t)
+        for key, label in Z3_RUNS.items():
+            fit, last = ser[key]["fit"], ser[key]["last"]
+            if not fit or not any(w["updates"] > last["updates"] for w in ser["rows"]):
+                continue
+            note = (f"{label}. Fit: t = a·U^b on the {fit.n} finished runs of at least "
+                    f"{FIT_FROM:.0f} s (U = updates), least squares on the logarithms: "
+                    f"b = {fit.b:.2f}, R² = {fit.r2:.4f}; the fit reaches {cap:.0f} s at "
+                    f"{fit.reaches(cap):,.0f} updates. Lower bound: the largest finished time "
+                    f"scaled linearly in the updates ({fmt_time(last[key]['t'])} at "
+                    f"{last['updates']:,} updates).")
+            for h in ser[key]["holdout"].values():
+                lo, hi = h["interval"]
+                note += (f" Fitted on the {h['fitted']} smallest of those runs (up to "
+                         f"{h['upto']:,} updates), the fit gives {fmt_secs(h['predicted'])} "
+                         f"(95%: {fmt_secs(lo)} to {fmt_secs(hi)}) for the largest, "
+                         f"{h['updates']:,} updates, which took {fmt_secs(h['measured'])}.")
+            p = Table(f"e4_{sc}_projection" + ("" if key == "z3" else f"_{key}"),
+                      f"E4. {sc}: {label}, projected beyond its largest finished size, "
+                      "against CURSOR measured",
+                      ["routers", "updates", "measured", "projected", "95% prediction interval",
+                       "lower bound (linear)", "CURSOR: whole run", "CURSOR: engine",
+                       "projected / CURSOR whole run"], note)
+            for w in ser["rows"]:
+                if w["updates"] <= last["updates"]:
+                    continue
+                c = w[key]
+                lo, hi = fit.interval(w["updates"])
+                measured = ("not run" if c["state"] is None else f"over {cap:.0f} s"
+                            if c["verdict"] == "over-cap" else f"no answer ({c['verdict']})")
+                p.add(fmt_int(w["n"]), fmt_int(w["updates"]), measured,
+                      fmt_long(fit(w["updates"])), f"{fmt_long(lo)} – {fmt_long(hi)}",
+                      fmt_long(last[key]["t"] * w["updates"] / last["updates"]),
+                      fmt_time(w["wall"]), fmt_time(w["engine"]),
+                      f"{fit(w['updates']) / w['wall']:,.0f}×")
+            tables.append(p)
+    c = Table("e4_counters", "E4. What the solvers did where Z3 finished",
+              ["scenario", "routers", "rules", "built-in solver alone: decisions",
+               "built-in solver alone: conflicts", "Z3", "Z3: decisions", "Z3: conflicts",
+               "Z3: simplex pivots", "Z3: time per decision", "Z3: peak memory", "formula"],
+              "Decisions, conflicts and pivots as the solvers count them (Z3: `-st`). Z3's time "
+              "per decision is its whole time over its decisions; its peak memory is its own "
+              "statistic; the formula is the size of the SMT-LIB file.")
+    for sc, ser in series.items():
+        for w in ser["rows"]:
+            for key, label in Z3_RUNS.items():
+                zs = w[key]["stats"]
+                if not zs:
+                    continue
+                c.add(sc, fmt_int(w["n"]), fmt_int(w["rules"]), fmt_int(w["so_decisions"]),
+                      fmt_int(w["so_conflicts"]), label.removeprefix("Z3 alone, "),
+                      fmt_int(zs["decisions"]), fmt_int(zs["conflicts"]),
+                      fmt_int(zs["arith-pivots"]),
+                      fmt_us(w[key]["t"] / zs["decisions"]) if zs["decisions"] else "",
+                      f"{zs['max-memory']:,.0f} MB", fmt_bytes(w[key]["smt2_bytes"]))
+    tables.append(c)
+    return tables
+
+
 def floor_note():
     return (f" Z3 takes {fmt_time(Z3_FLOOR)} on a trivial formula (starting the process), so "
             "that much of every Z3 time is a floor." if Z3_FLOOR else "")
@@ -564,6 +822,15 @@ def z3_floor(results):
     return json.loads(path.read_text())["median_s"] if path.exists() else None
 
 
+def heuristic_cap(results):
+    """The solver cap of the E4 run: the time of its first run that did not finish, else the
+    harness default."""
+    recs = load(results, "heuristic") or []
+    over = [r["z3"]["s"] for r in recs if (r.get("z3") or {}).get("finished") is False
+            and r["z3"].get("verdict") == "over-cap"]
+    return round(min(over)) if over else 600.0
+
+
 def main():
     global Z3_FLOOR
     results = Path(sys.argv[1]) if len(sys.argv) > 1 else ROOT / "eval" / "results"
@@ -573,12 +840,16 @@ def main():
     scale = load(results, "scale")
     igp_scale = load(results, "igp-scale")
     smt = load(results, "smt")
+    heur = load(results, "heuristic")
+    heur_dl = load(results, "heuristic-dl")
     tables = []
     if corpus:
         tables += e2_tables(corpus)
     if fb:
         tables += e3_tables(fb)
     tables += e1_tables(scale, igp_scale, smt, corpus)
+    if heur:
+        tables += e4_tables(heur, heur_dl, heuristic_cap(results))
     for t in tables:
         t.write()
         print(t.markdown())

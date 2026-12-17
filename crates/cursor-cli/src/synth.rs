@@ -97,7 +97,7 @@ pub struct SynthArgs {
     /// For measurements: order by the solver alone. Skips the level-based synthesis and every
     /// step of the exact search before its solver (decomposition by the stringent rules, greedy
     /// order, rules on demand) and hands every order rule to the solver at once. Same verdict,
-    /// usually much slower; pass --max-conflicts 0 to let it run without a conflict budget.
+    /// slower; pass --max-conflicts 0 to let it run without a conflict budget.
     #[arg(long)]
     pub solver_only: bool,
     /// Largest number of solver conflicts the exact search may spend; 0 means no limit.
