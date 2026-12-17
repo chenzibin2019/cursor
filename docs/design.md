@@ -685,8 +685,10 @@ Over the whole corpus (`eval/eval.py corpus-learn`: the 28,802 inputs whose anal
 again under the learn search), the stringent rules order 19,172 of the 19,200 BGP inputs (1 graph;
 the decomposition orders the other 28, 2 graphs) and 6,796 of the 9,602 IGP inputs; of the other
 IGP inputs 1,976 explore 2 graphs, 665 explore 3 and 165 more than 3. The fallback takes under
-10 ms on 2,639 of the 2,834 inputs with cyclic stringent rules. The tables by flow count and the
-figure of synthesis time against the number of updates are in the README.
+10 ms on 2,639 of the 2,834 inputs with cyclic stringent rules. The 480 other inputs, whose
+analysis hit a budget or the time limit in the corpus run, stop before there are rules here too
+(`--undecided`). The tables by flow count and the figure of synthesis time against the number of
+updates are in the README.
 
 **Levels.** A valid order fixes levels by `levels_from_order`: with `pos` from the order, each
 rule keeps these edges of its stringent rule:

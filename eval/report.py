@@ -28,6 +28,7 @@ CYCLIC = ["decomposition", "greedy", "learn", "solver", "none", "conflict-budget
 ANALYSED = ORDER + ["none"]
 NOT_ANALYSED = ["cube-budget", "node-budget", "time-cap", "error"]
 SAFETY_CAP = 600.0  # seconds: eval.py's limit for a run that has no other (corpus-learn's retry)
+CORPUS_CAP = 60.0  # seconds per corpus input (eval.py)
 BGP_SCENARIOS = ["fm2scrr", "scrr2fm", "fm2mcrr", "mcrr2fm", "fm2msrr", "acquisition", "split"]
 IGP_SCENARIOS = ["double-igp", "halve-igp"]
 PROPSETS = ["reach", "reach+waypoint", "waypoint-eq9", "waypoint-egress"]
@@ -497,13 +498,25 @@ def corpus_learn_tables(recs, corpus):
     if rerun_undecided:
         reasons = [("cube-budget", "cube budget"), ("node-budget", "node budget"),
                    ("time-cap", "time limit")]
+        pending = any(r["outcome"] in NOT_ANALYSED and r["id"] not in rerun for r in corpus)
+        note = ("Both runs with the same budgets and a limit of 60 s per input, on different "
+                "machines (the rerun's is the slower). *Decided*: the analysis gave rules, and "
+                "the input counts in the tables above with its graphs.")
+        base = {r["id"]: r for r in corpus}
+        budgets = ("cube-budget", "node-budget")
+        same = [r["wall_s"] / base[r["id"]]["wall_s"] for r in rerun_undecided
+                if r["outcome"] == r["corpus_outcome"] and r["outcome"] in budgets]
+        if same:
+            note += (f" The {len(same):,} inputs that hit the same budget in both runs take a "
+                     f"median of {statistics.median(same):.2f} times as long in the rerun.")
+        late = [r["wall_s"] for r in corpus if r["outcome"] in budgets and r["wall_s"] > CORPUS_CAP]
+        if late:
+            note += (f" The corpus run recorded {len(late):,} of its budget outcomes after more "
+                     f"than {CORPUS_CAP:g} s (up to {max(late):.1f} s), past its limit.")
         t = Table("corpus_learn_undecided",
                   "Inputs the corpus run did not decide, run again (learn search)",
                   ["corpus run", "inputs"] + [f"rerun: {lab}" for _, lab in reasons]
-                  + ["rerun: decided", "not run yet"],
-                  "Both runs with the same budgets and a limit of 60 s per input, on different "
-                  "machines (the rerun's is the slower). *Decided*: the analysis gave rules, and "
-                  "the input counts in the tables above with its graphs.")
+                  + ["rerun: decided"] + (["not run yet"] if pending else []), note)
         for fam, flab in (("bgp", "BGP"), ("igp", "IGP")):
             for o, lab in reasons:
                 cs = [r for r in corpus if r["family"] == fam and r["outcome"] == o]
@@ -514,7 +527,7 @@ def corpus_learn_tables(recs, corpus):
                 t.add(f"{flab}, {lab}", fmt_int(len(cs)),
                       *[fmt_int(sum(1 for r in rs if r["outcome"] == o2)) for o2, _ in reasons],
                       fmt_int(sum(1 for r in rs if r["outcome"] not in NOT_ANALYSED)),
-                      fmt_int(len(cs) - len(rs)))
+                      *([fmt_int(len(cs) - len(rs))] if pending else []))
         tables.append(t)
 
     t = Table("corpus_graphs_exact", "Inputs by the exact number of graphs explored",

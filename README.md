@@ -741,14 +741,13 @@ rules over update names, and its count of graphs is the measure of this section.
 **The whole corpus under the learn search.** `python3 eval/eval.py corpus-learn` runs the corpus
 again with `--fallback-search learn`, each input once, with the same budgets and the same limit of
 60 s per input as the corpus run. It reruns the 28,802 inputs whose analysis gave rules there
-(19,200 of the 19,206 BGP inputs and 9,602 of the 10,076 IGP inputs). The 480 others hit a budget
-or the time limit before there were rules; they never reach the fallback, and the table gives
-their outcome in the corpus run (`--undecided` runs them too). Every verdict is the corpus run's,
-the stringent rules, the decomposition and the first greedy order settle the same inputs, and each
-of the 2,834 inputs with cyclic stringent rules explores as many graphs, after as many dead ends,
-as in the learn experiment above. The dependency graphs explored per input, the stringent graph
-included, so that 1 graph means that the stringent rules gave the order and 2 graphs one graph
-after the stringent one:
+(19,200 of the 19,206 BGP inputs and 9,602 of the 10,076 IGP inputs) and, with `--undecided`, the
+480 others, whose analysis stopped before there were rules (*not analysed*, below). Every verdict
+is the corpus run's, the stringent rules, the decomposition and the first greedy order settle the
+same inputs, and each of the 2,834 inputs with cyclic stringent rules explores as many graphs,
+after as many dead ends, as in the learn experiment above. The dependency graphs explored per
+input, the stringent graph included, so that 1 graph means that the stringent rules gave the order
+and 2 graphs one graph after the stringent one:
 
 | Inputs | All | Not analysed | 1 graph (stringent rules) | 2 graphs | 3 | 4 | 5 | 6 to 10 | 11 to 100 | 101 to 1,000 | Over 1,000 |
 |---|---|---|---|---|---|---|---|---|---|---|---|
@@ -770,6 +769,26 @@ flows are added: 1,598 of the 1,646 analysed inputs with one flow, 754 of 1,554 
 1,520 with 20 and none of the 80 with 50. Up to 3 flows no input explores more than 3 graphs; with
 5 flows at most 12, with 10 at most 258, and with 20 and 50 the most are the two inputs that the
 learn search hands to the solver (1,046 and 1,023 graphs).
+
+*Not analysed* means that the analysis stopped before there were rules: the violation of one flow
+has more than 100,000 cubes (`--max-cubes`), one task holds more than 33.5 million BDD nodes
+(`--max-nodes`), or the run reaches the limit of 60 s. Such an input has no dependency graph, not
+even the stringent one, never reaches the fallback and has no synthesis time. Run again, none of
+the 480 gets rules here either:
+
+| Corpus run | Inputs | Rerun: cube budget | Rerun: node budget | Rerun: time limit | Rerun: rules |
+|---|---|---|---|---|---|
+| BGP, node budget | 4 | 0 | 4 | 0 | 0 |
+| BGP, time limit | 2 | 0 | 0 | 2 | 0 |
+| IGP, cube budget | 130 | 111 | 0 | 19 | 0 |
+| IGP, node budget | 67 | 0 | 17 | 50 | 0 |
+| IGP, time limit | 277 | 0 | 0 | 277 | 0 |
+
+Of the 69 inputs that hit the time limit here instead of a budget, 60 hit their budget in the
+corpus run after 35 to 60 s, and this machine is slower on these inputs: the 132 that hit the same
+budget in both runs take a median of 1.61 times as long here (1.30 to 2.42 on four in five). The
+other 9, all `double-igp` on `ba:100:3`, hit their budget in the corpus run only after 60.5 to
+164.5 s, past that run's limit of 60 s, which every other record of it keeps.
 
 The synthesis time of every input whose analysis gave rules, against its number of updates
 (`eval/plot.py`):
@@ -1437,7 +1456,7 @@ explored, the dead ends and the learnt rules:
 ```
 
 The whole corpus again under the learn search, every input whose analysis gave rules in the corpus
-run (about 50 minutes on the rerun's machine; `--undecided` adds the 480 others, several hours,
+run (about 50 minutes on the rerun's machine; `--undecided` adds the 480 others, 6.6 hours there,
 nearly all of it spent reaching the budgets and the time limit again). It writes
 `eval/results/corpus-learn.jsonl`; `eval/report.py` writes its tables to `eval/tables`,
 `eval/plot.py` (which needs matplotlib) the figure to `eval/figures`, and `eval/export.py` every
