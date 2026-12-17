@@ -25,8 +25,9 @@ reachability of every prefix is preserved):
 | 1,000 | 500,234 | 121 ms | 551 ms |
 
 [Results](#results) has the tables for the other scenarios (among them `fm2mcrr-rehome`, which moves
-eBGP sessions during the same iBGP migration), for the fallback and for a data-center change (a
-hardware refresh of a Clos fabric under an ECMP redundancy requirement), and
+eBGP sessions during the same iBGP migration), for the fallback, for the stringent rules against a
+solver alone and for a data-center change (a hardware refresh of a Clos fabric under an ECMP
+redundancy requirement), and
 [Limits](#limits) says where the tool stops: IGP weight changes are the hard case, and a waypoint
 flow whose rules number in the hundreds of thousands is where it ends.
 
@@ -88,6 +89,7 @@ updates):
 `synth --igp-order first-use|boundary` sets the BDD variable order of the IGP runs (default `boundary`, computed before each run).
 `synth --no-igp-refine` gives every run of an IGP task a variable for every update in its cost corridor; by default the update set is refined, round by round, to the updates on shortest paths from the run's sources (same rules as functions, usually far smaller BDDs on large inputs).
 `synth --cover-order same|weight` sets the variable order in which the cover of a violation is extracted (default `weight`: a large violation is rebuilt with its most influential updates on top when that keeps it small; same rules as functions, their number can differ).
+`synth --solver-only`, for measurements, orders by the fallback's solver alone: no level-based synthesis and none of the fallback's steps in front of its solver, every A-B rule handed to it at once (same verdict, slower; Results, "The stringent rules against a solver alone").
 
 ## The four choices
 
@@ -616,6 +618,123 @@ to the solver, at most 316 for one input; the solver needed 1,179 conflicts in t
 in total on the plain formulas and at most 11.3 s on one, and agrees with the fallback on every
 one of the 363 inputs.
 
+### The stringent rules against a solver alone
+
+The level-based synthesis on the stringent rules is the paper's heuristic. It is not complete:
+cyclic stringent rules leave it without an order although one may exist, and then the fallback above
+runs. But when it succeeds it orders the updates in one pass over the rules. Without it, every A-B
+rule goes to a solver. To measure what that costs, each input below was ordered four ways, from the
+same rules:
+
+| Run | What orders the updates |
+|---|---|
+| CURSOR | the levels of the stringent rules (the tool as built) |
+| Built-in solver alone | the fallback's solver, handed every A-B rule at once, with no conflict budget: `cursor synth --solver-only --max-conflicts 0`. No level-based synthesis, and none of the fallback's steps in front of its solver (settling by the stringent rules, greedy order, rules on demand) |
+| Z3 alone, default | Z3 5.5.0 with its default configuration on the paper's plain formula of the same rules (`--smt2`) |
+| Z3 alone, difference logic | the same with `smt.auto_config=false smt.arith.solver=1`: Z3's solver for difference logic. For this formula Z3's automatic configuration picks its simplex-based arithmetic, and `smt.arith.solver` takes effect only once the automatic configuration is off |
+
+Each solver run is capped at 600 s, and Z3 also at 12 GiB of memory. Once a solver does not finish
+at one size, it is not run at the larger sizes of that scenario. The inputs are the scenario of the
+paper's scalability experiment (`fm2msrr`) and `fm2scrr` (a full mesh becomes one route-reflector
+cluster), with reachability of every prefix, on `ba:n:3` with seed 0 for 20 sizes from 50 to 5,000
+routers, up to 12.5 million updates. CURSOR and the built-in solver return an order in two levels at
+every size, and every Z3 run that finished says `sat`.
+
+"Ordering" is the step from the normalized rules to the checked order: the levels or the solver,
+then the final check. The analysis before it is the same for CURSOR and the built-in solver. Z3's
+time is its whole process, reading the formula included. It leaves out the analysis that derives the
+rules, which a tool built on Z3 would need as well, so comparing Z3 with CURSOR's whole run favors
+Z3. Times are medians of three runs. A solver run that took over 10 s was run once.
+
+`fm2msrr`:
+
+| Routers | Updates | Rules | CURSOR: ordering | CURSOR: whole run | Built-in solver alone: ordering | Built-in solver alone: whole run | Z3 alone, default | Z3 alone, difference logic |
+|---|---|---|---|---|---|---|---|---|
+| 100 | 5,106 | 1,412 | 0.13 ms | 12 ms | 0.76 ms | 11 ms | 59 ms | 59 ms |
+| 450 | 101,653 | 34,225 | 2.7 ms | 91 ms | 21 ms | 107 ms | 3.16 s | 1.09 s |
+| 1,000 | 500,234 | 155,907 | 15 ms | 504 ms | 129 ms | 600 ms | 68.6 s | 5.81 s |
+| 1,415 | 1,000,804 | 317,798 | 36 ms | 1.06 s | 292 ms | 1.29 s | 269 s | 12.4 s |
+| 1,700 | 1,443,972 | 486,168 | 50 ms | 1.56 s | 453 ms | 1.92 s | 564 s | 22.9 s |
+| 2,000 | 1,998,056 | 673,242 | 86 ms | 2.25 s | 667 ms | 2.72 s | over 600 s (projected 18 min) | 27.3 s |
+| 2,300 | 2,641,922 | 885,173 | 126 ms | 3.20 s | 1.03 s | 4.10 s | projected 30 min | 67.5 s |
+| 2,600 | 3,375,550 | 1,120,939 | 185 ms | 3.95 s | 1.38 s | 5.11 s | projected 49 min | 48.3 s |
+| 3,000 | 4,493,372 | 1,517,430 | 260 ms | 5.61 s | 2.08 s | 7.32 s | projected 86 min | 125 s |
+| 3,500 | 6,115,109 | 2,050,086 | 402 ms | 7.97 s | 3.06 s | 10.4 s | projected 2.6 h | 161 s |
+| 4,000 | 7,986,202 | 2,738,279 | 529 ms | 10.4 s | 4.01 s | 13.7 s | projected 4.4 h | 130 s |
+| 4,500 | 10,106,669 | 3,242,514 | 636 ms | 13.7 s | 5.52 s | 18.4 s | projected 7.0 h | out of memory |
+| 5,000 | 12,476,518 | 4,142,477 | 865 ms | 16.8 s | 6.48 s | 21.8 s | projected 10.5 h | projected 5.0 min |
+
+`fm2scrr`:
+
+| Routers | Updates | Rules | CURSOR: ordering | CURSOR: whole run | Built-in solver alone: ordering | Built-in solver alone: whole run | Z3 alone, default | Z3 alone, difference logic |
+|---|---|---|---|---|---|---|---|---|
+| 100 | 4,950 | 846 | 0.11 ms | 9.6 ms | 0.73 ms | 13 ms | 50 ms | 46 ms |
+| 450 | 101,025 | 19,170 | 2.2 ms | 100 ms | 15 ms | 102 ms | 2.35 s | 780 ms |
+| 1,000 | 499,500 | 94,850 | 11 ms | 474 ms | 93 ms | 562 ms | 61.0 s | 4.04 s |
+| 1,415 | 1,000,405 | 189,363 | 27 ms | 981 ms | 203 ms | 1.15 s | 235 s | 8.89 s |
+| 1,700 | 1,444,150 | 274,295 | 45 ms | 1.46 s | 325 ms | 1.79 s | 482 s | 16.1 s |
+| 2,000 | 1,999,000 | 379,700 | 52 ms | 1.98 s | 430 ms | 2.37 s | over 600 s (projected 16 min) | 20.5 s |
+| 2,300 | 2,643,850 | 502,205 | 81 ms | 2.94 s | 584 ms | 3.18 s | projected 27 min | 25.3 s |
+| 2,600 | 3,378,700 | 641,810 | 103 ms | 3.40 s | 777 ms | 4.14 s | projected 44 min | 65.1 s |
+| 3,000 | 4,498,500 | 854,550 | 141 ms | 4.73 s | 1.13 s | 5.96 s | projected 78 min | 46.3 s |
+| 3,500 | 6,123,250 | 1,163,225 | 245 ms | 6.47 s | 1.67 s | 7.88 s | projected 2.4 h | 230 s |
+| 4,000 | 7,998,000 | 1,519,400 | 300 ms | 8.98 s | 2.18 s | 10.8 s | projected 4.1 h | 102 s |
+| 4,500 | 10,122,750 | 1,919,026 | 406 ms | 11.2 s | 3.02 s | 13.9 s | projected 6.5 h | 115 s |
+| 5,000 | 12,497,500 | 2,374,250 | 522 ms | 13.8 s | 3.96 s | 17.4 s | projected 9.9 h | out of memory |
+
+**Z3 in its default configuration** grows nearly with the square of the number of updates `U`. A
+least-squares fit of `t = a·U^b` on the logarithms of its finished times of at least 1 s gives `b =
+1.95` for `fm2msrr` (7 runs, 450 to 1,700 routers, R² = 0.9999) and `b = 1.98` for `fm2scrr` (7
+runs, R² = 0.9994). The fit predicts well inside the measured range. Fitted on only the three
+`fm2msrr` runs up to 300,739 updates, it gives 566 s for 1,443,972 updates, where Z3 took 564 s.
+Fitted on the six `fm2scrr` runs below 1,700 routers, it gives 500 s there, where Z3 took 482 s. The
+fit reaches 600 s at 1.5 and 1.6 million updates, and at 2,000 routers (2.0 million updates) Z3 did
+not answer within the cap in either scenario. A value marked "projected" is the fit's. At 5,000
+routers, 8.6 times the updates of the largest finished run, the 95% prediction interval is 9.4 to
+11.7 h for `fm2msrr` and 7.9 to 12.4 h for `fm2scrr`. Even scaled only linearly from its largest
+finished run, Z3 would take 81 and 69 min. CURSOR's whole run takes 16.8 s and 13.8 s at 5,000
+routers; the projections are 2,249 and 2,578 times as long. Measured, Z3 takes 362 and 331 times as
+long as CURSOR's whole run at 1,700 routers.
+
+**Z3 with its difference-logic solver** grows only a little faster than linearly: `b = 1.19` for
+`fm2msrr` (13 runs, 450 to 4,000 routers, R² = 0.98) and `b = 1.21` for `fm2scrr` (13 runs, 640 to
+4,500 routers, R² = 0.95). It makes exactly as many decisions as in the default configuration. From
+450 routers on, its time per decision is 20 to 41 µs, except at five sizes where it is 51 to 99 µs
+(`fm2msrr` at 2,300, 3,000 and 3,500 routers, `fm2scrr` at 2,600 and 3,500); those runs lie well
+above the fit. That comes from the input, not from the machine: run twice more, two of these sizes
+and two others took within 6% of their first time, with the same decisions. Memory stops it before
+the cap does. It needs 11.6 GB at 4,000 routers (`fm2msrr`) and runs out of its 12 GiB at 4,500
+routers for `fm2msrr` and at 5,000 for `fm2scrr`. Where it finishes, from 450 routers on, it takes 8
+to 36 times as long as CURSOR's whole run (median 13 for `fm2msrr`, 10 for `fm2scrr`). With enough
+memory, the fit gives 5.0 min (95%: 2.8 to 8.9 min) for `fm2msrr` and 3.6 min (1.4 to 8.8 min) for
+`fm2scrr` at 5,000 routers.
+
+**Why the built-in solver is fast here and Z3 in its default configuration is not.** In both
+scenarios each rule says that one of at most two session additions (`rr-…`) comes before the last of
+at most two session removals (`rm-…`). No update appears on both sides. Every order pair a solver
+can choose therefore goes from an addition to a removal, and no choice can close a cycle. The levels
+see the same structure: every addition is on level 0 and every removal on level 1. The built-in
+solver needs no conflict at any size and at most one decision per rule. From 450 routers on, its
+ordering time is 7 to 9 times that of the levels and grows at the same rate. In the whole run, where
+the analysis and reading the instance dominate, it adds 3% to 34%. Z3 needs no conflict either, in
+either configuration, and its decisions grow in proportion to the rules (about 1.2 per rule for
+`fm2msrr`, 2 for `fm2scrr`). In its default configuration Z3 uses its simplex-based arithmetic,
+whose tableau has a row for every distinct order atom of the formula (43,156 for `fm2msrr` at 450
+routers). Its time per decision then grows with the formula: for `fm2msrr` it is 75 µs at 450
+routers and 0.99 ms at 1,700. In both configurations its peak memory, from 450 routers on, is 50 to
+100 times the size of the formula: 2.5 GB for the 38 MB formula of `fm2msrr` at 1,700 routers.
+
+So against Z3 on the paper's formula in its default configuration, the stringent rules replace a
+time that grows nearly with the square of the input, and passes ten minutes at about 1.5 million
+updates, by a whole run that grows about in proportion to the input and takes 17 s at 12.5 million
+updates. Configured with its difference-logic solver, Z3 grows only a little faster than linearly,
+and the stringent rules save a factor of 8 to 36 in the whole run (10 and 13 at the median) until Z3
+runs out of memory. A solver built for these constraints, as the fallback's is, needs no search on
+rules this simple and stays within a constant factor of the levels. Against it the levels make the
+ordering step 7 to 9 times faster, and the solver's whole run takes 3% to 34% longer than CURSOR's.
+On inputs whose stringent rules are cyclic the levels do not apply; those are the subject of "The
+fallback on the A-B rules" above.
+
 ### A data-center change: hardware refresh of a Clos fabric (`clos-refresh`)
 
 Not one of the paper's scenarios; added to this repository as a realistic data-center change.
@@ -760,16 +879,18 @@ otherwise the code before the change.
 |  | `double-igp`, `ba:100:3`, seed 1 | 459 ms; 31 MB | 344 ms; 78 MB |
 |  | `fm2msrr --primary-prefix`, 450 routers, `--no-skip-covered` | 3.61 s; 211 MB | 3.17 s; 280 MB |
 | Lookup tables with a fast hash, sized once, when the model is built | `fm2msrr`, 1,000 routers: building the model (mimalloc on both sides) | 323 ms | 160 ms |
+| Levels from the stringent rules (`--solver-only` hands every A-B rule to the fallback's solver instead) | `fm2msrr`, 5,000 routers, 12,476,518 updates: ordering; whole run | 6.48 s; 21.8 s | 865 ms; 16.8 s |
 
 The rows on the variable order, the visiting order, the block-cut tree and the lookup tables were
 measured when each change was made (the lookup-table row is the best of five runs, against a build
-with the standard library's tables). The block-cut rows therefore show the tool of that time on
-both sides; the stress table of "IGP scenarios" has today's numbers for the same inputs. Everything
-else is the final code, both sides of a row in the same pass: the truth-table rows and the
-allocator rows are the best of seven runs taken in turns, every other row is a single run. The
-table of "IGP scenarios" has four more inputs for the three IGP switches. The orders with and
-without skipping are both safe; the rule sets can differ, because a skipped instance contributes
-no rules of its own.
+with the standard library's tables). The block-cut rows therefore show the tool of that time on both
+sides; the stress table of "IGP scenarios" has today's numbers for the same inputs. Everything else
+is the final code, both sides of a row in the same pass: the truth-table rows and the allocator rows
+are the best of seven runs taken in turns, the row on the levels gives CURSOR's median of three runs
+and a single run of the solver, which took over 10 s (Results, "The stringent rules against a solver
+alone"), every other row is a single run. The table of "IGP scenarios" has four more inputs for the
+three IGP switches. The orders with and without skipping are both safe; the rule sets can differ,
+because a skipped instance contributes no rules of its own.
 
 ## Limits
 
@@ -1020,6 +1141,8 @@ point to always be chosen"; `--waypoints-only` then drops the reachability prope
 - The plan's scope left out an exact search for cyclic stringent rules. It was added afterwards as
   the paper's fallback on the A-B rules, with a built-in solver in place of an SMT solver (Results,
   "The fallback on the A-B rules").
+- `synth --solver-only` was added for one measurement: the fallback's solver alone on every A-B
+  rule, without the level-based synthesis (Results, "The stringent rules against a solver alone").
 
 ## Tests
 
@@ -1027,7 +1150,7 @@ point to always be chosen"; `--waypoints-only` then drops the reachability prope
 ./ci.sh
 ```
 
-runs formatting, lints and `cargo test --workspace --release` (222 tests). GitHub Actions runs the
+runs formatting, lints and `cargo test --workspace --release` (223 tests). GitHub Actions runs the
 same script on every push to `main` and on every pull request (`.github/workflows/ci.yml`, Rust
 1.97.0). The layers:
 
@@ -1058,7 +1181,8 @@ same script on every push to `main` and on every pull request (`.github/workflow
    are checked against every rule and walked concretely at every prefix; on Abilene the verdict,
    order or no order, is compared with the exhaustive search over all 2^14 configurations; a
    reported set of conflicting rules is confirmed by a search over all orders of the updates it
-   involves; each step switched off in turn gives the same verdicts. With `CURSOR_Z3` set to an SMT
+   involves; each step switched off in turn gives the same verdicts, and so does the pipeline with
+   `--solver-only` on the inputs of at most 10,000 rules. With `CURSOR_Z3` set to an SMT
    solver binary, its verdict on the exported formula is compared on every input. Tests on
    hand-written and random networks run with the fallback off.
 9. **The IGP speed-ups, on generated scenarios**: each of them changes how a result is computed
@@ -1211,6 +1335,52 @@ scripts/rehome.sh
 cargo run -p cursor-testkit --release --example rehome_plans -- ba:450:3
 ```
 
+The comparison of the stringent rules with a solver alone. `heuristic` runs CURSOR, the built-in
+solver alone and Z3 in its default configuration on each input, `heuristic-dl` Z3 with its
+difference-logic solver; `--z3` names the Z3 binary. They append to `eval/results/heuristic.jsonl`
+and `heuristic-dl.jsonl` (committed gzipped). Here the first took about an hour and the second half
+an hour, most of it in Z3. `eval/report.py` writes the tables (`eval/tables/e4_*`, with the fits and
+the solvers' counters) and `eval/plot.py` the figure (`eval/figures/f8_heuristic`; it needs
+matplotlib):
+
+```bash
+python3 eval/eval.py heuristic --z3 /path/to/z3
+```
+
+```bash
+python3 eval/eval.py heuristic-dl --z3 /path/to/z3
+```
+
+```bash
+python3 eval/report.py
+```
+
+```bash
+python3 eval/plot.py
+```
+
+One size by hand:
+
+```bash
+./target/release/cursor gen fm2msrr --topology ba:1000:3 -o big.json
+```
+
+```bash
+./target/release/cursor synth big.json --summary --smt2 big.smt2 -o big.out.json
+```
+
+```bash
+./target/release/cursor synth big.json --summary --solver-only --max-conflicts 0 -o big.solver.json
+```
+
+```bash
+/path/to/z3 -smt2 -st big.smt2
+```
+
+```bash
+/path/to/z3 -smt2 -st smt.auto_config=false smt.arith.solver=1 big.smt2
+```
+
 The tables of the Clos refresh (engine time, best of `REPS` runs, 3 by default; the whole-run
 times and peak memory of the README come from the same commands run under a timer):
 
@@ -1279,8 +1449,9 @@ crates/
 ci.sh                formatting, lints and the test suite
 docs/plan.md         the plan
 docs/design.md       implementation notes: interfaces, algorithms, why each pruning rule is exact
-eval/                the evaluation harness (eval.py: corpus, fallback, scaling and SMT baseline runs;
-                     report.py and plot.py: tables and figures; fetch-zoo.sh: the Topology Zoo)
+eval/                the evaluation harness (eval.py: corpus, fallback, scaling and SMT baseline runs,
+                     the stringent rules against a solver alone; report.py and plot.py: tables
+                     and figures; fetch-zoo.sh: the Topology Zoo)
 examples/            small instances
 scripts/scale.sh     the scaling table
 scripts/sweep.sh     every scenario on a list of topologies, one table

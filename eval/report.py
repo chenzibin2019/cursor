@@ -571,12 +571,26 @@ def fmt_bytes(b):
     return f"{b / 1e3:,.0f} kB" if b < 1e6 else f"{b / 1e6:,.1f} MB"
 
 
+def fmt_long_range(lo, hi):
+    """Two long times in the unit that fmt_long picks for the larger."""
+    for limit, div, unit in ((7200, 60, "min"), (2 * 86400, 3600, "h"),
+                             (2 * 365.25 * 86400, 86400, "days")):
+        if hi < limit:
+            if hi < 120:
+                return f"{fmt_time(lo)} – {fmt_time(hi)}"
+            digits = 0 if unit == "min" and hi >= 600 else 1
+            return f"{lo / div:.{digits}f} – {hi / div:.{digits}f} {unit}"
+    return f"{lo / (365.25 * 86400):.1f} – {hi / (365.25 * 86400):.1f} years"
+
+
 def fmt_long(s):
     """Seconds in the unit that keeps a long time readable: s, min, h, days, years."""
     if s is None:
         return ""
     if s < 120:
         return fmt_time(s)
+    if s < 600:
+        return f"{s / 60:.1f} min"
     if s < 7200:
         return f"{s / 60:.0f} min"
     if s < 2 * 86400:
@@ -707,6 +721,15 @@ def e4_series(heur, dl=None):
     return out
 
 
+def z3_failure(c, cap):
+    """Why a run of Z3 gave no answer."""
+    if c["verdict"] == "over-cap":
+        return f"over {cap:.0f} s"
+    if "out of memory" in (c["detail"] or ""):
+        return "out of memory"
+    return f"no answer ({c['verdict']})"
+
+
 def z3_text(c, fit, last, w, cap):
     """The cell of one run of Z3 at row w: measured, over the cap, out of memory, or the fit's
     value beyond its largest finished size; and the ratio to CURSOR's whole run."""
@@ -715,7 +738,7 @@ def z3_text(c, fit, last, w, cap):
     if c["state"] is False and c["verdict"] == "over-cap":
         return f"over {cap:.0f} s", f"over {cap / w['wall']:,.0f}×"
     if c["state"] is False:
-        return f"no answer ({c['verdict']}, {fmt_time(c['spent'])})", ""
+        return f"{z3_failure(c, cap)} after {fmt_time(c['spent'])}", ""
     if fit and last and w["updates"] > last["updates"]:
         t = fit(w["updates"])
         return f"projected {fmt_long(t)}", f"{t / w['wall']:,.0f}× (projected)"
@@ -780,10 +803,9 @@ def e4_tables(heur, dl, cap):
                     continue
                 c = w[key]
                 lo, hi = fit.interval(w["updates"])
-                measured = ("not run" if c["state"] is None else f"over {cap:.0f} s"
-                            if c["verdict"] == "over-cap" else f"no answer ({c['verdict']})")
+                measured = "not run" if c["state"] is None else z3_failure(c, cap)
                 p.add(fmt_int(w["n"]), fmt_int(w["updates"]), measured,
-                      fmt_long(fit(w["updates"])), f"{fmt_long(lo)} – {fmt_long(hi)}",
+                      fmt_long(fit(w["updates"])), fmt_long_range(lo, hi),
                       fmt_long(last[key]["t"] * w["updates"] / last["updates"]),
                       fmt_time(w["wall"]), fmt_time(w["engine"]),
                       f"{fit(w['updates']) / w['wall']:,.0f}×")
@@ -806,7 +828,8 @@ def e4_tables(heur, dl, cap):
                       fmt_int(zs["decisions"]), fmt_int(zs["conflicts"]),
                       fmt_int(zs["arith-pivots"]),
                       fmt_us(w[key]["t"] / zs["decisions"]) if zs["decisions"] else "",
-                      f"{zs['max-memory']:,.0f} MB", fmt_bytes(w[key]["smt2_bytes"]))
+                      fmt_bytes(zs["max-memory"] * 2**20),  # Z3 counts MiB
+                      fmt_bytes(w[key]["smt2_bytes"]))
     tables.append(c)
     return tables
 

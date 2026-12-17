@@ -602,14 +602,15 @@ def f8_heuristic(heur, dl, cap):
     checked order) of CURSOR, where the stringent rules give the levels, and of the built-in
     solver alone; CURSOR's whole run; Z3 alone on the paper's plain formula in its default
     configuration (filled) and with its difference-logic solver (open), each with its power
-    fit beyond its largest finished run (dashed) and a triangle where it gave no answer."""
+    fit beyond its largest finished run (dashed), a triangle at the cap where it exceeded it
+    and a cross where it ran out of memory. Values at the right end of the lines."""
     series = R.e4_series(heur, dl)
     scs = list(series)
-    width = 3.3 * len(scs) + 0.8
-    fig, axes = plt.subplots(1, len(scs), figsize=(width, 3.8), sharey=True, squeeze=False)
+    width = 3.4 * len(scs) + 0.8
+    fig, axes = plt.subplots(1, len(scs), figsize=(width, 3.9), sharey=True, squeeze=False)
     axes = axes[0]
-    fig.subplots_adjust(left=0.85 / width, right=1 - 0.15 / width, top=0.71, bottom=0.12,
-                        wspace=0.07)
+    fig.subplots_adjust(left=0.85 / width, right=1 - 0.1 / width, top=0.70, bottom=0.12,
+                        wspace=0.06)
     handles = {}
     for ax, sc in zip(axes, scs):
         ser = series[sc]
@@ -617,34 +618,42 @@ def f8_heuristic(heur, dl, cap):
         order = [(w["updates"], w["order"]) for w in rows if w["order"]]
         wall = [(w["updates"], w["wall"]) for w in rows if w["wall"]]
         solver = [(w["updates"], w["so_order"]) for w in rows if w["so_state"] is True]
+        ends = []  # (x, y) of the values written at the right end of a line
         if order:
-            h = dot(ax, *zip(*order), SLOT[0], label="CURSOR: ordering by the stringent rules",
-                    line=True, fill=6 * PT)
-            handles["order"] = h
+            handles["order"] = dot(ax, *zip(*order), SLOT[0], line=True, fill=6 * PT,
+                                   label="CURSOR: ordering by the stringent rules")
+            ends.append(order[-1])
         if wall:
             handles["wall"] = ax.plot(*zip(*wall), color=SLOT[0], lw=LINE, ls=(0, (1.2, 1.8)),
                                       label="CURSOR: whole run", zorder=3)[0]
+            ends.append(wall[-1])
         if solver:
             handles["solver"] = dot(ax, *zip(*solver), SLOT[2], marker="s", line=True,
                                     fill=6 * PT, label="built-in solver alone: ordering")
         xmax = max(w["updates"] for w in rows)
         for key, lab, filled in (("z3", "Z3 alone, default configuration", True),
                                  ("dl", "Z3 alone, difference-logic solver", False)):
+            # An open marker's edge is drawn in the series color, a filled marker's ring in the
+            # surface color, so the open one is drawn smaller to look the same size.
+            look = dict(mfc=SLOT[1], mec=SURFACE, mew=RING) if filled else \
+                dict(mfc=SURFACE, mec=SLOT[1], mew=1.2 * PT)
+            grow = RING if filled else -1.2 * PT
             pts = [(w["updates"], w[key]["t"]) for w in rows if w[key]["t"] is not None]
             if pts:
-                handles[key] = ax.plot(*zip(*pts), marker="D", ms=6 * PT + RING,
-                                       mfc=SLOT[1] if filled else SURFACE,
-                                       mec=SURFACE if filled else SLOT[1],
-                                       mew=RING if filled else LINE, color=SLOT[1], lw=LINE,
-                                       label=lab, zorder=4)[0]
-            over = [w["updates"] for w in rows if w[key]["state"] is False]
+                handles[key] = ax.plot(*zip(*pts), marker="D", ms=6 * PT + grow, color=SLOT[1],
+                                       lw=LINE, label=lab, zorder=4, **look)[0]
+            over = [w["updates"] for w in rows
+                    if w[key]["state"] is False and w[key]["verdict"] == "over-cap"]
             if over:
                 handles["over"] = ax.plot(over, [cap] * len(over), ls="none", marker="^",
-                                          ms=8 * PT + RING, mfc=SLOT[1] if filled else SURFACE,
-                                          mec=SURFACE if filled else SLOT[1],
-                                          mew=RING if filled else LINE, zorder=5,
-                                          label="Z3 alone: no answer within the cap "
-                                                f"({cap:.0f} s) or memory")[0]
+                                          ms=8 * PT + grow, zorder=5, label="Z3 alone: over the "
+                                          f"cap ({cap:.0f} s)", **look)[0]
+            oom = [(w["updates"], w[key]["spent"]) for w in rows
+                   if w[key]["state"] is False and w[key]["verdict"] != "over-cap"]
+            if oom:
+                handles["oom"] = ax.plot(*zip(*oom), ls="none", marker="X", ms=8 * PT + grow,
+                                         zorder=5, label="Z3 alone: out of memory (12 GiB)",
+                                         **look)[0]
             fit, last = ser[key]["fit"], ser[key]["last"]
             if fit and last and xmax > last["updates"]:
                 k, x0 = 40, last["updates"]
@@ -652,13 +661,10 @@ def f8_heuristic(heur, dl, cap):
                 handles["fit"] = ax.plot(xs, [fit(v) for v in xs], color=SLOT[1], lw=LINE,
                                          ls=(0, (3, 2)), zorder=3,
                                          label="Z3 alone, projected (power fit)")[0]
-                ax.annotate(f"t ∝ U^{fit.b:.2f}: {R.fmt_long(fit(xmax))}", (xmax, fit(xmax)),
-                            xytext=(-2, 5), textcoords="offset points", ha="right",
-                            va="bottom", color=INK2, fontsize=7)
-        if wall:
-            xe, ye = wall[-1]
-            ax.annotate(R.fmt_time(ye), (xe, ye), xytext=(-2, 6), textcoords="offset points",
-                        ha="right", va="bottom", color=INK2, fontsize=7)
+                ends.append((xmax, fit(xmax)))
+        for xe, ye in ends:
+            ax.annotate(R.fmt_long(ye), (xe, ye), xytext=(5, 0), textcoords="offset points",
+                        ha="left", va="center", color=INK2, fontsize=7)
         ax.set_xscale("log")
         ax.set_yscale("log")
         log_axis(ax.xaxis, count_label)
@@ -667,7 +673,8 @@ def f8_heuristic(heur, dl, cap):
         ax.yaxis.set_major_locator(FixedLocator(ticks))
         ax.yaxis.set_minor_locator(NullLocator())
         ax.yaxis.set_major_formatter(FuncFormatter(long_time_label))
-        xl = ax.get_xlim()
+        # Room for the values at the right end of the lines.
+        xl = (ax.get_xlim()[0], xmax * 4)
         ref_line(ax, [xl[0], xl[1]], [cap, cap])
         ax.annotate(f"cap, {long_time_label(cap)}", (xl[0], cap), xytext=(3, 3),
                     textcoords="offset points", color=INK2, fontsize=7, ha="left", va="bottom")
@@ -676,10 +683,11 @@ def f8_heuristic(heur, dl, cap):
         ax.set_title(f"{sc} on ba:n:3")
         ax.set_xlabel("updates")
     axes[0].set_ylabel("time")
-    keys = [k for k in ("order", "wall", "solver", "z3", "dl", "fit", "over") if k in handles]
+    keys = [k for k in ("order", "wall", "solver", "z3", "dl", "fit", "over", "oom")
+            if k in handles]
     fig.legend([handles[k] for k in keys], [handles[k].get_label() for k in keys],
                loc="upper left", ncol=2 if len(scs) > 1 else 1,
-               bbox_to_anchor=(0.75 / width - 0.01, 1.0),
+               bbox_to_anchor=(0.85 / width - 0.01, 1.0),
                handlelength=2.6, columnspacing=1.4)
     save(fig, "f8_heuristic")
 

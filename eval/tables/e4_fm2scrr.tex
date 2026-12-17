@@ -1,0 +1,27 @@
+% E4. fm2scrr on ba:n:3: the stringent rules against a solver alone
+\begin{tabular}{lrrrrrrrrrr}
+\toprule
+routers & updates & rules & CURSOR: ordering & CURSOR: whole run & built-in solver alone: ordering & built-in solver alone: whole run & Z3 alone, default & Z3 alone, difference logic & Z3 default / CURSOR whole run & Z3 difference logic / CURSOR whole run \\
+\midrule
+50 & 1,225 & 230 & 0.04 ms & 8.6 ms & 0.30 ms & 6.9 ms & 40 ms & 23 ms & 5$\times$ & 3$\times$ \\
+100 & 4,950 & 846 & 0.11 ms & 9.6 ms & 0.73 ms & 13 ms & 50 ms & 46 ms & 5$\times$ & 5$\times$ \\
+142 & 10,011 & 1,869 & 0.20 ms & 14 ms & 2.1 ms & 20 ms & 90 ms & 82 ms & 7$\times$ & 6$\times$ \\
+200 & 19,900 & 3,770 & 0.37 ms & 24 ms & 3.2 ms & 25 ms & 196 ms & 169 ms & 8$\times$ & 7$\times$ \\
+320 & 51,040 & 9,680 & 1.4 ms & 46 ms & 7.6 ms & 51 ms & 577 ms & 362 ms & 13$\times$ & 8$\times$ \\
+450 & 101,025 & 19,170 & 2.2 ms & 100 ms & 15 ms & 102 ms & 2.35 s & 780 ms & 24$\times$ & 8$\times$ \\
+640 & 204,480 & 38,816 & 4.5 ms & 179 ms & 34 ms & 201 ms & 11.0 s & 1.67 s & 62$\times$ & 9$\times$ \\
+775 & 299,925 & 56,595 & 7.5 ms & 298 ms & 54 ms & 329 ms & 21.9 s & 2.34 s & 74$\times$ & 8$\times$ \\
+1,000 & 499,500 & 94,850 & 11 ms & 474 ms & 93 ms & 562 ms & 61.0 s & 4.04 s & 129$\times$ & 9$\times$ \\
+1,200 & 719,400 & 136,620 & 17 ms & 704 ms & 143 ms & 834 ms & 123.2 s & 6.53 s & 175$\times$ & 9$\times$ \\
+1,415 & 1,000,405 & 189,363 & 27 ms & 981 ms & 203 ms & 1.15 s & 234.9 s & 8.89 s & 239$\times$ & 9$\times$ \\
+1,700 & 1,444,150 & 274,295 & 45 ms & 1.46 s & 325 ms & 1.79 s & 481.8 s & 16.1 s & 331$\times$ & 11$\times$ \\
+2,000 & 1,999,000 & 379,700 & 52 ms & 1.98 s & 430 ms & 2.37 s & over 600 s & 20.5 s & over 303$\times$ & 10$\times$ \\
+2,300 & 2,643,850 & 502,205 & 81 ms & 2.94 s & 584 ms & 3.18 s & projected 27 min & 25.3 s & 555$\times$ (projected) & 9$\times$ \\
+2,600 & 3,378,700 & 641,810 & 103 ms & 3.40 s & 777 ms & 4.14 s & projected 44 min & 65.1 s & 782$\times$ (projected) & 19$\times$ \\
+3,000 & 4,498,500 & 854,550 & 141 ms & 4.73 s & 1.13 s & 5.96 s & projected 78 min & 46.3 s & 993$\times$ (projected) & 10$\times$ \\
+3,500 & 6,123,250 & 1,163,225 & 245 ms & 6.47 s & 1.67 s & 7.88 s & projected 2.4 h & 229.7 s & 1,337$\times$ (projected) & 36$\times$ \\
+4,000 & 7,998,000 & 1,519,400 & 300 ms & 8.98 s & 2.18 s & 10.8 s & projected 4.1 h & 102.4 s & 1,637$\times$ (projected) & 11$\times$ \\
+4,500 & 10,122,750 & 1,919,026 & 406 ms & 11.2 s & 3.02 s & 13.9 s & projected 6.5 h & 114.6 s & 2,095$\times$ (projected) & 10$\times$ \\
+5,000 & 12,497,500 & 2,374,250 & 522 ms & 13.8 s & 3.96 s & 17.4 s & projected 9.9 h & out of memory after 46.1 s & 2,578$\times$ (projected) &  \\
+\bottomrule
+\end{tabular}
