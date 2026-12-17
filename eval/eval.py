@@ -18,6 +18,15 @@ Abilene, power-law and Topology Zoo topologies); no rule set is built by hand.
              corpus run decided and that goes over the time limit here (a slower machine) runs
              once more with the safety cap, so that every input the corpus run decided is
              covered; its record keeps the first attempt.
+  corpus-unlimited  Every corpus input that the corpus run did not decide (a budget or the time
+             limit hit before there were rules), again with the learn search and without those
+             limits: no time limit, no cube or conflict limit, and the node budget at 2^27 (four
+             times the default; it also decides when an IGP task collects garbage, so it cannot
+             go away). Only the machine's memory bounds a run: a watchdog stops a run whose
+             resident memory passes --rss-cap-gib. A run that ends over the node budget or the
+             memory runs once more on one thread with a budget of 2^28, so that its largest task
+             has the memory to itself; its record keeps the first attempt. Cheapest first: the
+             inputs over the cube budget, then over the node budget, then over the time limit.
   fallback   E3. Every corpus input whose stringent rules are cyclic, again: timed runs, the
              rule list (which property instances the cycles come from), Z3 on the paper's
              formula (--z3) and a concrete walk of the order (test code that the tool does not
@@ -86,13 +95,21 @@ FLOWS = [1, 2, 3, 5, 10, 20]
 
 # What a run can end with. The first group has a rule set; the order outcomes are those with an
 # order. "conflict-budget" is the fallback's own budget; the others under "not analysed" stop
-# before there is a rule set.
+# before there is a rule set ("memory-cap": the watchdog of corpus-unlimited stopped the run;
+# "signal": the run died of a signal it was not sent here, as when the kernel runs out of memory).
 ORDER = ["stringent", "decomposition", "greedy", "learn", "solver"]
 CYCLIC = ["decomposition", "greedy", "learn", "solver", "none", "conflict-budget"]
-NOT_ANALYSED = ["cube-budget", "node-budget", "time-cap", "error"]
+NOT_ANALYSED = ["cube-budget", "node-budget", "time-cap", "memory-cap", "signal", "error"]
 
 SAFETY_CAP = 600.0  # seconds; the budgets end every run measured so far long before this
 CORPUS_CAP = 60.0  # seconds per corpus input, the limit of scripts/fallback.sh
+# corpus-unlimited: cubes and conflicts without limit (memory runs out long before 10^12 cubes),
+# the node budget four times the default on the default threads, and on one thread eight times.
+# A BDD node takes about 32 bytes: 2^27 nodes are about 4 GiB, 2^28 about 8 GiB.
+UNLIMITED_CUBES = 10**12
+UNLIMITED_NODES = 2**27
+UNLIMITED_NODES_ONE_THREAD = 2**28
+RSS_CAP_GIB = 13.0  # of the 16 GB of the machine the rerun ran on
 SLOW_RUN = 10.0  # seconds; E3 gives an input whose run takes longer one timed run, not three
 
 
@@ -194,39 +211,70 @@ def igp_scale_inputs(sizes, seeds):
 # Processes
 
 
-def run_process(cmd, cap=None, mem_bytes=None, stdout=None, stderr=None, cwd=ROOT):
-    """Runs `cmd` to completion and returns its exit code (None when stopped by `cap` seconds),
-    its wall time and its peak resident set size in KiB. stdout and stderr go to the given open
-    files, or nowhere."""
+def resident_kb(pid):
+    """The resident set size of process `pid` in KiB (0 once it is gone)."""
+    try:
+        with open(f"/proc/{pid}/status") as f:
+            for line in f:
+                if line.startswith("VmRSS:"):
+                    return int(line.split()[1])
+    except OSError:
+        pass
+    return 0
+
+
+def run_process(cmd, cap=None, mem_bytes=None, stdout=None, stderr=None, cwd=ROOT,
+                rss_cap_kb=None):
+    """Runs `cmd` to completion and returns its exit code (None when stopped by `cap` seconds or
+    by `rss_cap_kb` of resident memory; `stopped` says which), its wall time and its peak
+    resident set size in KiB. stdout and stderr go to the given open files, or nowhere."""
     preexec = None
     if mem_bytes:
         def preexec():
             resource.setrlimit(resource.RLIMIT_AS, (mem_bytes, mem_bytes))
     lock = threading.Lock()
-    state = {"done": False, "killed": False}
+    state = {"done": False, "killed": None}
     t0 = time.perf_counter()
     p = subprocess.Popen(cmd, cwd=cwd, stdin=subprocess.DEVNULL,
                          stdout=stdout if stdout else subprocess.DEVNULL,
                          stderr=stderr if stderr else subprocess.DEVNULL, preexec_fn=preexec)
 
-    def kill():
+    def kill(why):
         with lock:
-            if not state["done"]:
-                state["killed"] = True
+            if not state["done"] and not state["killed"]:
+                state["killed"] = why
                 p.kill()
 
-    timer = threading.Timer(cap, kill) if cap else None
+    timer = threading.Timer(cap, kill, ("time",)) if cap else None
     if timer:
         timer.start()
+    watchdog = None
+    if rss_cap_kb:
+        # Polled, not a resource limit: the allocator reserves address space far beyond what it
+        # touches, so RLIMIT_AS would stop a run long before its memory is really used.
+        def watch():
+            while True:
+                with lock:
+                    if state["done"]:
+                        return
+                if resident_kb(p.pid) > rss_cap_kb:
+                    kill("memory")
+                    return
+                time.sleep(0.2)
+
+        watchdog = threading.Thread(target=watch, daemon=True)
+        watchdog.start()
     _, status, usage = os.wait4(p.pid, 0)
     wall = time.perf_counter() - t0
     with lock:
         state["done"] = True
     if timer:
         timer.cancel()
+    if watchdog:
+        watchdog.join()
     p.returncode = os.waitstatus_to_exitcode(status)
     code = None if state["killed"] else p.returncode
-    return {"code": code, "wall_s": wall, "rss_kb": usage.ru_maxrss}
+    return {"code": code, "wall_s": wall, "rss_kb": usage.ru_maxrss, "stopped": state["killed"]}
 
 
 GEN_RE = re.compile(
@@ -341,10 +389,12 @@ def classify(code, summary, stderr_text):
     raise RuntimeError(f"cursor synth exited with {code}: {stderr_text[-600:]}")
 
 
-def synthesize(instance, tmp, flags, cap=SAFETY_CAP, stats=True, out=None):
+def synthesize(instance, tmp, flags, cap=SAFETY_CAP, stats=True, out=None, rss_cap_kb=None):
     """One `cursor synth` run. Returns the summary fields, the outcome, the process's wall time
     and peak memory, the phase times and counters (`--stats`) and, for no-order results, the
-    conflicting rules that the message lists."""
+    conflicting rules that the message lists. With `rss_cap_kb` a run over that resident memory
+    is stopped ("memory-cap"), and one that dies of a signal is recorded ("signal") rather
+    than ending the experiment."""
     out = out or tmp / "out.json"
     if out.exists():
         out.unlink()
@@ -353,7 +403,7 @@ def synthesize(instance, tmp, flags, cap=SAFETY_CAP, stats=True, out=None):
         cmd.append("--stats")
     err = tmp / "synth.err"
     with open(err, "w") as fe:
-        r = run_process(cmd, cap=cap, stderr=fe)
+        r = run_process(cmd, cap=cap, stderr=fe, rss_cap_kb=rss_cap_kb)
     text = err.read_text(errors="replace")
     summary = parse_summary(text)
     res = {"code": r["code"], "wall_s": r["wall_s"], "rss_kb": r["rss_kb"]}
@@ -362,7 +412,12 @@ def synthesize(instance, tmp, flags, cap=SAFETY_CAP, stats=True, out=None):
     search = parse_search(text)
     if search:
         res["search"] = search
-    res["outcome"] = classify(r["code"], summary, text)
+    if r["stopped"] == "memory":
+        res["outcome"] = "memory-cap"
+    elif rss_cap_kb and r["code"] is not None and r["code"] < 0:
+        res["outcome"] = "signal"
+    else:
+        res["outcome"] = classify(r["code"], summary, text)
     if r["code"] == 0 and stats:
         st = read_stats(out)
         res["phases"] = {k: st.get(k) for k in PHASES if k in st}
@@ -382,7 +437,7 @@ def synthesize(instance, tmp, flags, cap=SAFETY_CAP, stats=True, out=None):
             "listed_properties": len({m2.group(3) for m2 in listed}),
             "unlisted": int(more.group(1)) if more else 0,
         }
-    if res["outcome"] in ("error", "time-cap"):
+    if res["outcome"] in ("error", "time-cap", "memory-cap", "signal"):
         res["message"] = text.strip()[-600:]
     return res
 
@@ -714,6 +769,83 @@ def run_corpus_learn(args):
             f"({rec.get('engine_s') or 0:.3f} s)")
 
 
+def run_corpus_unlimited(args):
+    sink = Sink("corpus-unlimited")
+    corpus = {r["id"]: r for r in load("corpus")}
+    inputs = [i for i in corpus_inputs() if not args.filter or re.search(args.filter, i["id"])]
+    picked = [i for i in inputs
+              if i["id"] in corpus and corpus[i["id"]]["outcome"] in NOT_ANALYSED]
+    # Cheapest first, so that a run that takes very long holds up as few others as possible:
+    # over the cube budget, then over the node budget (each by the time the corpus run took to
+    # reach it), then over the time limit (by updates).
+    rank = {"cube-budget": 0, "node-budget": 1}
+
+    def cost(i):
+        c = corpus[i["id"]]
+        return rank.get(c["outcome"], 2), round(c.get("wall_s") or 0), c.get("updates") or 0
+
+    picked.sort(key=cost)
+    todo = [i for i in picked if i["id"] not in sink.done]
+    rss = int(args.rss_cap_gib * 2**20)
+    log(f"corpus-unlimited: {len(picked)} corpus inputs that the corpus run did not decide, "
+        f"{len(todo)} to run; time limit {args.cap or 'none'}, memory up to "
+        f"{args.rss_cap_gib:g} GiB")
+
+    def run(i, one_thread=False):
+        nodes = UNLIMITED_NODES_ONE_THREAD if one_thread else UNLIMITED_NODES
+        flags = [*i["synth_flags"], "--fallback-search", "learn", "--max-cubes",
+                 str(UNLIMITED_CUBES), "--max-nodes", str(nodes), "--max-conflicts", "0"]
+        inp = dict(i, exp="corpus-unlimited", synth_flags=flags)
+        if one_thread:
+            inp["synth_flags"] = [*flags, "--threads", "1"]
+            inp["threads"] = 1
+        with tempfile.TemporaryDirectory(prefix="cursor-eval-") as d:
+            tmp = Path(d)
+            counts = generate(inp, tmp / "in.json", tmp)
+            rec = instance_record(inp, counts)
+            rec["corpus_outcome"] = corpus[i["id"]]["outcome"]
+            rec.update(synthesize(tmp / "in.json", tmp, inp["synth_flags"], cap=args.cap,
+                                  rss_cap_kb=rss))
+        o = rec["outcome"]
+        rec["graphs"] = 1 if o == "stringent" else (rec.get("search") or {}).get("graphs")
+        return rec
+
+    def show(prefix, rec):
+        log(f"{prefix} {rec['id']}: {rec['outcome']} (corpus: {rec['corpus_outcome']}), "
+            f"{rec['graphs']} graphs, {rec.get('updates')} updates, {rec.get('rules')} rules, "
+            f"engine {rec.get('engine_s') or 0:.1f} s, wall {rec['wall_s']:.1f} s, "
+            f"{(rec.get('rss_kb') or 0) / 2**20:.2f} GiB")
+
+    tally = Counter()
+    for k, i in enumerate(todo, 1):
+        rec = run(i)
+        sink.write(rec)
+        tally[rec["outcome"]] += 1
+        show(f"[{k}/{len(todo)}]", rec)
+        if k % 20 == 0 or k == len(todo):
+            log(f"corpus-unlimited: so far {dict(tally)}")
+
+    # A run over the node budget or the memory, or one that died of a signal, runs once more on
+    # one thread with twice the budget: its largest task then has the memory to itself. Its
+    # record replaces the first one and keeps that attempt's outcome, wall time and memory.
+    by_id = {i["id"]: i for i in picked}
+    recs = load("corpus-unlimited", committed=False)
+    again = [r for r in recs if r["outcome"] in ("node-budget", "memory-cap", "signal")
+             and "first_outcome" not in r and r["id"] in by_id]
+    if again:
+        log(f"corpus-unlimited: {len(again)} inputs over the node budget or the memory, run "
+            f"again on one thread with a budget of {UNLIMITED_NODES_ONE_THREAD:,} nodes")
+    for k, r in enumerate(again, 1):
+        rec = run(by_id[r["id"]], one_thread=True)
+        rec["first_outcome"] = r["outcome"]
+        rec["first_wall_s"], rec["first_rss_kb"] = r.get("wall_s"), r.get("rss_kb")
+        recs = [rec if x["id"] == rec["id"] else x for x in recs]
+        part = sink.path.with_suffix(".tmp")
+        part.write_text("".join(json.dumps(x, sort_keys=True) + "\n" for x in recs))
+        part.replace(sink.path)
+        show(f"[again {k}/{len(again)}]", rec)
+
+
 # The fields of a corpus record that describe its input.
 INPUT_KEYS = ("id", "exp", "family", "scenario", "topology", "topo_name", "topo_class", "props",
               "flows", "seed", "n", "threads", "gen_flags", "synth_flags")
@@ -1001,8 +1133,8 @@ def run_smoke(args):
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("experiment",
-                    choices=["corpus", "corpus-learn", "fallback", "learn", "scale",
-                             "igp-scale", "smt", "smoke", "env"])
+                    choices=["corpus", "corpus-learn", "corpus-unlimited", "fallback", "learn",
+                             "scale", "igp-scale", "smt", "smoke", "env"])
     ap.add_argument("--filter", help="only inputs whose id matches this regular expression")
     ap.add_argument("--reps", type=int, help="timed runs per input (scale 5, igp-scale 3, "
                     "fallback 3)")
@@ -1019,14 +1151,19 @@ def main():
                     help="fallback, learn: inputs whose order is also walked backwards (5)")
     ap.add_argument("--walk-all", action="store_true",
                     help="learn: walk every order, also those equal to the solver search's")
-    ap.add_argument("--cap", type=float, default=CORPUS_CAP,
-                    help="corpus, corpus-learn: seconds per input; a run over it is not "
-                    "analysed (60)")
+    ap.add_argument("--cap", type=float,
+                    help="corpus, corpus-learn, corpus-unlimited: seconds per input; a run over "
+                    "it is not analysed (60; corpus-unlimited: none)")
+    ap.add_argument("--rss-cap-gib", type=float, default=RSS_CAP_GIB,
+                    help="corpus-unlimited: resident memory a run may reach before it is "
+                    f"stopped ({RSS_CAP_GIB:g})")
     ap.add_argument("--undecided", action="store_true",
                     help="corpus-learn: also the inputs the corpus run did not decide (a budget "
                     "or the time limit hit first); they keep the time limit")
     ap.add_argument("--no-build", action="store_true", help="use the binaries as they are")
     args = ap.parse_args()
+    if args.cap is None and args.experiment in ("corpus", "corpus-learn"):
+        args.cap = CORPUS_CAP
     if not args.no_build:
         build()
     for b in (CURSOR, WALK):
@@ -1046,6 +1183,7 @@ def main():
     {
         "corpus": run_corpus,
         "corpus-learn": run_corpus_learn,
+        "corpus-unlimited": run_corpus_unlimited,
         "fallback": run_fallback,
         "learn": run_learn,
         "scale": run_scale,
