@@ -26,7 +26,7 @@ TABLES = ROOT / "eval" / "tables"
 ORDER = ["stringent", "decomposition", "greedy", "learn", "solver"]
 CYCLIC = ["decomposition", "greedy", "learn", "solver", "none", "conflict-budget"]
 ANALYSED = ORDER + ["none"]
-NOT_ANALYSED = ["cube-budget", "node-budget", "time-cap", "error"]
+NOT_ANALYSED = ["cube-budget", "node-budget", "time-cap", "memory-cap", "signal", "error"]
 SAFETY_CAP = 600.0  # seconds: eval.py's limit for a run that has no other (corpus-learn's retry)
 CORPUS_CAP = 60.0  # seconds per corpus input (eval.py)
 BGP_SCENARIOS = ["fm2scrr", "scrr2fm", "fm2mcrr", "mcrr2fm", "fm2msrr", "acquisition", "split"]
@@ -570,6 +570,101 @@ def corpus_learn_tables(recs, corpus):
     return tables
 
 
+def end_to_end(learned, unlimited):
+    """Every corpus input once: its corpus-learn record, or its corpus-unlimited record when the
+    corpus run did not decide it and it ran again without the limits."""
+    by_id = {r["id"]: r for r in learned}
+    by_id.update({r["id"]: r for r in unlimited})
+    return list(by_id.values())
+
+
+def corpus_unlimited_tables(learned, unlimited, corpus):
+    """The corpus end to end: the inputs that the corpus run did not decide, run again without
+    its limits (eval.py corpus-unlimited), with every other input as corpus-learn ran it."""
+    tables = []
+    ran = {r["id"] for r in unlimited}
+    pending = [r for r in corpus if r["outcome"] in NOT_ANALYSED and r["id"] not in ran]
+    groups = [("order: stringent rules", ["stringent"]),
+              ("order: fallback", ["decomposition", "greedy", "learn", "solver"]),
+              ("no safe order", ["none"]), ("node budget", ["node-budget"]),
+              ("memory", ["memory-cap"]), ("other", ["signal", "error", "time-cap", "cube-budget"])]
+    groups = [(h, os) for h, os in groups if h.startswith(("order", "no safe"))
+              or any(r["outcome"] in os for r in unlimited)]
+    again = [r for r in unlimited if r.get("first_outcome")]
+    note = ("No time limit, no cube or conflict limit, the node budget at 2^27 on the default "
+            "threads; only the memory of the machine bounds a run (*memory*: stopped at the "
+            "resident-memory limit). *Time*: engine time of the inputs with an order or a proof.")
+    if again:
+        done = sum(1 for r in again if r["outcome"] in ANALYSED)
+        note += (f" {len(again):,} input{'s' if len(again) > 1 else ''} over the node budget or "
+                 f"the memory ran again on one thread with 2^28 nodes; {done:,} of them then "
+                 "finished.")
+    t = Table("corpus_unlimited",
+              "Inputs the corpus run did not decide, again without its limits (learn search)",
+              ["corpus run", "inputs"] + [h for h, _ in groups]
+              + (["not run yet"] if pending else []) + ["time, median", "time, max"], note)
+    for fam, flab in (("bgp", "BGP"), ("igp", "IGP")):
+        for o, lab in (("cube-budget", "cube budget"), ("node-budget", "node budget"),
+                       ("time-cap", "time limit")):
+            cs = {r["id"] for r in corpus if r["family"] == fam and r["outcome"] == o}
+            if not cs:
+                continue
+            rs = [r for r in unlimited if r["id"] in cs]
+            e = [r["engine_s"] for r in rs if r["outcome"] in ANALYSED and r.get("engine_s")]
+            t.add(f"{flab}, {lab}", fmt_int(len(cs)),
+                  *[fmt_int(sum(1 for r in rs if r["outcome"] in os)) for _, os in groups],
+                  *([fmt_int(len(cs) - len(rs))] if pending else []),
+                  fmt_time(median(e)), fmt_time(max(e) if e else None))
+    tables.append(t)
+
+    merged = end_to_end(learned, unlimited)
+    waiting = {r["id"] for r in pending}
+    t = Table("corpus_unlimited_graphs",
+              "Dependency graphs explored per input, every corpus input end to end, without the "
+              "corpus run's limits (learn search)",
+              ["family", "inputs", "not analysed"] + (["not run yet"] if pending else [])
+              + [b for b, _, _ in CORPUS_GRAPH_BINS],
+              "The inputs the corpus run decided as corpus-learn ran them (none hit a limit "
+              "there), the others without the limits. *Not analysed*: the analysis did not "
+              "finish within the memory of the machine.")
+    fams = [("BGP", "bgp", None), ("IGP", "igp", None)] + [
+        (f"IGP, {f} flow{'s' if f > 1 else ''}", "igp", f)
+        for f in sorted({r["flows"] for r in corpus if r["family"] == "igp"})]
+    for label, fam, flows in fams:
+        rs = [r for r in merged
+              if r["family"] == fam and (flows is None or r["flows"] == flows)]
+        gs = [r.get("graphs") for r in rs if r["outcome"] in ANALYSED]
+        t.add(label, fmt_int(len(rs)),
+              fmt_int(sum(1 for r in rs if r["outcome"] not in ANALYSED
+                          and r["id"] not in waiting)),
+              *([fmt_int(sum(1 for r in rs if r["id"] in waiting))] if pending else []),
+              *[fmt_int(sum(1 for g in gs if g is not None and lo <= g <= hi))
+                for _, lo, hi in CORPUS_GRAPH_BINS])
+    tables.append(t)
+
+    t = Table("corpus_unlimited_time",
+              "Synthesis time of every corpus input end to end, without the corpus run's limits "
+              "(learn search)",
+              ["family", "inputs", "median", "90th percentile", "max", "over 60 s", "over 10 min",
+               "over 1 h"],
+              "Engine time of every input with an order or a proof that there is none; the "
+              "inputs the corpus run decided as corpus-learn ran them.")
+    rows = [("BGP", lambda r: r["family"] == "bgp"),
+            ("IGP, stringent rules acyclic", lambda r: r["family"] == "igp"
+             and r["outcome"] == "stringent"),
+            ("IGP, stringent rules cyclic (the fallback ran)", lambda r: r["family"] == "igp"
+             and r["outcome"] != "stringent")]
+    for label, keep in rows:
+        e = [r["engine_s"] for r in merged
+             if r["outcome"] in ANALYSED and r.get("engine_s") is not None and keep(r)]
+        if e:
+            t.add(label, fmt_int(len(e)), fmt_time(median(e)), fmt_time(quantile(e, 0.9)),
+                  fmt_time(max(e)), fmt_int(sum(1 for x in e if x > 60)),
+                  fmt_int(sum(1 for x in e if x > 600)), fmt_int(sum(1 for x in e if x > 3600)))
+    tables.append(t)
+    return tables
+
+
 def learn_tables(recs):
     tables = []
     groups = [(label, [r for r in recs if r["outcome"] == o]) for o, label in LEARN_ROWS]
@@ -848,6 +943,7 @@ def main():
     smt = load(results, "smt")
     learn = load(results, "learn")
     corpus_learn = load(results, "corpus-learn")
+    corpus_unlimited = load(results, "corpus-unlimited")
     tables = []
     if corpus:
         tables += e2_tables(corpus)
@@ -857,6 +953,8 @@ def main():
         tables += learn_tables(learn)
     if corpus_learn and corpus:
         tables += corpus_learn_tables(corpus_learn, corpus)
+    if corpus_unlimited and corpus_learn and corpus:
+        tables += corpus_unlimited_tables(corpus_learn, corpus_unlimited, corpus)
     tables += e1_tables(scale, igp_scale, smt, corpus)
     for t in tables:
         t.write()

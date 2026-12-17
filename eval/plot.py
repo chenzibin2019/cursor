@@ -632,6 +632,56 @@ def f8_corpus_learn(recs):
     save(fig, "f8_corpus_learn")
 
 
+def f9_corpus_end_to_end(learned, unlimited):
+    """Synthesis time against the number of updates, every corpus input end to end: those the
+    corpus run decided as corpus-learn ran them, the others without the corpus run's limits
+    (eval.py corpus-unlimited), marked as diamonds."""
+    recs = R.end_to_end(learned, unlimited)
+    dec = [r for r in recs if r["outcome"] in R.ANALYSED and r.get("engine_s") is not None]
+    if not dec:
+        return
+    fams = [("bgp", "BGP scenarios", SLOT[0]), ("igp", "IGP scenarios", SLOT[1])]
+    fig, ax = plt.subplots(figsize=(4.6, 3.6))
+    fig.subplots_adjust(left=0.15, right=0.97, top=0.83, bottom=0.12)
+    for fam, _, c in fams:
+        rs = [r for r in dec if r["family"] == fam and r["exp"] != "corpus-unlimited"]
+        ax.plot([r["updates"] for r in rs], [r["engine_s"] for r in rs], ls="none", marker="o",
+                ms=5 * PT, mfc=c, mec=SURFACE, mew=1 * PT, alpha=0.55,
+                zorder=3 if fam == "igp" else 2)
+    # The inputs that needed the limits lifted: fewer, so larger, opaque and on top.
+    for fam, _, c in fams:
+        rs = [r for r in dec if r["family"] == fam and r["exp"] == "corpus-unlimited"]
+        ax.plot([r["updates"] for r in rs], [r["engine_s"] for r in rs], ls="none", marker="D",
+                ms=6 * PT, mfc=c, mec=INK, mew=0.75 * PT, zorder=5, clip_on=False)
+    ax.set_xscale("log")
+    ax.set_yscale("log")
+    top = max(r["engine_s"] for r in dec)
+    ax.set_xlim(1, 10 ** max(6, math.ceil(math.log10(max(r["updates"] for r in dec)))))
+    low = min(r["engine_s"] for r in dec if r["engine_s"] > 0)
+    ax.set_ylim(10 ** min(-4, math.floor(math.log10(low))),
+                10 ** max(2, math.ceil(math.log10(top))))
+    pow10_axis(ax.xaxis)
+    pow10_axis(ax.yaxis)
+    grid(ax)
+    ax.set_xlabel("Number of updates")
+    ax.set_ylabel("Synthesis time [s]")
+    lifted = sum(1 for r in dec if r["exp"] == "corpus-unlimited")
+    handles = [Line2D([], [], ls="none", marker="o", ms=MARK_FILL + RING, mfc=c, mec=SURFACE,
+                      mew=RING,
+                      label=f"{lab} ({sum(1 for r in dec if r['family'] == f):,})")
+               for f, lab, c in fams]
+    handles.append(Line2D([], [], ls="none", marker="D", ms=6 * PT, mfc="none", mec=INK,
+                          mew=0.75 * PT, label=f"analysed only without the limits ({lifted:,})"))
+    # Above the plot, the families in one row and the marker in the next: the points fill every
+    # corner once the slowest inputs are in.
+    families = ax.legend(handles=handles[:2], loc="lower left", bbox_to_anchor=(0, 1.075),
+                         ncol=2, borderaxespad=0, columnspacing=1.2, handletextpad=0.4)
+    ax.add_artist(families)
+    ax.legend(handles=handles[2:], loc="lower left", bbox_to_anchor=(0, 1.01), borderaxespad=0,
+              handletextpad=0.4)
+    save(fig, "f9_corpus_end_to_end")
+
+
 def main():
     results = Path(sys.argv[1]) if len(sys.argv) > 1 else R.ROOT / "eval" / "results"
     corpus = R.load(results, "corpus")
@@ -639,6 +689,7 @@ def main():
     scale = R.load(results, "scale")
     smt = R.load(results, "smt")
     corpus_learn = R.load(results, "corpus-learn")
+    corpus_unlimited = R.load(results, "corpus-unlimited")
     if scale:
         f1_scale(scale)
         f2_phases(scale)
@@ -652,6 +703,8 @@ def main():
         f7_fallback(fb)
     if corpus_learn:
         f8_corpus_learn(corpus_learn)
+    if corpus_learn and corpus_unlimited:
+        f9_corpus_end_to_end(corpus_learn, corpus_unlimited)
 
 
 if __name__ == "__main__":

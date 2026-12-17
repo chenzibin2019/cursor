@@ -9,6 +9,9 @@ OUT_DIR (default eval/export):
 - <experiment>.csv       one row per input: the instance, the outcome, the counts, and the times
                          (for repeated runs their median, min and max)
 - <experiment>_runs.csv  one row per timed run, for the experiments that repeat runs
+- corpus_end_to_end.csv  every corpus input once, end to end without the corpus run's limits:
+                         its corpus-learn row, or its corpus-unlimited row when the corpus run
+                         did not decide it (the exp column says which)
 - README.md              what every column means
 - cursor-eval-results.zip  all of the above, the raw JSON Lines (gzipped) and the environment
                          files of the runs
@@ -26,7 +29,8 @@ import zipfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-EXPERIMENTS = ["corpus", "corpus-learn", "fallback", "learn", "scale", "igp-scale", "smt"]
+EXPERIMENTS = ["corpus", "corpus-learn", "corpus-unlimited", "fallback", "learn", "scale",
+               "igp-scale", "smt"]
 
 INPUT_COLUMNS = [
     ("id", "input id: <scenario>/<topology>/<properties or flows-F>/s<seed>[/t1]"),
@@ -62,9 +66,11 @@ RESULT_COLUMNS = [
                 "solver after a hand-over); none: no "
                 "safe order exists (exit 5); conflict-budget: the fallback's conflict budget; "
                 "cube-budget, node-budget: a budget of the analysis (exit 1); time-cap: over the "
-                "time limit (60 s per corpus input); unsafe-end: the end configuration is unsafe "
-                "(exit 3); n/a: cursor gen cannot build the input; error: anything else"),
-    ("code", "exit code of cursor synth (empty when killed at the time limit)"),
+                "time limit (60 s per corpus input); memory-cap (corpus_unlimited.csv): stopped "
+                "at the resident-memory limit; signal: died of a signal it was not sent; "
+                "unsafe-end: the end configuration is unsafe (exit 3); n/a: cursor gen cannot "
+                "build the input; error: anything else"),
+    ("code", "exit code of cursor synth (empty when stopped at the time or memory limit)"),
     ("rules", "normalized A-B rules (summary line)"),
     ("levels", "levels of the order"),
     ("engine_s", "seconds of synthesize: analysis, rules, order and check (summary line)"),
@@ -79,15 +85,18 @@ RESULT_COLUMNS = [
     ("fb_solver_updates", "updates of the components handed to the solver"),
     ("fb_solver_rules", "rules handed to the solver"),
     ("fb_conflicts", "conflicts of the solver"),
-    ("corpus_outcome", "learn.csv, corpus_learn.csv: the outcome of the same input in "
-                       "corpus.csv"),
-    ("graphs", "corpus_learn.csv: dependency graphs explored before the order or the proof that "
-               "there is none, the stringent graph included (1: the stringent rules give the "
-               "order); empty when the analysis gave no rules"),
+    ("corpus_outcome", "learn.csv, corpus_learn.csv, corpus_unlimited.csv, "
+                       "corpus_end_to_end.csv: the outcome of the same input in corpus.csv"),
+    ("graphs", "corpus_learn.csv, corpus_unlimited.csv, corpus_end_to_end.csv: dependency graphs "
+               "explored before the order or the proof that there is none, the stringent graph "
+               "included (1: the stringent rules give the order); empty when the analysis gave "
+               "no rules"),
     ("first_outcome, first_wall_s", "corpus_learn.csv: for an input the corpus run decided that "
                                     "went over the time limit of the rerun and ran again with "
                                     "the safety cap (600 s), the first attempt's outcome and "
-                                    "wall time"),
+                                    "wall time; corpus_unlimited.csv: for an input over the "
+                                    "node budget or the memory that ran again on one thread, "
+                                    "the first attempt's (also first_rss_kb)"),
     ("same_order", "learn.csv: both searches of the fallback returned the same sequence"),
 ]
 
@@ -281,6 +290,15 @@ def main():
         if runs:
             write_csv(out / f"{stem}_runs.csv", runs)
             written.append((f"{stem}_runs.csv", len(runs)))
+    # Every corpus input once, end to end: the inputs the corpus run did not decide take their
+    # run without its limits.
+    learned, unlimited = load(results, "corpus-learn"), load(results, "corpus-unlimited")
+    if learned and unlimited:
+        by_id = {r["id"]: r for r in learned}
+        by_id.update({r["id"]: r for r in unlimited})
+        rows = [flatten(r) for r in by_id.values()]
+        write_csv(out / "corpus_end_to_end.csv", rows)
+        written.append(("corpus_end_to_end.csv", len(rows)))
     (out / "README.md").write_text(readme(written, z3_version(results)))
     archive = out / "cursor-eval-results.zip"
     with zipfile.ZipFile(archive, "w", zipfile.ZIP_DEFLATED) as z:
