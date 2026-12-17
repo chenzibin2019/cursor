@@ -556,6 +556,7 @@ fn help_lists_scenarios_topologies_and_exit_codes() {
         "--no-skip-covered",
         "--egress-waypoints",
         "--no-fallback",
+        "--solver-only",
         "--max-conflicts <N>",
         "--smt2 <FILE>",
     ] {
@@ -720,6 +721,87 @@ fn fallback_finds_an_order() {
     let r = run(&["synth", s(&instance), "--max-conflicts", "0"]);
     assert_eq!(r.code, 0, "{}", r.stderr);
     assert_eq!(r.stdout, one.stdout);
+}
+
+/// Every rule of a `--rules` result holds in its sequence: some update of `one_of` comes before
+/// the last update of `before_last_of`.
+fn check_rules(out: &Value) {
+    let pos: std::collections::HashMap<String, usize> = strings(&out["sequence"])
+        .into_iter()
+        .enumerate()
+        .map(|(i, u)| (u, i))
+        .collect();
+    let rules = out["rule_list"].as_array().expect("rule_list");
+    assert_eq!(rules.len() as u64, out["rules"].as_u64().unwrap());
+    for r in rules {
+        let first = strings(&r["one_of"]).iter().map(|u| pos[u]).min();
+        let last = strings(&r["before_last_of"]).iter().map(|u| pos[u]).max();
+        assert!(first < last, "rule {r} is violated");
+    }
+}
+
+/// `--solver-only` reaches the same verdicts as the default ordering, by the solver: on
+/// acyclic stringent rules (`fm2msrr`), on cyclic ones with an order (`double-igp`, seed 1,
+/// 20 flows) and on rules without one (seed 4, 50 flows).
+#[test]
+fn solver_only() {
+    let dir = scratch("solver_only");
+    let acyclic = gen(&dir, "fm2msrr", "ba:50:2", "0");
+    let cyclic = gen_with(&dir, "double-igp", "abilene", "1", &["--flows", "20"]);
+    for (instance, levels) in [(&acyclic, Some(2)), (&cyclic, None)] {
+        let default = run(&["synth", s(instance), "--rules", "--summary"]);
+        let r = run(&[
+            "synth",
+            s(instance),
+            "--rules",
+            "--summary",
+            "--solver-only",
+        ]);
+        assert_eq!(r.code, 0, "{}", r.stderr);
+        let out = check_order(&r.stdout, instance);
+        check_rules(&out);
+        let base: Value = serde_json::from_str(&default.stdout).unwrap();
+        assert_eq!(out["rule_list"], base["rule_list"], "the same rules");
+        if let Some(l) = levels {
+            assert_eq!(base["levels"].as_array().unwrap().len(), l);
+        }
+        // Everything went to the solver, in one round, as one component.
+        let fb = &out["fallback"];
+        assert_eq!(fb["components"].as_u64(), Some(1), "{fb}");
+        assert_eq!(fb["greedy_components"].as_u64(), Some(0), "{fb}");
+        assert_eq!(fb["solver_components"].as_u64(), Some(1), "{fb}");
+        assert_eq!(fb["solver_rounds"].as_u64(), Some(1), "{fb}");
+        assert_eq!(fb["solver_rules"], out["rules"], "{fb}");
+        let f = summary_fields(&r.stderr);
+        assert_eq!(f[5], "0");
+        assert_eq!(f[7], "solver");
+        assert_eq!(f[3], out["rules"].as_u64().unwrap().to_string());
+        // Deterministic.
+        let again = run(&[
+            "synth",
+            s(instance),
+            "--rules",
+            "--solver-only",
+            "--threads",
+            "1",
+        ]);
+        assert_eq!(again.stdout, r.stdout);
+    }
+    let none = gen_with(&dir, "double-igp", "abilene", "4", &["--flows", "50"]);
+    let r = run(&["synth", s(&none), "--summary", "--solver-only"]);
+    assert_eq!(r.code, 5, "{}", r.stderr);
+    assert!(
+        r.stderr
+            .contains("no order of the updates keeps every intermediate configuration safe"),
+        "{}",
+        r.stderr
+    );
+    assert_eq!(summary_fields(&r.stderr)[7], "none");
+    // The two settings exclude each other.
+    assert_eq!(
+        run(&["synth", s(&acyclic), "--solver-only", "--no-fallback"]).code,
+        2
+    );
 }
 
 /// `double-igp` on Abilene with 50 flows, seed 4: two rules that need each other's update first.

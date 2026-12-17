@@ -11,11 +11,13 @@
 //! compared with that solver on the output of `write_smt2`.
 //!
 //! `pipeline_runs_the_fallback` checks the wiring in `cursor_core::synthesize`: on a subset of
-//! the inputs the pipeline gives what `synthesize_ab` gives on the same rules.
+//! the inputs the pipeline gives what `synthesize_ab` gives on the same rules, and with
+//! `Options::solver_only` what the solver alone gives.
 
 use std::sync::OnceLock;
 
 use cursor_core::igp::Graph;
+use cursor_core::pipeline::solver_only_tuning;
 use cursor_core::{
     analyze_for_synthesis, synthesize, synthesize_with, Error, FallbackStats, Options,
 };
@@ -603,7 +605,7 @@ fn pipeline_runs_the_fallback() {
             || c.name == "double-igp ba:50:2 flows 50 seed 1"
             || c.name == "double-igp ba:50:2 flows 20 seed 1"
     };
-    let (mut ordered, mut none) = (0, 0);
+    let (mut ordered, mut none, mut solver_only_runs) = (0, 0, 0);
     for case in cases().iter().filter(picked) {
         let (net, name) = (&case.net, &case.name);
         let n = net.num_updates();
@@ -671,9 +673,50 @@ fn pipeline_runs_the_fallback() {
             "{name}: {:?}",
             r.map(|_| ())
         );
+        // The solver alone (as in `every_setting_gives_the_same_verdict`, on the inputs of at
+        // most 10,000 rules): what the search with its first steps switched off gives.
+        if case.db.len() <= 10_000 {
+            let solver_only = Options {
+                solver_only: true,
+                fallback: false,
+                ..Options::default()
+            };
+            let r = synthesize_with(net, &solver_only, &mut |_| {});
+            match (
+                r,
+                synthesize_ab_tuned(&case.db, n, &opts(), &solver_only_tuning()),
+            ) {
+                (Ok(out), Ok(o)) => {
+                    assert_eq!(out.levels, o.levels.levels, "{name}: solver only");
+                    let f = out.stats.fallback.expect("fallback counters");
+                    same_counters(name, &f, &o.stats);
+                    assert_eq!((f.components, f.solver_components), (1, 1), "{name}");
+                    assert_eq!(f.solver_rules, case.db.len() as u64, "{name}");
+                    solver_only_runs += 1;
+                }
+                (
+                    Err(Error::NoSafeOrder { clauses, .. }),
+                    Err(AbError::Unsatisfiable { clauses: want, .. }),
+                ) => {
+                    let rules: Vec<Vec<_>> =
+                        want.iter().map(|&c| case.db.clause(c).to_vec()).collect();
+                    assert_eq!(clauses, rules, "{name}: solver only");
+                    solver_only_runs += 1;
+                }
+                (r, o) => panic!(
+                    "{name}: the pipeline gives {:?} with the solver alone, the search {:?}",
+                    r.map(|_| ()),
+                    o.map(|_| ())
+                ),
+            }
+        }
     }
     eprintln!("pipeline with the fallback: {ordered} orders, {none} without an order");
     assert_eq!((ordered, none), (9, 5));
+    assert!(
+        solver_only_runs >= 10,
+        "{solver_only_runs} runs with the solver alone"
+    );
     // `synthesize` is `synthesize_with` with a hook that does nothing.
     let case = &cases()[0];
     assert_eq!(

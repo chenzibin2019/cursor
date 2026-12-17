@@ -8,7 +8,8 @@
 //! 3. **Merge** the clauses into one database in instance order. [`synthesize`] then
 //!    normalizes, layers the stringent rules and checks the sequence. When the stringent rules
 //!    are cyclic it runs the exact search on the A-B rules (`cursor_rules::synthesize_ab`,
-//!    [`Options::fallback`]), which finds an order or names rules that admit none.
+//!    [`Options::fallback`]), which finds an order or names rules that admit none. With
+//!    [`Options::solver_only`] the solver of that search orders every rule, for measurements.
 //!
 //! [`synthesize`] (with [`Options::skip_covered`]) runs step 2 lazily for waypoint instances
 //! towards prefixes: an instance whose relaxed violation (without the IGP factor) is covered by
@@ -28,8 +29,8 @@ use std::time::{Duration, Instant};
 use cursor_bdd::Bdd;
 use cursor_model::{Network, PropertyKind, RouterId, Target, UpdateId};
 use cursor_rules::{
-    check_sequence, sequence, synthesize_ab, synthesize_levels, AbError, AbOptions, AbStats,
-    ClauseDb, Lit, SubsumptionIndex, SynthError,
+    check_sequence, sequence, synthesize_ab_tuned, synthesize_levels, AbError, AbOptions, AbStats,
+    AbTuning, ClauseDb, Levels, Lit, SubsumptionIndex, SynthError,
 };
 use rayon::prelude::*;
 use serde::Serialize;
@@ -97,6 +98,25 @@ pub struct Options {
     /// ([`Ctx::set_small_covers`], design.md, section 6) instead of in the cover manager. The
     /// cubes are the same either way; only the time differs.
     pub small_covers: bool,
+    /// A measurement setting: order by the solver alone. [`synthesize`] then skips the
+    /// level-based synthesis on the stringent rules and every step of the exact search that
+    /// comes before its solver (decomposition of the stringent graph, greedy order, rules on
+    /// demand), and hands every A-B rule to the solver at once, from the index order and with
+    /// no phase hint ([`solver_only_tuning`]). The verdict is the same; the order and the time
+    /// are those of the solver. [`Options::fallback`] does not apply; [`analyze`] ignores it.
+    pub solver_only: bool,
+}
+
+/// The settings of the exact search under [`Options::solver_only`]: the solver, its encoding
+/// and its theory propagation as in the default search, without the steps that avoid or guide
+/// it.
+pub fn solver_only_tuning() -> AbTuning {
+    AbTuning {
+        decompose: false,
+        guided: false,
+        lazy: false,
+        ..AbTuning::default()
+    }
 }
 
 impl Default for Options {
@@ -114,6 +134,7 @@ impl Default for Options {
             igp_refine: true,
             cover_order: CoverOrder::Weight,
             small_covers: true,
+            solver_only: false,
         }
     }
 }
@@ -243,8 +264,8 @@ pub struct Stats {
     pub time_levels: Duration,
     /// The sequence and its check against the clauses (part of `time_synth`).
     pub time_check: Duration,
-    /// The exact search on the A-B rules, when the stringent rules were cyclic and it found
-    /// the order. Not serialized when absent.
+    /// The exact search on the A-B rules, when the stringent rules were cyclic (or
+    /// [`Options::solver_only`] was set) and it found the order. Not serialized when absent.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub fallback: Option<FallbackStats>,
 }
@@ -1407,7 +1428,8 @@ fn run_pipeline(net: &Network, opts: &Options, lazy: bool) -> Result<Analysis, E
 /// The clauses come from [`analyze_for_synthesis`]: with [`Options::skip_covered`] (the
 /// default), covered waypoint instances contribute none. The level-based synthesis on the
 /// stringent rules runs first; when they are cyclic and [`Options::fallback`] is on, the exact
-/// search on the A-B rules decides.
+/// search on the A-B rules decides. With [`Options::solver_only`] the solver of that search
+/// alone decides, on every rule.
 pub fn synthesize(net: &Network, opts: &Options) -> Result<Output, Error> {
     synthesize_with(net, opts, &mut |_| {})
 }
@@ -1434,64 +1456,32 @@ pub fn synthesize_with(
     clauses.normalize();
     stats.time_normalize = t.elapsed();
     on_rules(&clauses);
-    let tl = Instant::now();
     let n = net.num_updates();
-    let attempt = synthesize_levels(&clauses, n);
-    stats.time_levels = tl.elapsed();
-    let levels = match attempt {
-        Ok(l) => l,
-        Err(SynthError::Cycle {
-            updates,
-            clauses: cs,
-        }) => {
-            if !opts.fallback {
-                return Err(Error::NoStringentOrder {
-                    updates,
-                    clauses: cs.iter().map(|&c| clauses.clause(c).to_vec()).collect(),
-                    instances: cs.iter().map(|&c| clauses.provenance(c)).collect(),
-                });
-            }
-            let tf = Instant::now();
-            let ab = synthesize_ab(
-                &clauses,
-                n,
-                &AbOptions {
-                    max_conflicts: opts.max_conflicts,
-                },
-            );
-            let time = tf.elapsed();
-            match ab {
-                Ok(o) => {
-                    stats.fallback = Some(FallbackStats::new(&o.stats, time));
-                    o.levels
-                }
-                Err(AbError::Unsatisfiable {
-                    clauses: cs,
-                    minimal,
-                    stats: s,
-                }) => {
-                    return Err(Error::NoSafeOrder {
+    let levels = if opts.solver_only {
+        exact_search(&clauses, n, opts, &solver_only_tuning(), &mut stats)?
+    } else {
+        let tl = Instant::now();
+        let attempt = synthesize_levels(&clauses, n);
+        stats.time_levels = tl.elapsed();
+        match attempt {
+            Ok(l) => l,
+            Err(SynthError::Cycle {
+                updates,
+                clauses: cs,
+            }) => {
+                if !opts.fallback {
+                    return Err(Error::NoStringentOrder {
+                        updates,
                         clauses: cs.iter().map(|&c| clauses.clause(c).to_vec()).collect(),
                         instances: cs.iter().map(|&c| clauses.provenance(c)).collect(),
-                        minimal,
-                        fallback: Box::new(FallbackStats::new(&s, time)),
-                    })
+                    });
                 }
-                Err(AbError::Budget { stats: s }) => {
-                    return Err(Error::SearchBudget {
-                        limit: opts.max_conflicts,
-                        fallback: Box::new(FallbackStats::new(&s, time)),
-                    })
-                }
-                // The same input checks as `synthesize_levels`, which accepted the clauses.
-                Err(e) => {
-                    panic!("clauses passed the corner checks but the search rejects them: {e}")
-                }
+                exact_search(&clauses, n, opts, &AbTuning::default(), &mut stats)?
             }
+            // Corner checks guarantee a positive and a negative literal in every clause, and
+            // literals come from update ids of this network.
+            Err(e) => panic!("clauses passed the corner checks but synthesis rejects them: {e}"),
         }
-        // Corner checks guarantee a positive and a negative literal in every clause, and
-        // literals come from update ids of this network.
-        Err(e) => panic!("clauses passed the corner checks but synthesis rejects them: {e}"),
     };
     let tc = Instant::now();
     let seq = sequence(&levels);
@@ -1508,4 +1498,48 @@ pub fn synthesize_with(
         clauses,
         stats,
     })
+}
+
+/// The exact search on the A-B rules of the normalized `clauses` (the fallback, or the whole
+/// ordering under [`Options::solver_only`]); its counters and time go to `stats.fallback`.
+fn exact_search(
+    clauses: &ClauseDb,
+    n: usize,
+    opts: &Options,
+    tuning: &AbTuning,
+    stats: &mut Stats,
+) -> Result<Levels, Error> {
+    let tf = Instant::now();
+    let ab = synthesize_ab_tuned(
+        clauses,
+        n,
+        &AbOptions {
+            max_conflicts: opts.max_conflicts,
+        },
+        tuning,
+    );
+    let time = tf.elapsed();
+    match ab {
+        Ok(o) => {
+            stats.fallback = Some(FallbackStats::new(&o.stats, time));
+            Ok(o.levels)
+        }
+        Err(AbError::Unsatisfiable {
+            clauses: cs,
+            minimal,
+            stats: s,
+        }) => Err(Error::NoSafeOrder {
+            clauses: cs.iter().map(|&c| clauses.clause(c).to_vec()).collect(),
+            instances: cs.iter().map(|&c| clauses.provenance(c)).collect(),
+            minimal,
+            fallback: Box::new(FallbackStats::new(&s, time)),
+        }),
+        Err(AbError::Budget { stats: s }) => Err(Error::SearchBudget {
+            limit: opts.max_conflicts,
+            fallback: Box::new(FallbackStats::new(&s, time)),
+        }),
+        // The same input checks as `synthesize_levels`: corner checks guarantee a positive and
+        // a negative literal in every clause, and literals come from update ids of this network.
+        Err(e) => panic!("clauses passed the corner checks but the search rejects them: {e}"),
+    }
 }

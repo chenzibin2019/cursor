@@ -23,7 +23,7 @@ use crate::{exit, io, Failure};
 const AFTER_HELP: &str = "\
 Ordering: the level-based synthesis on the stringent rules first; when those are cyclic, an
 exact search on the order rules themselves (the fallback), which finds an order or proves that
-none exists.
+none exists. --solver-only hands every rule to that search's solver instead (for measurements).
 
 Output (one JSON object, compact):
   updates     number of updates
@@ -32,10 +32,10 @@ Output (one JSON object, compact):
               (with the fallback: the layers of the order the exact search found, with the
               same guarantee)
   sequence    the levels concatenated: one safe order
-  fallback    only when the fallback found the order: its deterministic counters, from the
-              rules to what the solver was given (rule_updates, components, component_updates,
-              component_rules, greedy_components, solver_components, solver_updates,
-              solver_rules, solver_rounds, conflicts)
+  fallback    only when the fallback (or --solver-only) found the order: its deterministic
+              counters, from the rules to what the solver was given (rule_updates,
+              components, component_updates, component_rules, greedy_components,
+              solver_components, solver_updates, solver_rules, solver_rounds, conflicts)
   rule_list   with --rules: each rule says one of `one_of` must be applied before the last
               of `before_last_of`, with the property instance behind it
   stats       with --stats: engine counters and phase times (`fallback` with all counters of
@@ -92,8 +92,14 @@ pub struct SynthArgs {
     pub egress_waypoints: bool,
     /// Level-based synthesis only: when the stringent rules are cyclic, stop with exit code 4
     /// instead of searching exactly on the order rules.
-    #[arg(long)]
+    #[arg(long, conflicts_with = "solver_only")]
     pub no_fallback: bool,
+    /// For measurements: order by the solver alone. Skips the level-based synthesis and every
+    /// step of the exact search before its solver (decomposition by the stringent rules, greedy
+    /// order, rules on demand) and hands every order rule to the solver at once. Same verdict,
+    /// usually much slower; pass --max-conflicts 0 to let it run without a conflict budget.
+    #[arg(long)]
+    pub solver_only: bool,
     /// Largest number of solver conflicts the exact search may spend; 0 means no limit.
     #[arg(long, value_name = "N", default_value_t = Options::default().max_conflicts)]
     pub max_conflicts: u64,
@@ -270,6 +276,7 @@ fn run_inner(args: &SynthArgs, summary: &mut Summary) -> Result<(), Failure> {
         igp_refine: !args.no_igp_refine,
         cover_order: args.cover_order.into(),
         small_covers: !args.no_small_covers,
+        solver_only: args.solver_only,
     };
     let mut rules = None;
     let mut smt2_result = Ok(());
