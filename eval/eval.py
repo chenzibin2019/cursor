@@ -9,6 +9,12 @@ Abilene, power-law and Topology Zoo topologies); no rule set is built by hand.
   corpus     E2. Every input of the corpus once, with the fallback on and the default budgets:
              did the stringent rules give the order, which step of the fallback did
              (decomposition, greedy order, solver), or why is there none.
+  corpus-learn  Every corpus input that the analysis decided (its stringent rules acyclic or
+             cyclic), again, with the learn search of the fallback (--fallback-search learn) and
+             the same time limit: the synthesis time and the dependency graphs explored before
+             the order or the proof that there is none (1 when the stringent rules give the
+             order). An input that hit a budget or the time limit in the corpus run never
+             reaches the fallback and is not run again.
   fallback   E3. Every corpus input whose stringent rules are cyclic, again: timed runs, the
              rule list (which property instances the cycles come from), Z3 on the paper's
              formula (--z3) and a concrete walk of the order (test code that the tool does not
@@ -631,6 +637,45 @@ def run_corpus(args):
                 f" ({rec.get('engine_s') or 0:.3f} s)  so far {dict(tally)}")
 
 
+def run_corpus_learn(args):
+    sink = Sink("corpus-learn")
+    corpus = {r["id"]: r for r in load("corpus")}
+    inputs = [i for i in corpus_inputs() if not args.filter or re.search(args.filter, i["id"])]
+    # Only the inputs that the analysis decided: on the others (a budget or the time limit hit
+    # before there were rules) the search of the fallback is never reached.
+    picked = [i for i in inputs
+              if corpus.get(i["id"], {}).get("outcome") in ["stringent", *CYCLIC]]
+    todo = [i for i in picked if i["id"] not in sink.done]
+    log(f"corpus-learn: {len(picked)} of {len(inputs)} corpus inputs decided by the analysis, "
+        f"{len(todo)} to run")
+    tally = Counter()
+    for k, i in enumerate(todo, 1):
+        c = corpus[i["id"]]
+        inp = dict(i, exp="corpus-learn",
+                   synth_flags=[*i["synth_flags"], "--fallback-search", "learn"])
+        with tempfile.TemporaryDirectory(prefix="cursor-eval-") as d:
+            tmp = Path(d)
+            counts = generate(inp, tmp / "in.json", tmp)
+            rec = instance_record(inp, counts)
+            rec["corpus_outcome"] = c["outcome"]
+            rec.update(synthesize(tmp / "in.json", tmp, inp["synth_flags"], cap=args.cap))
+        o, co = rec["outcome"], c["outcome"]
+        rec["graphs"] = 1 if o == "stringent" else (rec.get("search") or {}).get("graphs")
+        sink.write(rec)
+        tally[o] += 1
+        # The stringent rules, the decomposition and the first greedy order do not depend on the
+        # search, and both searches are exact: anything else is a bug. A run over the time limit
+        # is recorded and reported.
+        if o == "error" or o not in NOT_ANALYSED and (
+                (o == "stringent") != (co == "stringent")
+                or (co in ("decomposition", "greedy") and o != co)
+                or (o in ORDER) != (co in ORDER)):
+            raise SystemExit(f"{i['id']}: {o} with the learn search, {co} in the corpus run")
+        if o != "stringent" or k % 500 == 0 or k == len(todo):
+            log(f"[{k}/{len(todo)}] {rec['id']}: {o} (corpus: {co}), {rec['graphs']} graphs "
+                f"({rec.get('engine_s') or 0:.3f} s)  so far {dict(tally)}")
+
+
 # The fields of a corpus record that describe its input.
 INPUT_KEYS = ("id", "exp", "family", "scenario", "topology", "topo_name", "topo_class", "props",
               "flows", "seed", "n", "threads", "gen_flags", "synth_flags")
@@ -918,8 +963,8 @@ def run_smoke(args):
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("experiment",
-                    choices=["corpus", "fallback", "learn", "scale", "igp-scale", "smt",
-                             "smoke", "env"])
+                    choices=["corpus", "corpus-learn", "fallback", "learn", "scale",
+                             "igp-scale", "smt", "smoke", "env"])
     ap.add_argument("--filter", help="only inputs whose id matches this regular expression")
     ap.add_argument("--reps", type=int, help="timed runs per input (scale 5, igp-scale 3, "
                     "fallback 3)")
@@ -937,7 +982,8 @@ def main():
     ap.add_argument("--walk-all", action="store_true",
                     help="learn: walk every order, also those equal to the solver search's")
     ap.add_argument("--cap", type=float, default=CORPUS_CAP,
-                    help="corpus: seconds per input; a run over it is not analysed (60)")
+                    help="corpus, corpus-learn: seconds per input; a run over it is not "
+                    "analysed (60)")
     ap.add_argument("--no-build", action="store_true", help="use the binaries as they are")
     args = ap.parse_args()
     if not args.no_build:
@@ -958,6 +1004,7 @@ def main():
     args.sizes = args.sizes or sizes
     {
         "corpus": run_corpus,
+        "corpus-learn": run_corpus_learn,
         "fallback": run_fallback,
         "learn": run_learn,
         "scale": run_scale,
