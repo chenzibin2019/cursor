@@ -27,6 +27,7 @@ ORDER = ["stringent", "decomposition", "greedy", "learn", "solver"]
 CYCLIC = ["decomposition", "greedy", "learn", "solver", "none", "conflict-budget"]
 ANALYSED = ORDER + ["none"]
 NOT_ANALYSED = ["cube-budget", "node-budget", "time-cap", "error"]
+SAFETY_CAP = 600.0  # seconds: eval.py's limit for a run that has no other (corpus-learn's retry)
 BGP_SCENARIOS = ["fm2scrr", "scrr2fm", "fm2mcrr", "mcrr2fm", "fm2msrr", "acquisition", "split"]
 IGP_SCENARIOS = ["double-igp", "halve-igp"]
 PROPSETS = ["reach", "reach+waypoint", "waypoint-eq9", "waypoint-egress"]
@@ -407,6 +408,127 @@ def search_of(rec, s):
     return rec[s].get("search") or {}
 
 
+# Graphs explored per input over the whole corpus: the stringent graph alone, then more.
+CORPUS_GRAPH_BINS = [("1 graph (stringent rules)", 1, 1), ("2", 2, 2), ("3", 3, 3), ("4", 4, 4),
+                     ("5", 5, 5), ("6–10", 6, 10), ("11–100", 11, 100),
+                     ("101–1,000", 101, 1000), ("over 1,000", 1001, math.inf)]
+CORPUS_OUTCOME_ROWS = [("stringent", "order: stringent rules"),
+                       ("decomposition", "order: decomposition"),
+                       ("greedy", "order: first greedy order"), ("learn", "order: learning"),
+                       ("solver", "order: solver (hand-over)"), ("none", "no safe order (proof)")]
+
+
+def corpus_learn_tables(recs, corpus):
+    """The corpus again under the learn search: dependency graphs explored per input, and the
+    synthesis time."""
+    tables = []
+    rerun = {r["id"] for r in recs}
+    # Inputs that hit a budget or the time limit in the corpus run never reach the fallback and
+    # were not run again.
+    not_analysed = [r for r in corpus if r["outcome"] in NOT_ANALYSED and r["id"] not in rerun]
+    # Inputs the corpus run decided that the rerun has not reached (a partial run).
+    missing = [r for r in corpus if r["outcome"] not in NOT_ANALYSED and r["id"] not in rerun]
+    decided = [r for r in recs if r["outcome"] not in NOT_ANALYSED]
+    # Still over the limit after the second attempt with the safety cap (eval.py corpus-learn).
+    over = [r for r in recs if r["outcome"] in NOT_ANALYSED]
+    again = [r for r in recs if r.get("first_outcome")]
+    extra = [("over the time limit (rerun)", over), ("not run yet", missing)]
+    extra = [(h, rs) for h, rs in extra if rs]
+    header = ["inputs", "not analysed (corpus run)"] + [h for h, _ in extra] + [
+        b for b, _, _ in CORPUS_GRAPH_BINS]
+
+    def cells(rs, keep=lambda r: True):
+        gs = [r.get("graphs") for r in rs if keep(r)]
+        others = [[r for r in xs if keep(r)] for xs in [not_analysed] + [x for _, x in extra]]
+        return [fmt_int(len(gs) + sum(map(len, others)))] + [fmt_int(len(x)) for x in others] + [
+            fmt_int(sum(1 for g in gs if g is not None and lo <= g <= hi))
+            for _, lo, hi in CORPUS_GRAPH_BINS]
+
+    note = ("Graphs: the stringent graph; when it is cyclic, the decomposed graph if the "
+            "decomposition settled a rule, then one candidate order of all updates per pass of "
+            "Kahn's loop on the A-B rules (the first, then one per dead end that is not the "
+            "proof), and the solver's rounds after a hand-over. An input whose stringent rules "
+            "give the order explores 1 graph. *Not analysed*: the analysis hit a budget or the "
+            "time limit before there were rules, in the corpus run; such an input never reaches "
+            "the fallback and was not run again.")
+    if again:
+        note += (f" {len(again):,} input{'s' if len(again) > 1 else ''} went over the time limit "
+                 "of the rerun, on a slower machine than the corpus run's, and ran once more with "
+                 f"the safety cap of {SAFETY_CAP:g} s.")
+    t = Table("corpus_graphs",
+              "Dependency graphs explored per input, every corpus input, learn search",
+              ["family"] + header, note)
+    fams = [("BGP", "bgp", None), ("IGP", "igp", None)] + [
+        (f"IGP, {f} flow{'s' if f > 1 else ''}", "igp", f)
+        for f in sorted({r["flows"] for r in corpus if r["family"] == "igp"})]
+    for label, fam, flows in fams + [("all", None, None)]:
+        def keep(r):
+            return ((fam is None or r["family"] == fam)
+                    and (flows is None or r["flows"] == flows))
+        t.add(label, *cells(decided, keep))
+    tables.append(t)
+
+    t = Table("corpus_graphs_outcome",
+              "Dependency graphs explored per input, by what settled it (learn search, every "
+              "corpus input the analysis decided)",
+              ["outcome", "inputs"] + [b for b, _, _ in CORPUS_GRAPH_BINS],
+              "The same graphs as above; rows by the step that gave the order, or the proof that "
+              "there is none.")
+
+    def bins(rs):
+        gs = [r.get("graphs") for r in rs]
+        return [fmt_int(len(rs))] + [
+            fmt_int(sum(1 for g in gs if g is not None and lo <= g <= hi))
+            for _, lo, hi in CORPUS_GRAPH_BINS]
+
+    for o, label in CORPUS_OUTCOME_ROWS:
+        g = [r for r in decided if r["outcome"] == o]
+        if g:
+            t.add(label, *bins(g))
+    t.add("all", *bins(decided))
+    tables.append(t)
+
+    t = Table("corpus_graphs_exact", "Inputs by the exact number of graphs explored",
+              ["graphs", "BGP", "IGP", "all"])
+    for v in sorted({r.get("graphs") for r in decided if r.get("graphs") is not None}):
+        b = sum(1 for r in decided if r["family"] == "bgp" and r.get("graphs") == v)
+        i = sum(1 for r in decided if r["family"] == "igp" and r.get("graphs") == v)
+        t.add(fmt_int(v), fmt_int(b), fmt_int(i), fmt_int(b + i))
+    tables.append(t)
+
+    base = {r["id"]: r for r in corpus}
+    t = Table("corpus_learn_time",
+              "Synthesis time of every input the analysis decided, learn search (rerun)",
+              ["family", "inputs", "median", "90th percentile", "max", "over 1 s", "over 10 s",
+               "over 60 s", "fallback time, total", "time against the corpus run, median"],
+              "Synthesis time: `cursor synth`'s engine time (analysis, rules, order and check), "
+              "one run per input. *Time against the corpus run*: the ratio of the two engine "
+              "times of the same input, over the inputs that took at least 10 ms in both runs. "
+              "On inputs whose stringent rules give the order no fallback code runs, so their "
+              "ratio is the machine's alone.")
+    rows = [("BGP", lambda r: r["family"] == "bgp"),
+            ("IGP, stringent rules acyclic", lambda r: r["family"] == "igp"
+             and r["outcome"] == "stringent"),
+            ("IGP, stringent rules cyclic (the fallback ran)", lambda r: r["family"] == "igp"
+             and r["outcome"] != "stringent"),
+            ("all", lambda r: True)]
+    for label, keep in rows:
+        rs = [r for r in decided if keep(r) and r.get("engine_s") is not None]
+        if not rs:
+            continue
+        e = [r["engine_s"] for r in rs]
+        fb = [r.get("fb_s") for r in rs if r.get("fb_s") is not None]
+        ratio = [r["engine_s"] / base[r["id"]]["engine_s"] for r in rs
+                 if r["engine_s"] >= 0.01 and (base.get(r["id"], {}).get("engine_s") or 0) >= 0.01]
+        t.add(label, fmt_int(len(rs)), fmt_time(median(e)), fmt_time(quantile(e, 0.9)),
+              fmt_time(max(e)), fmt_int(sum(1 for x in e if x > 1)),
+              fmt_int(sum(1 for x in e if x > 10)), fmt_int(sum(1 for x in e if x > 60)),
+              fmt_time(sum(fb)) if fb else "",
+              f"{median(ratio):.2f}x" if ratio else "")
+    tables.append(t)
+    return tables
+
+
 def learn_tables(recs):
     tables = []
     groups = [(label, [r for r in recs if r["outcome"] == o]) for o, label in LEARN_ROWS]
@@ -684,6 +806,7 @@ def main():
     igp_scale = load(results, "igp-scale")
     smt = load(results, "smt")
     learn = load(results, "learn")
+    corpus_learn = load(results, "corpus-learn")
     tables = []
     if corpus:
         tables += e2_tables(corpus)
@@ -691,6 +814,8 @@ def main():
         tables += e3_tables(fb)
     if learn:
         tables += learn_tables(learn)
+    if corpus_learn and corpus:
+        tables += corpus_learn_tables(corpus_learn, corpus)
     tables += e1_tables(scale, igp_scale, smt, corpus)
     for t in tables:
         t.write()

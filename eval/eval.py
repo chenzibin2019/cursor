@@ -14,7 +14,9 @@ Abilene, power-law and Topology Zoo topologies); no rule set is built by hand.
              the same time limit: the synthesis time and the dependency graphs explored before
              the order or the proof that there is none (1 when the stringent rules give the
              order). An input that hit a budget or the time limit in the corpus run never
-             reaches the fallback and is not run again.
+             reaches the fallback and is not run again. An input over the time limit here
+             (a slower machine) runs once more with the safety cap, so that every input the
+             corpus run decided is covered; its record keeps the first attempt.
   fallback   E3. Every corpus input whose stringent rules are cyclic, again: timed runs, the
              rule list (which property instances the cycles come from), Z3 on the paper's
              formula (--z3) and a concrete walk of the order (test code that the tool does not
@@ -648,32 +650,66 @@ def run_corpus_learn(args):
     todo = [i for i in picked if i["id"] not in sink.done]
     log(f"corpus-learn: {len(picked)} of {len(inputs)} corpus inputs decided by the analysis, "
         f"{len(todo)} to run")
-    tally = Counter()
-    for k, i in enumerate(todo, 1):
-        c = corpus[i["id"]]
+
+    def run(i, cap):
         inp = dict(i, exp="corpus-learn",
                    synth_flags=[*i["synth_flags"], "--fallback-search", "learn"])
         with tempfile.TemporaryDirectory(prefix="cursor-eval-") as d:
             tmp = Path(d)
             counts = generate(inp, tmp / "in.json", tmp)
             rec = instance_record(inp, counts)
-            rec["corpus_outcome"] = c["outcome"]
-            rec.update(synthesize(tmp / "in.json", tmp, inp["synth_flags"], cap=args.cap))
-        o, co = rec["outcome"], c["outcome"]
+            rec["corpus_outcome"] = corpus[i["id"]]["outcome"]
+            rec.update(synthesize(tmp / "in.json", tmp, inp["synth_flags"], cap=cap))
+        o = rec["outcome"]
         rec["graphs"] = 1 if o == "stringent" else (rec.get("search") or {}).get("graphs")
-        sink.write(rec)
-        tally[o] += 1
+        return rec
+
+    def check(rec):
         # The stringent rules, the decomposition and the first greedy order do not depend on the
         # search, and both searches are exact: anything else is a bug. A run over the time limit
         # is recorded and reported.
+        o, co = rec["outcome"], rec["corpus_outcome"]
         if o == "error" or o not in NOT_ANALYSED and (
                 (o == "stringent") != (co == "stringent")
                 or (co in ("decomposition", "greedy") and o != co)
                 or (o in ORDER) != (co in ORDER)):
-            raise SystemExit(f"{i['id']}: {o} with the learn search, {co} in the corpus run")
+            raise SystemExit(f"{rec['id']}: {o} with the learn search, {co} in the corpus run")
+
+    tally = Counter()
+    for k, i in enumerate(todo, 1):
+        rec = run(i, args.cap)
+        sink.write(rec)
+        tally[rec["outcome"]] += 1
+        check(rec)
+        o = rec["outcome"]
         if o != "stringent" or k % 500 == 0 or k == len(todo):
-            log(f"[{k}/{len(todo)}] {rec['id']}: {o} (corpus: {co}), {rec['graphs']} graphs "
-                f"({rec.get('engine_s') or 0:.3f} s)  so far {dict(tally)}")
+            log(f"[{k}/{len(todo)}] {rec['id']}: {o} (corpus: {rec['corpus_outcome']}), "
+                f"{rec['graphs']} graphs ({rec.get('engine_s') or 0:.3f} s)  so far "
+                f"{dict(tally)}")
+
+    # On a machine slower than the corpus run's, an input that the corpus run decided within
+    # the time limit can go over it here. Each such input runs once more with the safety cap,
+    # so that the rerun covers every input the corpus run decided (the graphs explored do not
+    # depend on the time taken). Its record replaces the first one and keeps that attempt's
+    # outcome and wall time.
+    by_id = {i["id"]: i for i in picked}
+    recs = load("corpus-learn", committed=False)
+    over = [r for r in recs
+            if r["outcome"] == "time-cap" and "first_outcome" not in r and r["id"] in by_id]
+    if over:
+        log(f"corpus-learn: {len(over)} inputs over the time limit, run again with a limit of "
+            f"{SAFETY_CAP:g} s")
+    for k, r in enumerate(over, 1):
+        rec = run(by_id[r["id"]], SAFETY_CAP)
+        rec["first_outcome"], rec["first_wall_s"] = r["outcome"], r.get("wall_s")
+        recs = [rec if x["id"] == rec["id"] else x for x in recs]
+        part = sink.path.with_suffix(".tmp")
+        part.write_text("".join(json.dumps(x, sort_keys=True) + "\n" for x in recs))
+        part.replace(sink.path)
+        check(rec)
+        log(f"[again {k}/{len(over)}] {rec['id']}: {rec['outcome']} "
+            f"(corpus: {rec['corpus_outcome']}), {rec['graphs']} graphs "
+            f"({rec.get('engine_s') or 0:.3f} s)")
 
 
 # The fields of a corpus record that describe its input.

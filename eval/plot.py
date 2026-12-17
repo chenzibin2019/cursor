@@ -20,7 +20,8 @@ matplotlib.use("Agg")
 import matplotlib.pyplot as plt  # noqa: E402
 from matplotlib.lines import Line2D  # noqa: E402
 from matplotlib.patches import Patch, Polygon, Rectangle  # noqa: E402
-from matplotlib.ticker import FuncFormatter, LogLocator, NullFormatter  # noqa: E402
+from matplotlib.ticker import (FuncFormatter, LogFormatterSciNotation, LogLocator,  # noqa: E402
+                               NullFormatter)
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import report as R  # noqa: E402
@@ -109,6 +110,14 @@ def log_axis(axis, fmt):
     axis.set_major_locator(LogLocator(base=10, numticks=12))
     axis.set_minor_locator(LogLocator(base=10, subs=range(2, 10), numticks=12))
     axis.set_major_formatter(FuncFormatter(fmt))
+    axis.set_minor_formatter(NullFormatter())
+
+
+def pow10_axis(axis):
+    """A log axis labelled 10^k at every decade, minor ticks unlabelled."""
+    axis.set_major_locator(LogLocator(base=10, numticks=12))
+    axis.set_minor_locator(LogLocator(base=10, subs=range(2, 10), numticks=12))
+    axis.set_major_formatter(LogFormatterSciNotation(base=10))
     axis.set_minor_formatter(NullFormatter())
 
 
@@ -583,12 +592,52 @@ def f7_fallback(fb):
     save(fig, "f7_fallback")
 
 
+# ---------------------------------------------------------------------------------------------
+# The corpus again under the learn search of the fallback
+
+
+def f8_corpus_learn(recs):
+    """Synthesis time against the number of updates, every input the analysis decided, with the
+    learn search of the fallback (eval.py corpus-learn)."""
+    dec = [r for r in recs if r["outcome"] in R.ANALYSED and r.get("engine_s") is not None]
+    if not dec:
+        return
+    fams = [("bgp", "BGP scenarios", SLOT[0]), ("igp", "IGP scenarios", SLOT[1])]
+    fig, ax = plt.subplots(figsize=(4.6, 3.2))
+    fig.subplots_adjust(left=0.15, right=0.97, top=0.97, bottom=0.14)
+    for fam, _, c in fams:
+        rs = [r for r in dec if r["family"] == fam]
+        # Dense: small markers (4 px and a 1 px ring), partly transparent, so density shows.
+        ax.plot([r["updates"] for r in rs], [r["engine_s"] for r in rs], ls="none", marker="o",
+                ms=5 * PT, mfc=c, mec=SURFACE, mew=1 * PT, alpha=0.55,
+                zorder=3 if fam == "igp" else 2)
+    ax.set_xscale("log")
+    ax.set_yscale("log")
+    top = max(r["engine_s"] for r in dec)
+    ax.set_xlim(1, 10 ** max(6, math.ceil(math.log10(max(r["updates"] for r in dec)))))
+    low = min(r["engine_s"] for r in dec if r["engine_s"] > 0)
+    ax.set_ylim(10 ** min(-4, math.floor(math.log10(low))),
+                10 ** max(2, math.ceil(math.log10(top))))
+    pow10_axis(ax.xaxis)
+    pow10_axis(ax.yaxis)
+    grid(ax)
+    ax.set_xlabel("Number of updates")
+    ax.set_ylabel("Synthesis time [s]")
+    handles = [Line2D([], [], ls="none", marker="o", ms=MARK_FILL + RING, mfc=c, mec=SURFACE,
+                      mew=RING,
+                      label=f"{lab} ({sum(1 for r in dec if r['family'] == f):,})")
+               for f, lab, c in fams]
+    ax.legend(handles=handles, loc="upper right")
+    save(fig, "f8_corpus_learn")
+
+
 def main():
     results = Path(sys.argv[1]) if len(sys.argv) > 1 else R.ROOT / "eval" / "results"
     corpus = R.load(results, "corpus")
     fb = R.load(results, "fallback")
     scale = R.load(results, "scale")
     smt = R.load(results, "smt")
+    corpus_learn = R.load(results, "corpus-learn")
     if scale:
         f1_scale(scale)
         f2_phases(scale)
@@ -600,6 +649,8 @@ def main():
         f4_smt(smt, scale)
     if fb:
         f7_fallback(fb)
+    if corpus_learn:
+        f8_corpus_learn(corpus_learn)
 
 
 if __name__ == "__main__":
