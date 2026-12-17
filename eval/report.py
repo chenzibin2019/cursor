@@ -423,18 +423,22 @@ def corpus_learn_tables(recs, corpus):
     synthesis time."""
     tables = []
     rerun = {r["id"] for r in recs}
-    # Inputs that hit a budget or the time limit in the corpus run never reach the fallback and
-    # were not run again.
-    not_analysed = [r for r in corpus if r["outcome"] in NOT_ANALYSED and r["id"] not in rerun]
+    # Inputs that hit a budget or the time limit in the corpus run never reach the fallback;
+    # they were run again only with eval.py corpus-learn --undecided.
+    carried = [r for r in corpus if r["outcome"] in NOT_ANALYSED and r["id"] not in rerun]
+    not_analysed = carried + [r for r in recs if r["outcome"] in NOT_ANALYSED
+                              and r["corpus_outcome"] in NOT_ANALYSED]
     # Inputs the corpus run decided that the rerun has not reached (a partial run).
     missing = [r for r in corpus if r["outcome"] not in NOT_ANALYSED and r["id"] not in rerun]
     decided = [r for r in recs if r["outcome"] not in NOT_ANALYSED]
-    # Still over the limit after the second attempt with the safety cap (eval.py corpus-learn).
-    over = [r for r in recs if r["outcome"] in NOT_ANALYSED]
+    # Decided by the corpus run and still over the limit after the second attempt with the
+    # safety cap (eval.py corpus-learn).
+    over = [r for r in recs if r["outcome"] in NOT_ANALYSED
+            and r["corpus_outcome"] not in NOT_ANALYSED]
     again = [r for r in recs if r.get("first_outcome")]
     extra = [("over the time limit (rerun)", over), ("not run yet", missing)]
     extra = [(h, rs) for h, rs in extra if rs]
-    header = ["inputs", "not analysed (corpus run)"] + [h for h, _ in extra] + [
+    header = ["inputs", "not analysed (budget or time limit)"] + [h for h, _ in extra] + [
         b for b, _, _ in CORPUS_GRAPH_BINS]
 
     def cells(rs, keep=lambda r: True):
@@ -449,8 +453,9 @@ def corpus_learn_tables(recs, corpus):
             "Kahn's loop on the A-B rules (the first, then one per dead end that is not the "
             "proof), and the solver's rounds after a hand-over. An input whose stringent rules "
             "give the order explores 1 graph. *Not analysed*: the analysis hit a budget or the "
-            "time limit before there were rules, in the corpus run; such an input never reaches "
-            "the fallback and was not run again.")
+            "time limit before there were rules; such an input never reaches the fallback.")
+    if carried:
+        note += (f" {len(carried):,} of them are the corpus run's outcomes, not run again.")
     if again:
         note += (f" {len(again):,} input{'s' if len(again) > 1 else ''} went over the time limit "
                  "of the rerun, on a slower machine than the corpus run's, and ran once more with "
@@ -487,6 +492,30 @@ def corpus_learn_tables(recs, corpus):
             t.add(label, *bins(g))
     t.add("all", *bins(decided))
     tables.append(t)
+
+    rerun_undecided = [r for r in recs if r["corpus_outcome"] in NOT_ANALYSED]
+    if rerun_undecided:
+        reasons = [("cube-budget", "cube budget"), ("node-budget", "node budget"),
+                   ("time-cap", "time limit")]
+        t = Table("corpus_learn_undecided",
+                  "Inputs the corpus run did not decide, run again (learn search)",
+                  ["corpus run", "inputs"] + [f"rerun: {lab}" for _, lab in reasons]
+                  + ["rerun: decided", "not run yet"],
+                  "Both runs with the same budgets and a limit of 60 s per input, on different "
+                  "machines (the rerun's is the slower). *Decided*: the analysis gave rules, and "
+                  "the input counts in the tables above with its graphs.")
+        for fam, flab in (("bgp", "BGP"), ("igp", "IGP")):
+            for o, lab in reasons:
+                cs = [r for r in corpus if r["family"] == fam and r["outcome"] == o]
+                if not cs:
+                    continue
+                ids = {r["id"] for r in cs}
+                rs = [r for r in recs if r["id"] in ids]
+                t.add(f"{flab}, {lab}", fmt_int(len(cs)),
+                      *[fmt_int(sum(1 for r in rs if r["outcome"] == o2)) for o2, _ in reasons],
+                      fmt_int(sum(1 for r in rs if r["outcome"] not in NOT_ANALYSED)),
+                      fmt_int(len(cs) - len(rs)))
+        tables.append(t)
 
     t = Table("corpus_graphs_exact", "Inputs by the exact number of graphs explored",
               ["graphs", "BGP", "IGP", "all"])

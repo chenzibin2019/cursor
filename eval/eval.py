@@ -14,9 +14,10 @@ Abilene, power-law and Topology Zoo topologies); no rule set is built by hand.
              the same time limit: the synthesis time and the dependency graphs explored before
              the order or the proof that there is none (1 when the stringent rules give the
              order). An input that hit a budget or the time limit in the corpus run never
-             reaches the fallback and is not run again. An input over the time limit here
-             (a slower machine) runs once more with the safety cap, so that every input the
-             corpus run decided is covered; its record keeps the first attempt.
+             reaches the fallback and is not run again (unless --undecided). An input that the
+             corpus run decided and that goes over the time limit here (a slower machine) runs
+             once more with the safety cap, so that every input the corpus run decided is
+             covered; its record keeps the first attempt.
   fallback   E3. Every corpus input whose stringent rules are cyclic, again: timed runs, the
              rule list (which property instances the cycles come from), Z3 on the paper's
              formula (--z3) and a concrete walk of the order (test code that the tool does not
@@ -643,13 +644,13 @@ def run_corpus_learn(args):
     sink = Sink("corpus-learn")
     corpus = {r["id"]: r for r in load("corpus")}
     inputs = [i for i in corpus_inputs() if not args.filter or re.search(args.filter, i["id"])]
-    # Only the inputs that the analysis decided: on the others (a budget or the time limit hit
-    # before there were rules) the search of the fallback is never reached.
-    picked = [i for i in inputs
-              if corpus.get(i["id"], {}).get("outcome") in ["stringent", *CYCLIC]]
+    # Only the inputs that the analysis decided, unless --undecided: on the others (a budget or
+    # the time limit hit before there were rules) the search of the fallback is never reached.
+    picked = [i for i in inputs if i["id"] in corpus and (
+        args.undecided or corpus[i["id"]]["outcome"] in ["stringent", *CYCLIC])]
     todo = [i for i in picked if i["id"] not in sink.done]
-    log(f"corpus-learn: {len(picked)} of {len(inputs)} corpus inputs decided by the analysis, "
-        f"{len(todo)} to run")
+    log(f"corpus-learn: {len(picked)} of {len(inputs)} corpus inputs "
+        f"({'all' if args.undecided else 'decided by the analysis'}), {len(todo)} to run")
 
     def run(i, cap):
         inp = dict(i, exp="corpus-learn",
@@ -667,9 +668,9 @@ def run_corpus_learn(args):
     def check(rec):
         # The stringent rules, the decomposition and the first greedy order do not depend on the
         # search, and both searches are exact: anything else is a bug. A run over the time limit
-        # is recorded and reported.
+        # or a budget is recorded and reported; so is an input the corpus run did not decide.
         o, co = rec["outcome"], rec["corpus_outcome"]
-        if o == "error" or o not in NOT_ANALYSED and (
+        if o == "error" or o not in NOT_ANALYSED and co not in NOT_ANALYSED and (
                 (o == "stringent") != (co == "stringent")
                 or (co in ("decomposition", "greedy") and o != co)
                 or (o in ORDER) != (co in ORDER)):
@@ -691,11 +692,12 @@ def run_corpus_learn(args):
     # the time limit can go over it here. Each such input runs once more with the safety cap,
     # so that the rerun covers every input the corpus run decided (the graphs explored do not
     # depend on the time taken). Its record replaces the first one and keeps that attempt's
-    # outcome and wall time.
+    # outcome and wall time. An input the corpus run did not decide keeps the time limit.
     by_id = {i["id"]: i for i in picked}
     recs = load("corpus-learn", committed=False)
     over = [r for r in recs
-            if r["outcome"] == "time-cap" and "first_outcome" not in r and r["id"] in by_id]
+            if r["outcome"] == "time-cap" and "first_outcome" not in r and r["id"] in by_id
+            and r["corpus_outcome"] not in NOT_ANALYSED]
     if over:
         log(f"corpus-learn: {len(over)} inputs over the time limit, run again with a limit of "
             f"{SAFETY_CAP:g} s")
@@ -1020,6 +1022,9 @@ def main():
     ap.add_argument("--cap", type=float, default=CORPUS_CAP,
                     help="corpus, corpus-learn: seconds per input; a run over it is not "
                     "analysed (60)")
+    ap.add_argument("--undecided", action="store_true",
+                    help="corpus-learn: also the inputs the corpus run did not decide (a budget "
+                    "or the time limit hit first); they keep the time limit")
     ap.add_argument("--no-build", action="store_true", help="use the binaries as they are")
     args = ap.parse_args()
     if not args.no_build:
