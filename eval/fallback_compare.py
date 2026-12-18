@@ -278,6 +278,8 @@ def row_of(r):
         "graph_dead_ends": gs.get("dead_ends"),
         "graph_learnt_rules": gs.get("learnt_rules"),
         "graph_handoffs": gs.get("handoffs"),
+        "graph_learn_rounds": gs.get("learn_rounds"),
+        "graph_mirrored": gs.get("mirrored"),
         "smt_conflict_rules": (s.get("conflict") or {}).get("rules"),
         "graph_conflict_rules": (g.get("conflict") or {}).get("rules"),
     })
@@ -335,6 +337,9 @@ COLUMNS = [
     ("graph_dead_ends, graph_learnt_rules, graph_handoffs", "dead ends of the graph-based "
                                                             "search, rules it learnt, "
                                                             "components handed to the solver"),
+    ("graph_learn_rounds, graph_mirrored", "full orders of the graph-based search that broke a "
+                                           "rule not active yet, and components on which it "
+                                           "also ran its mirrored direction"),
     ("smt_conflict_rules, graph_conflict_rules", "no safe order: rules in the minimal "
                                                  "conflicting set that each reports"),
 ]
@@ -415,6 +420,25 @@ def tables(rows):
           f"{fmt_ms(sum(r['smt_fallback_ms'] for r in rs))} | "
           f"{fmt_ms(sum(r['graph_fallback_ms'] for r in rs))} |")
     p("")
+    # The same inputs by the size of what is left to search: the rules of the cyclic components
+    # after the decomposition (the same under both searches).
+    p("| Rules in the cyclic components | Inputs | SMT: median | Total | Graph-based: median "
+      "| Total | Graph-based / SMT, totals | Speedup: median | Graph-based faster "
+      "| Within noise | Slower |")
+    p("|---|---|---|---|---|---|---|---|---|---|---|")
+    for (lo_r, hi_r), label in zip(SIZE_BINS, SIZE_NAMES):
+        rs = [r for r in diff if lo_r <= (r["component_rules"] or 0) < hi_r]
+        if not rs:
+            continue
+        sf = [r["smt_fallback_ms"] for r in rs]
+        gf = [r["graph_fallback_ms"] for r in rs]
+        sp = [r["speedup"] for r in rs]
+        faster = sum(1 for v in sp if v > band[1])
+        slower = sum(1 for v in sp if v < band[0])
+        p(f"| {label} | {len(rs):,} | {fmt_ms(med(sf))} | {fmt_ms(sum(sf))} | "
+          f"{fmt_ms(med(gf))} | {fmt_ms(sum(gf))} | {sum(gf) / sum(sf):.2f} | {med(sp):.2f} "
+          f"| {faster:,} | {len(rs) - faster - slower:,} | {slower:,} |")
+    p("")
     edges = [0, 1, 10, 100, 1000, 10_000, float("inf")]
     names = ["under 1 ms", "1 to 10 ms", "10 to 100 ms", "0.1 to 1 s", "1 to 10 s",
              "over 10 s"]
@@ -435,6 +459,12 @@ def tables(rows):
           f"| {r['speedup']:.3g} | {r['graph_dead_ends']} | {fmt_ms(r['smt_synth_ms'])} | "
           f"{fmt_ms(r['graph_synth_ms'])} |")
     return "\n".join(out), band
+
+
+# Bins of the rules left in cyclic components after the decomposition, for the inputs that reach
+# a search.
+SIZE_BINS = [(0, 1_000), (1_000, 10_000), (10_000, 50_000), (50_000, float("inf"))]
+SIZE_NAMES = ["Under 1,000", "1,000 to 9,999", "10,000 to 49,999", "50,000 or more"]
 
 
 def short_id(r):
@@ -549,6 +579,82 @@ def figure(rows, band, path):
     plt.close(fig)
 
 
+def figure_size(rows, band, path):
+    """The speedup of the inputs that reach a search against the rules left to search."""
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+    from matplotlib.lines import Line2D
+
+    ink, ink2, grid, axis = "#191919", "#666666", "#e7e7e7", "#c2c2c2"
+    style = {
+        "order": dict(color="#257de0", marker="o", s=26, alpha=0.95, edgecolors="#ffffff",
+                      linewidths=0.6, zorder=4),
+        "none": dict(color="#f47230", marker="^", s=30, alpha=0.95, edgecolors="#ffffff",
+                     linewidths=0.6, zorder=3),
+    }
+    diff = [r for r in rows if r["group"] != "same" and r["component_rules"]]
+    plt.rcParams.update({"font.family": "DejaVu Sans", "font.size": 9})
+    fig, ax = plt.subplots(figsize=(8.4, 5.6), dpi=200)
+    xs = [r["component_rules"] for r in diff]
+    ys = [r["speedup"] for r in diff]
+    xlo, xhi = min(xs) / 1.5, max(xs) * 1.5
+    ylo, yhi = min(min(ys), 0.5) / 1.5, max(ys) * 1.5
+    ax.axhspan(band[0], band[1], color="#f2f2f2", zorder=0, lw=0)
+    for y, label in ((1, "equal time"), (2, "graph-based takes half the time")):
+        ax.axhline(y, color=ink2, lw=1.0, ls=(0, (6, 4)), zorder=1)
+        ax.text(xlo * 1.08, y * 1.06, label, color=ink2, fontsize=8, ha="left", va="bottom",
+                zorder=5, bbox=dict(boxstyle="square,pad=0.15", fc="#ffffff", ec="none"))
+    for key in ("order", "none"):
+        sel = [(r["component_rules"], r["speedup"]) for r in diff if r["group"] == key]
+        if sel:
+            ax.scatter([a for a, _ in sel], [b for _, b in sel], **style[key])
+    ax.set_xscale("log")
+    ax.set_yscale("log")
+    ax.set_xlim(xlo, xhi)
+    ax.set_ylim(ylo, yhi)
+    ax.grid(True, which="major", color=grid, lw=0.6)
+    ax.set_axisbelow(True)
+    for side in ("top", "right"):
+        ax.spines[side].set_visible(False)
+    for side in ("left", "bottom"):
+        ax.spines[side].set_color(axis)
+    ax.tick_params(colors=ink2, which="both", length=3)
+    ticks = [2.0 ** e for e in range(-8, 9) if ylo <= 2.0 ** e <= yhi]
+    ax.yaxis.set_major_locator(matplotlib.ticker.FixedLocator(ticks))
+    ax.yaxis.set_major_formatter(matplotlib.ticker.FuncFormatter(lambda v, _: f"{v:g}x"))
+    ax.yaxis.set_minor_formatter(matplotlib.ticker.NullFormatter())
+    ax.xaxis.set_major_formatter(matplotlib.ticker.FuncFormatter(lambda v, _: f"{v:,.0f}"))
+    ax.set_xlabel("Rules in the cyclic components after the decomposition (what is left to "
+                  "search)", color=ink2)
+    ax.set_ylabel("Speedup: SMT fallback time / graph-based fallback time", color=ink2)
+    counts = Counter(r["group"] for r in diff)
+    handles = [Line2D([], [], ls="", marker=style[k]["marker"], color=style[k]["color"],
+                      markersize=6, label=f"{label} ({counts[k]:,})")
+               for k, label in GROUPS if k in style]
+    handles.append(Line2D([], [], ls="", marker="s", color="#e6e6e6", markersize=9,
+                          label=f"noise band ({band[0]:.2f}x to {band[1]:.2f}x)"))
+    ax.legend(handles=handles, loc="lower right", frameon=False, fontsize=8.5,
+              labelcolor=ink)
+    lines = []
+    for (lo_r, hi_r), label in zip(SIZE_BINS, SIZE_NAMES):
+        rs = [r for r in diff if lo_r <= r["component_rules"] < hi_r]
+        if rs:
+            sf = sum(r["smt_fallback_ms"] for r in rs)
+            gf = sum(r["graph_fallback_ms"] for r in rs)
+            lines.append(f"{label.lower()} rules: {len(rs)} inputs, {fmt_ms(sf)} SMT, "
+                         f"{fmt_ms(gf)} graph-based ({gf / sf:.2f}x the time)")
+    fig.suptitle(f"Graph-based fallback against the SMT fallback on the {len(diff)} inputs that "
+                 "reach a search", x=0.01, ha="left", color=ink, fontsize=11.5)
+    fig.text(0.01, 0.935, "One point per input, the median of up to 3 runs of cursor synth per "
+             "fallback. Fallback time in all, by size:\n" + "\n".join(lines),
+             ha="left", va="top", color=ink2, fontsize=8.5, linespacing=1.5)
+    fig.subplots_adjust(left=0.1, right=0.98, top=0.75, bottom=0.1)
+    for suffix in (".png", ".pdf"):
+        fig.savefig(path.with_suffix(suffix))
+    plt.close(fig)
+
+
 def report(args):
     recs = [r for r in load_records() if r.get("outcome") != "n/a"]
     if args.filter:
@@ -571,7 +677,10 @@ def report(args):
     fig_path = ev.RESULTS.parent / "figures" / "f9_fallback_compare"
     fig_path.parent.mkdir(parents=True, exist_ok=True)
     figure(rows, band, fig_path)
-    print(f"\nwrote {csv_path} ({len(rows):,} rows), {EXP}.md and {fig_path}.png/.pdf")
+    size_path = fig_path.parent / "f10_fallback_speedup"
+    figure_size(rows, band, size_path)
+    print(f"\nwrote {csv_path} ({len(rows):,} rows), {EXP}.md, {fig_path}.png/.pdf and "
+          f"{size_path}.png/.pdf")
 
 
 if __name__ == "__main__":
