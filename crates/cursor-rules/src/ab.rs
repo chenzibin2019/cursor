@@ -305,6 +305,15 @@ const MASK_UPDATES: usize = 128;
 
 impl Rules {
     fn build(db: &ClauseDb, n: usize) -> Result<Rules, AbError> {
+        if n <= MASK_UPDATES {
+            Self::build_with::<true>(db, n)
+        } else {
+            Self::build_with::<false>(db, n)
+        }
+    }
+
+    /// [`Rules::build`], with the masks when `MASKS`.
+    fn build_with<const MASKS: bool>(db: &ClauseDb, n: usize) -> Result<Rules, AbError> {
         let m = db.len();
         let mut start = Vec::with_capacity(m + 1);
         let mut mid = Vec::with_capacity(m);
@@ -312,10 +321,10 @@ impl Rules {
         // Per update: the last clause that named it (`c + 1`, 0 for none) above the low two
         // bits, which say that the clause has it positive (1) and negative (2).
         let mut mark = vec![0u64; n];
-        let with_masks = n <= MASK_UPDATES;
-        let mut masks = Vec::with_capacity(if with_masks { m } else { 0 });
-        let mut ncount = vec![0u32; n];
-        let mut pcount = vec![0u32; n];
+        let mut masks = Vec::with_capacity(if MASKS { m } else { 0 });
+        // Per literal (its raw value `u << 1 | negative`): the clauses that hold it, so the
+        // clauses with `u` in `P` at `2 * u` and those with it in `N` at `2 * u + 1`.
+        let mut count = vec![0u32; 2 * n];
         // The distinct `P` updates of the current clause, in order of first occurrence.
         let mut pbuf: Vec<u32> = Vec::new();
         start.push(0);
@@ -325,38 +334,33 @@ impl Rules {
             let begin = upd.len();
             // The usual clause: updates strictly increasing and in range, so no update twice,
             // and both sides not empty. Its sides are its negative and its positive literals,
-            // in order.
+            // in order. Its masks are kept only then.
             let (mut ok, mut prev, mut nn) = (true, -1i64, 0usize);
+            let mut mk = [0u64; 4];
             for l in lits {
-                let u = i64::from(l.update());
-                ok &= u > prev;
-                prev = u;
-                nn += usize::from(l.is_negative());
+                let r = l.raw();
+                let u = r >> 1;
+                ok &= i64::from(u) > prev;
+                prev = i64::from(u);
+                nn += (r & 1) as usize;
+                if MASKS {
+                    // `N` in words 0 and 1, `P` in words 2 and 3.
+                    mk[((!r & 1) << 1 | (u >> 6) & 1) as usize] |= 1u64 << (u & 63);
+                }
             }
             if ok && prev < n as i64 && nn > 0 && nn < lits.len() {
                 upd.resize(begin + lits.len(), 0);
-                let (mut i_n, mut i_p) = (begin, begin + nn);
+                let out = &mut upd[begin..];
+                let (mut i_n, mut i_p) = (0, nn);
                 for l in lits {
-                    let neg = l.is_negative();
-                    upd[if neg { i_n } else { i_p }] = l.update();
-                    i_n += usize::from(neg);
-                    i_p += usize::from(!neg);
+                    let r = l.raw();
+                    count[r as usize] += 1;
+                    let neg = (r & 1) as usize;
+                    out[if neg == 1 { i_n } else { i_p }] = r >> 1;
+                    i_n += neg;
+                    i_p += 1 - neg;
                 }
-                let (ns, ps) = upd[begin..].split_at(nn);
-                let mut mk = [0u64; 4];
-                for &u in ns {
-                    ncount[u as usize] += 1;
-                    let (b, hi) = (1u64 << (u & 63), u >= 64);
-                    mk[0] |= if hi { 0 } else { b };
-                    mk[1] |= if hi { b } else { 0 };
-                }
-                for &w in ps {
-                    pcount[w as usize] += 1;
-                    let (b, hi) = (1u64 << (w & 63), w >= 64);
-                    mk[2] |= if hi { 0 } else { b };
-                    mk[3] |= if hi { b } else { 0 };
-                }
-                if with_masks {
+                if MASKS {
                     masks.push(mk);
                 }
                 mid.push((begin + nn) as u32);
@@ -387,11 +391,11 @@ impl Rules {
                     let w = (u >> 6) & 1;
                     if bit == 2 {
                         upd.push(u as u32);
-                        ncount[u] += 1;
+                        count[2 * u + 1] += 1;
                         mk[w] |= b;
                     } else {
                         pbuf.push(u as u32);
-                        pcount[u] += 1;
+                        count[2 * u] += 1;
                         mk[2 + w] |= b;
                     }
                 }
@@ -402,10 +406,10 @@ impl Rules {
             if both {
                 // Contradictory: never true, so ignored.
                 for &u in &upd[begin..] {
-                    ncount[u as usize] -= 1;
+                    count[2 * u as usize + 1] -= 1;
                 }
                 for &w in &pbuf {
-                    pcount[w as usize] -= 1;
+                    count[2 * w as usize] -= 1;
                 }
                 mk = [0; 4];
                 upd.truncate(begin);
@@ -414,7 +418,7 @@ impl Rules {
                 mid.push(upd.len() as u32);
                 upd.extend_from_slice(&pbuf);
             }
-            if with_masks {
+            if MASKS {
                 masks.push(mk);
             }
             start.push(upd.len() as u32);
@@ -424,8 +428,8 @@ impl Rules {
             mid,
             upd,
             masks,
-            ncount,
-            pcount,
+            ncount: count.iter().skip(1).step_by(2).copied().collect(),
+            pcount: count.iter().step_by(2).copied().collect(),
         })
     }
 
@@ -615,8 +619,12 @@ fn strongly_connected(rules: &Rules, clauses: &[u32], sat: &[bool], rest: [u64; 
             continue;
         }
         let m = rules.masks[c as usize];
-        let nn = m[0].count_ones() + m[1].count_ones();
-        let pp = m[2].count_ones() + m[3].count_ones();
+        // The sides' sizes from the offsets: the baseline target has no population count.
+        let c = c as usize;
+        let (nn, pp) = (
+            rules.mid[c] - rules.start[c],
+            rules.start[c + 1] - rules.mid[c],
+        );
         if nn <= pp {
             for u in bits2([m[0], m[1]]) {
                 fwd[u][0] |= m[2];
@@ -3828,7 +3836,6 @@ pub fn levels_from_order(
 /// the same levels, without decoding literals again. Panics if `order` is not a permutation of
 /// the updates or breaks a rule.
 fn levels_on(rules: &Rules, order: &[u32], n: usize) -> Levels {
-    let m = rules.mid.len();
     assert_eq!(
         order.len(),
         n,
@@ -3842,6 +3849,101 @@ fn levels_on(rules: &Rules, order: &[u32], n: usize) -> Levels {
         );
         pos[u as usize] = i as u32;
     }
+    let val = if rules.masks.is_empty() {
+        longest_chains_wide(rules, order, &pos)
+    } else {
+        longest_chains_masks(rules, order, &pos)
+    };
+    let num_levels = val.iter().copied().max().unwrap_or(0) as usize;
+    let mut levels = vec![Vec::new(); num_levels];
+    for (u, &lv) in val.iter().enumerate() {
+        levels[num_levels - lv as usize].push(u as UpdateId);
+    }
+    Levels {
+        level_of: val,
+        levels,
+    }
+}
+
+/// The earliest and the latest position of the `N` updates of rule `c` under `pos`, and the
+/// latest of its `P` updates. Panics if the order breaks the rule.
+fn spread(ns: &[u32], ps: &[u32], pos: &[u32], c: usize) -> (u32, u32, u32) {
+    let (mut min_n, mut max_n) = (u32::MAX, 0);
+    for &u in ns {
+        let p = pos[u as usize];
+        min_n = min_n.min(p);
+        max_n = max_n.max(p);
+    }
+    let max_p = ps.iter().map(|&w| pos[w as usize]).max().unwrap_or(0);
+    assert!(
+        min_n < max_p,
+        "the exact search produced an invalid order: the sequence makes clause {c} true"
+    );
+    (min_n, max_n, max_p)
+}
+
+/// One plus the longest chain of updates forced after each update (see [`levels_on`]), with
+/// [`Rules::masks`]: the kept edges of all rules as one relation `after[u]` (the updates that
+/// some rule keeps after `u` through its hub), gathered in one pass over the rules in order,
+/// then the chains on the updates alone, latest first. A chain only goes through hubs, and a
+/// hub's value is the largest value of its kept `P` updates, so the values are those of the
+/// graph with the hubs.
+fn longest_chains_masks(rules: &Rules, order: &[u32], pos: &[u32]) -> Vec<u32> {
+    let n = order.len();
+    // The updates before each position.
+    let mut before = vec![[0u64; 2]; n + 1];
+    for (i, &u) in order.iter().enumerate() {
+        let mut b = before[i];
+        b[(u >> 6) as usize] |= 1 << (u & 63);
+        before[i + 1] = b;
+    }
+    let mut after = [[0u64; 2]; MASK_UPDATES];
+    for (c, mk) in rules.masks.iter().enumerate() {
+        let (ns, ps) = (rules.neg(c as u32), rules.pos(c as u32));
+        if ns.is_empty() {
+            // Ignored (both polarities of an update): no edges.
+            continue;
+        }
+        let min_p = ps.iter().map(|&w| pos[w as usize]).min().unwrap_or(0);
+        let b = before[min_p as usize];
+        let kept = [mk[0] & b[0], mk[1] & b[1]];
+        let (kept_n, kept_p) = if kept != [0, 0] {
+            // Rule 1: the `N` updates before all of `P`, and all of `P`.
+            (kept, [mk[2], mk[3]])
+        } else {
+            let (min_n, max_n, max_p) = spread(ns, ps, pos, c);
+            if max_n < max_p {
+                // Rule 2: all of `N`, and the `P` updates after all of `N`.
+                let a = before[max_n as usize + 1];
+                ([mk[0], mk[1]], [mk[2] & !a[0], mk[3] & !a[1]])
+            } else {
+                // Rule 3: the earliest `N` update and the latest `P` update.
+                let (x, w) = (order[min_n as usize], order[max_p as usize]);
+                let mut kn = [0u64; 2];
+                kn[(x >> 6) as usize] |= 1 << (x & 63);
+                let mut kp = [0u64; 2];
+                kp[(w >> 6) as usize] |= 1 << (w & 63);
+                (kn, kp)
+            }
+        };
+        for x in bits2(kept_n) {
+            after[x][0] |= kept_p[0];
+            after[x][1] |= kept_p[1];
+        }
+    }
+    let mut val = vec![0u32; n];
+    for &u in order.iter().rev() {
+        let best = bits2(after[u as usize]).map(|w| val[w]).max().unwrap_or(0);
+        val[u as usize] = best + 1;
+    }
+    val
+}
+
+/// [`longest_chains_masks`] without the masks: the rules by the position at which their hub's
+/// value is final, latest first.
+fn longest_chains_wide(rules: &Rules, order: &[u32], pos: &[u32]) -> Vec<u32> {
+    let n = order.len();
+    let m = rules.mid.len();
     // The kept edges of each rule, as in `levels_from_order`: its kept `P` updates are those at
     // position `lo[c]` or later (all of them by rule 1, those after all of `N` by rule 2, the
     // latest one by rule 3), and every kept `N` update comes before position `at[c]`, at most
@@ -3932,15 +4034,7 @@ fn levels_on(rules: &Rules, order: &[u32], n: usize) -> Levels {
             }
         }
     }
-    let num_levels = val.iter().copied().max().unwrap_or(0) as usize;
-    let mut levels = vec![Vec::new(); num_levels];
-    for (u, &lv) in val.iter().enumerate() {
-        levels[num_levels - lv as usize].push(u as UpdateId);
-    }
-    Levels {
-        level_of: val,
-        levels,
-    }
+    val
 }
 
 /// Moves the distinct values of a sorted slice to its front; returns how many there are.
