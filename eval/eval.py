@@ -343,7 +343,7 @@ def parse_summary(text):
 
 SEARCH_KEYS = ["graphs", "decomposed", "candidates", "solver_rounds", "dead_ends",
                "learnt_rules", "learnt_a_updates", "learnt_b_updates", "proof_rules",
-               "handoffs"]
+               "handoffs", "learn_rounds", "activated_rules", "mirrored"]
 
 
 def parse_search(text):

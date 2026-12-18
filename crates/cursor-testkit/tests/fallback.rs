@@ -822,6 +822,9 @@ fn same_counters(name: &str, f: &FallbackStats, s: &AbStats, search: AbSearch) {
             l.learnt_b_updates,
             l.proof_rules,
             u64::from(l.handoffs),
+            l.learn_rounds,
+            l.activated_rules,
+            u64::from(l.mirrored),
         ]
     });
     let want = (search == AbSearch::Learn).then_some([
@@ -832,6 +835,9 @@ fn same_counters(name: &str, f: &FallbackStats, s: &AbStats, search: AbSearch) {
         s.learnt_b_updates,
         s.proof_rules,
         u64::from(s.handoffs),
+        s.learn_rounds,
+        s.activated_rules,
+        u64::from(s.mirrored),
     ]);
     assert_eq!(learnt, want, "{name}: counters of the learn search");
 }

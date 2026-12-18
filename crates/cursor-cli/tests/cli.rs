@@ -737,16 +737,17 @@ fn search_fields(stderr: &str) -> Vec<String> {
         .find(|l| l.starts_with("search\t"))
         .expect("search line");
     let fields: Vec<String> = line.split('\t').map(str::to_string).collect();
-    assert_eq!(fields.len(), 12, "{line}");
+    assert_eq!(fields.len(), 15, "{line}");
     fields
 }
 
 /// `--fallback-search learn`. Acyclic stringent rules give the default output; so does an input
 /// that the greedy order settles, but for the `learn` object in `fallback`. On `halve-igp` on
-/// Abilene with 50 flows, seed 2, where the default search runs the solver, one dead end and one
-/// learnt rule give the order (4 graphs); with one dead end allowed, the solver takes over. On
-/// `double-igp` with 50 flows, seed 0, two dead ends and one learnt rule end in the proof that no
-/// order exists, with 6 rules where the default search names 10.
+/// Abilene with 50 flows, seed 2, where the default search runs the solver, one dead end with one
+/// learnt rule and one round (a full order that breaks 4 rules not active yet) give the order (5
+/// graphs); with one dead end allowed, the solver takes over. On `double-igp` with 50 flows, seed
+/// 0, two dead ends, one learnt rule and three rounds end in the proof that no order exists, with
+/// 6 rules where the default search names 10.
 #[test]
 fn fallback_search_learn() {
     let dir = scratch("fallback_search_learn");
@@ -766,7 +767,7 @@ fn fallback_search_learn() {
     assert!(!default.stderr.contains("search\t"), "{}", default.stderr);
     assert_eq!(
         &search_fields(&r.stderr)[1..],
-        ["learn", "-", "-", "-", "-", "-", "-", "-", "-", "-", "-"]
+        ["learn", "-", "-", "-", "-", "-", "-", "-", "-", "-", "-", "-", "-", "-"]
     );
 
     let instance = gen_with(&dir, "double-igp", "abilene", "1", &["--flows", "20"]);
@@ -778,20 +779,21 @@ fn fallback_search_learn() {
         out["fallback"]["learn"],
         serde_json::json!({"graphs": 3, "decomposed": 1, "candidates": 1, "learn_components": 0,
                            "dead_ends": 0, "learnt_rules": 0, "learnt_a_updates": 0,
-                           "learnt_b_updates": 0, "proof_rules": 0, "handoffs": 0})
+                           "learnt_b_updates": 0, "proof_rules": 0, "handoffs": 0,
+                           "learn_rounds": 0, "activated_rules": 0, "mirrored": 0})
     );
     out["fallback"].as_object_mut().unwrap().remove("learn");
     assert_eq!(out, serde_json::from_str::<Value>(&default.stdout).unwrap());
     assert_eq!(summary_fields(&r.stderr)[7], "greedy");
     assert_eq!(
         &search_fields(&r.stderr)[1..],
-        ["learn", "3", "1", "1", "0", "0", "0", "0", "0", "0", "0"]
+        ["learn", "3", "1", "1", "0", "0", "0", "0", "0", "0", "0", "0", "0", "0"]
     );
     let r = synth(&instance, &["--summary", "--fallback-search", "solver"]);
     assert_eq!(r.stdout, default.stdout);
     assert_eq!(
         &search_fields(&r.stderr)[1..],
-        ["solver", "3", "1", "1", "0", "-", "-", "-", "-", "-", "-"]
+        ["solver", "3", "1", "1", "0", "-", "-", "-", "-", "-", "-", "-", "-", "-"]
     );
 
     let instance = gen_with(&dir, "halve-igp", "abilene", "2", &["--flows", "50"]);
@@ -808,7 +810,7 @@ fn fallback_search_learn() {
     assert_eq!(summary_fields(&r.stderr)[7], "learn");
     assert_eq!(
         &search_fields(&r.stderr)[1..],
-        ["learn", "5", "1", "3", "0", "1", "1", "3", "2", "0", "0"]
+        ["learn", "5", "1", "3", "0", "1", "1", "3", "2", "0", "0", "1", "4", "0"]
     );
     let r = synth(
         &instance,
@@ -841,7 +843,7 @@ fn fallback_search_learn() {
     assert_eq!(summary_fields(&r.stderr)[7], "none");
     assert_eq!(
         &search_fields(&r.stderr)[1..],
-        ["learn", "7", "1", "5", "0", "2", "1", "3", "1", "6", "0"]
+        ["learn", "7", "1", "5", "0", "2", "1", "3", "1", "6", "0", "3", "14", "0"]
     );
     let r = synth(&instance, &[]);
     assert_eq!(r.code, 5, "{}", r.stderr);

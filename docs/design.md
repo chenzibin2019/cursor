@@ -477,7 +477,8 @@ pub struct AbStats {                                     // all deterministic co
     pub settled_rules: u64, pub candidates: u64,                  // both searches
     pub learn_components: u32, pub dead_ends: u64, pub learnt_rules: u64,
     pub learnt_a_updates: u64, pub learnt_b_updates: u64, pub proof_rules: u64,
-    pub handoffs: u32,                                            // the learn search
+    pub handoffs: u32, pub learn_rounds: u64, pub activated_rules: u64,
+    pub mirrored: u32,                                            // the learn search
 }
 impl AbStats { pub fn graphs(&self) -> u64; }            // 1 + (settled_rules > 0) + candidates
 pub struct AbOrder { pub levels: Levels, pub stats: AbStats }
@@ -520,10 +521,11 @@ found cyclic), plus the decomposed graph when the decomposition settled a rule (
 its updates lie in different components, or peeling placed one of them first or last; without
 such a rule the decomposed graph is the stringent one), plus `candidates`: the candidate orders of
 all updates tried after the decomposition. The first irreducible component starts the first
-candidate (the other components' first orders belong to the same candidate); then each dead end
-of the learn search that is not the proof, and each solver round that returns an order, adds
-one. An input settled by the decomposition explores 2 graphs; one settled by the first greedy
-order 2 or 3.
+candidate (the other components' first orders belong to the same candidate); then each solver
+round that returns an order adds one, and so do, under the learn search, each dead end that is
+neither the proof nor the last one allowed, each round (a full order that breaks a rule not
+active yet) and the first order of the mirrored direction. An input settled by the
+decomposition explores 2 graphs; one settled by the first greedy order 2 or 3.
 
 **Decomposition.** The strongly connected components of the stringent graph (`N -> hub -> P`,
 Tarjan's algorithm with an explicit stack; component ids in completion order, so descending id
@@ -1591,8 +1593,9 @@ fallback ran and found the order: `FallbackStats` has `rule_updates`, `passes` (
 `theory_conflicts`, `restarts`, `learnt_clauses`, `deleted_clauses`, the dependency graphs
 explored before the order or the proof (`graphs`, `decomposed`: 1 when the decomposition settled
 a rule, `candidates`; section 5), `learn` (a `LearnStats` with `learn_components`, `dead_ends`,
-`learnt_rules`, `learnt_a_updates`, `learnt_b_updates`, `proof_rules` and `handoffs`, only under
-the learn search and serialized only then), and `time` (shrinking a conflicting subset included).
+`learnt_rules`, `learnt_a_updates`, `learnt_b_updates`, `proof_rules`, `handoffs`,
+`learn_rounds`, `activated_rules` and `mirrored`, only under the learn search and serialized only
+then), and `time` (shrinking a conflicting subset included).
 It is serialized only when present, so the stats of every other run keep their keys.
 `NoSafeOrder` and `SearchBudget` carry the same counters. Nothing in `Output`, `Analysis` or
 `Error` other than `stats` and the `time` of `FallbackStats` may depend on timing or on the number
@@ -1951,8 +1954,9 @@ and the fallback (section 10) found the order, `levels` are the layers of that o
 These are deterministic counters only. When the fallback did not run the key is absent. With
 `--fallback-search learn` the key ends with one more object, `"learn": {"graphs": 3,
 "decomposed": 1, "candidates": 1, "learn_components": 0, "dead_ends": 0, "learnt_rules": 0,
-"learnt_a_updates": 0, "learnt_b_updates": 0, "proof_rules": 0, "handoffs": 0}`: the dependency
-graphs explored before the order and the learn search's counters (section 5).
+"learnt_a_updates": 0, "learnt_b_updates": 0, "proof_rules": 0, "handoffs": 0, "learn_rounds": 0,
+"activated_rules": 0, "mirrored": 0}`: the dependency graphs explored before the order and the
+learn search's counters (section 5).
 `rule_list` only with `--rules` (the normalized A-B
 rules: one of `one_of` must be applied before the last of `before_last_of`), `stats` only with
 `--stats` (the engine's counters and phase times, `stats.fallback` with all of `FallbackStats`

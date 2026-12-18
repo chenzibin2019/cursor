@@ -38,7 +38,8 @@ Output (one JSON object, compact):
               solver_rules, solver_rounds, conflicts); with --fallback-search learn also
               `learn`: the dependency graphs explored before the order (graphs, decomposed,
               candidates) and the learn search's counters (learn_components, dead_ends,
-              learnt_rules, learnt_a_updates, learnt_b_updates, proof_rules, handoffs)
+              learnt_rules, learnt_a_updates, learnt_b_updates, proof_rules, handoffs,
+              learn_rounds, activated_rules, mirrored)
   rule_list   with --rules: each rule says one of `one_of` must be applied before the last
               of `before_last_of`, with the property instance behind it
   stats       with --stats: engine counters and phase times (`fallback` with all counters of
@@ -149,8 +150,9 @@ pub struct SynthArgs {
     /// seconds. With --fallback-search, a second line: `search`, the search (`solver` or
     /// `learn`), the dependency graphs explored before the order or the proof of none (graphs,
     /// decomposed, candidates), solver rounds, then the learn search's dead ends, learnt rules,
-    /// updates in their one_of and before_last_of sides, proof rules and hand-overs to the
-    /// solver. `-` where unknown or not applicable.
+    /// updates in their one_of and before_last_of sides, proof rules, hand-overs to the solver,
+    /// rounds (full orders that broke a rule not active yet), the rules they activated and the
+    /// components on which the mirrored direction ran. `-` where unknown or not applicable.
     #[arg(long)]
     pub summary: bool,
     /// Write the result to FILE instead of standard output.
@@ -276,7 +278,7 @@ pub fn run(args: &SynthArgs) -> Result<(), Failure> {
                 FallbackSearch::Learn => "learn",
             };
             let fields = match &summary.fallback {
-                None => vec!["-".to_string(); 10],
+                None => vec!["-".to_string(); 13],
                 Some((_, f)) => {
                     let l = f.learn.unwrap_or_default();
                     let learn = |v: u64| {
@@ -297,6 +299,9 @@ pub fn run(args: &SynthArgs) -> Result<(), Failure> {
                         learn(l.learnt_b_updates),
                         learn(l.proof_rules),
                         learn(u64::from(l.handoffs)),
+                        learn(l.learn_rounds),
+                        learn(l.activated_rules),
+                        learn(u64::from(l.mirrored)),
                     ]
                 }
             };
@@ -455,6 +460,9 @@ struct LearnReport {
     learnt_b_updates: u64,
     proof_rules: u64,
     handoffs: u32,
+    learn_rounds: u64,
+    activated_rules: u64,
+    mirrored: u32,
 }
 
 impl From<&FallbackStats> for FallbackReport {
@@ -481,6 +489,9 @@ impl From<&FallbackStats> for FallbackReport {
                 learnt_b_updates: l.learnt_b_updates,
                 proof_rules: l.proof_rules,
                 handoffs: l.handoffs,
+                learn_rounds: l.learn_rounds,
+                activated_rules: l.activated_rules,
+                mirrored: l.mirrored,
             }),
         }
     }

@@ -317,8 +317,10 @@ pub struct FallbackStats {
     /// stringent one), else 0.
     pub decomposed: u32,
     /// Candidate orders of all updates tried after the decomposition: the first one when a
-    /// cyclic component is left, then one per dead end of the learn search that is not the
-    /// proof and one per solver round that returns an order.
+    /// cyclic component is left; under the learn search one per dead end that is neither the
+    /// proof nor the last one allowed, one per full order that breaks a rule not active yet,
+    /// and the first order of the mirrored direction; and one per solver round that returns an
+    /// order.
     pub candidates: u64,
     /// The learn search's counters, when it ran ([`Options::fallback_search`]). Not serialized
     /// when absent.
@@ -345,6 +347,14 @@ pub struct LearnStats {
     pub proof_rules: u64,
     /// Components handed to the solver when the dead-end budget ran out.
     pub handoffs: u32,
+    /// Full orders that broke a rule not active yet, summed over components (each one more
+    /// candidate).
+    pub learn_rounds: u64,
+    /// Rules that those orders broke, which the search then made active.
+    pub activated_rules: u64,
+    /// Components on which the search also ran its mirrored direction (from the last update
+    /// back), after 32 dead ends.
+    pub mirrored: u32,
 }
 
 impl FallbackStats {
@@ -380,6 +390,9 @@ impl FallbackStats {
                 learnt_b_updates: s.learnt_b_updates,
                 proof_rules: s.proof_rules,
                 handoffs: s.handoffs,
+                learn_rounds: s.learn_rounds,
+                activated_rules: s.activated_rules,
+                mirrored: s.mirrored,
             }),
             time,
         }
