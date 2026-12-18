@@ -527,30 +527,26 @@ def figure(rows, band, path):
                 ha="right", va="bottom", color=ink2, fontsize=8)
         ax.text(0.02, 0.98, "\u2196 SMT faster", transform=ax.transAxes,
                 ha="left", va="top", color=ink2, fontsize=8)
-    # Direct labels on the two extremes of the fallback panel: the largest slowdown (left of
-    # its point, above the line) and the largest speedup (right of its point, below the line).
+    # Direct labels on the two extremes of the fallback panel among the inputs that reach a
+    # search (elsewhere both fallbacks run the same code and the ratio is noise): the largest
+    # slowdown, labelled in the empty corner above the line, and the largest speedup, labelled
+    # in the corner below it.
     ax = axes[0]
-    lo, hi = ax.get_xlim()
-    span = math.log10(hi) - math.log10(lo)
-    worst = min(rows, key=lambda r: r["speedup"])
-    best = max(rows, key=lambda r: r["speedup"])
-    for r in (worst, best):
-        x, y = max(r["smt_fallback_ms"], floor), max(r["graph_fallback_ms"], floor)
-        fx, fy = ((math.log10(v) - math.log10(lo)) / span for v in (x, y))
-        if r is worst:  # above the line: label to its left, below it when near the top
-            off, ha, va = ((-10, -8), "right", "top") if fy > 0.75 else ((-10, 6), "right",
-                                                                           "bottom")
-        else:  # below the line: label to its right, to its left when near the right edge
-            off, ha, va = ((-14, 0), "right", "center") if fx > 0.6 else ((14, 0), "left",
-                                                                           "center")
-        ratio = r["speedup"]
-        what = (f"{1 / ratio:,.0f}x slower" if ratio < 1 else f"{ratio:,.1f}x faster")
-        ax.annotate(f"{short_id(r)}\nSMT {fmt_ms(r['smt_fallback_ms'])}, graph-based "
-                    f"{fmt_ms(r['graph_fallback_ms'])}\ngraph-based {what}",
-                    xy=(x, y), xycoords="data", xytext=off, textcoords="offset points",
-                    ha=ha, va=va, fontsize=7.5, color=ink,
-                    arrowprops=dict(arrowstyle="-", color=ink2, lw=0.7, shrinkA=0,
-                                    shrinkB=3))
+    searched = [r for r in rows if r["group"] != "same"]
+    if searched:
+        worst = min(searched, key=lambda r: r["speedup"])
+        best = max(searched, key=lambda r: r["speedup"])
+        for r, at, ha, va, rel in ((worst, (0.05, 0.86), "left", "top", (0.5, 0.0)),
+                                   (best, (0.97, 0.09), "right", "bottom", (0.0, 1.0))):
+            ratio = r["speedup"]
+            what = (f"{1 / ratio:,.1f}x slower" if ratio < 1 else f"{ratio:,.1f}x faster")
+            ax.annotate(f"{short_id(r)}\nSMT {fmt_ms(r['smt_fallback_ms'])}, graph-based "
+                        f"{fmt_ms(r['graph_fallback_ms'])}\ngraph-based {what}",
+                        xy=(max(r["smt_fallback_ms"], floor), max(r["graph_fallback_ms"], floor)),
+                        xycoords="data", xytext=at, textcoords="axes fraction", ha=ha, va=va,
+                        fontsize=7.5, color=ink,
+                        arrowprops=dict(arrowstyle="-", color=ink2, lw=0.7, shrinkA=2,
+                                        shrinkB=3, relpos=rel))
     counts = Counter(r["group"] for r in rows)
     handles = [Line2D([], [], ls="", marker=style[k]["marker"], color=style[k]["color"],
                       markersize=6 if k != "same" else 4.5, label=f"{label} ({counts[k]:,})")
