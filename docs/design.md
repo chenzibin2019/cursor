@@ -458,13 +458,15 @@ When the stringent graph has a cycle, an order may still satisfy every A-B rule.
 NP-complete in general (two rules, "one of `{b, c}` before the last of `{a}`" and "one of `{a}`
 before the last of `{b, c}`", say that `a` lies between `b` and `c`: Betweenness, which is
 NP-complete), so the fallback is an exact search: a decomposition and a greedy order settle what
-they can, and either a lazy SMT solver (a CDCL SAT core with acyclicity of the chosen edges as the
-theory) gets only the rules that neither settles, or the greedy order goes on from its dead ends
-and learns a new A-B rule at each (the learn search, `AbSearch::Learn`, below).
+they can, and then by default the greedy order goes on from its dead ends and learns a new A-B
+rule at each (the learn search, `AbSearch::Learn`, below), or a lazy SMT solver (a CDCL SAT core
+with acyclicity of the chosen edges as the theory, `AbSearch::Solver`) gets only the rules that
+neither settles. The solver also takes over a component on which the learn search reaches
+`max_dead_ends`.
 
 ```rust
 pub struct AbOptions { pub max_conflicts: u64,           // 0: no limit
-                       pub search: AbSearch,             // default Solver
+                       pub search: AbSearch,             // default Learn
                        pub max_dead_ends: u64,           // learn search, per component; 0: no limit
                        pub threads: usize }              // large inputs; 0: available parallelism
 pub enum AbSearch { Solver, Learn }
@@ -605,9 +607,9 @@ inputs with cyclic stringent rules) the solver was given at most 316 rules of on
 3,386 of the 582,538 rules that lie in cyclic components in total. With `lazy` off the solver
 gets every rule of the component at once.
 
-**The learn search.** With `AbSearch::Learn` a component whose greedy order is stuck is searched
-without the solver, by the greedy order itself: it is Kahn's algorithm on the A-B rules. With
-stringent rules an update waits for all of its predecessors and Kahn's loop fails on a cycle;
+**The learn search.** With `AbSearch::Learn`, the default, a component whose greedy order is stuck
+is searched without the solver, by the greedy order itself: it is Kahn's algorithm on the A-B rules.
+With stringent rules an update waits for all of its predecessors and Kahn's loop fails on a cycle;
 with A-B rules an update `u` is *blocked* only while some unsatisfied rule has `u` as its last
 unapplied `P` update and none of its `N` applied, and then `u` waits for any one of that rule's
 `N` updates. The search runs the loop on a growing set of *active* rules, as the solver search
@@ -754,7 +756,11 @@ median of three rounds each, 324 ms against 667 ms (README, "The two searches ti
 side"). Its first version, which went back to the empty state after every dead end and ran Kahn's
 loop again over every rule of the component (26 to 39 ms a pass with 41,660 to 71,951 rules),
 handed two inputs over (after 27 s and 40 s, against 0.11 s and 0.20 s with the solver search) and
-took more than 1 s on six inputs. The solver search is the default.
+took more than 1 s on six inputs. The current version is the default (`AbOptions`, the pipeline's
+`Options` and `cursor synth`); `AbSearch::Solver` keeps the solver search. On the Clos refresh
+(section 11), outside the corpus, it reaches `max_dead_ends` on every fabric of 32 pods or more
+and hands the component to the solver, and it is slower than the solver search on most fabric
+sizes (README, "A data-center change").
 
 Over the whole corpus (`eval/eval.py corpus-learn`: the 28,802 inputs whose analysis gave rules,
 again under the learn search, in its first version, which went back to the empty state after every
@@ -860,7 +866,7 @@ Tests use fixed hand-written cases and rule sets of generated networks only:
 
 `cursor synth --summary --stats --smt2 FILE` (section 12) prints the funnel counters and the
 conflicting rules with the property instances they come from, and writes the rules as SMT-LIB;
-`--fallback-search learn` selects the learn search.
+`--fallback-search solver` selects the solver search (the learn search is the default).
 
 ## 6. `cursor-core::sym`
 
@@ -1600,7 +1606,7 @@ pub struct Options { pub threads: usize /* 0 = all cores */, pub ecmp: bool,
                      pub egress_waypoints: bool /* default false; section 9, "Egress reading" */,
                      pub fallback: bool /* default true; only synthesize reads it */,
                      pub max_conflicts: u64 /* default 1,000,000; 0 = no limit */,
-                     pub fallback_search: AbSearch /* default Solver; section 5 */,
+                     pub fallback_search: AbSearch /* default Learn; section 5 */,
                      pub max_dead_ends: u64 /* default 1,000; learn search; 0 = no limit */,
                      pub igp_order: igp::VarOrder /* default Boundary; IGP runs with targets, section 7 */,
                      pub igp_refine: bool /* default true; runs of IGP tasks, section 7 */,
@@ -2041,12 +2047,12 @@ and the fallback (section 10) found the order, `levels` are the layers of that o
              "solver_rules": 0, "solver_rounds": 0, "conflicts": 0}
 ```
 
-These are deterministic counters only. When the fallback did not run the key is absent. With
-`--fallback-search learn` the key ends with one more object, `"learn": {"graphs": 3,
+These are deterministic counters only. When the fallback did not run the key is absent. Under the
+learn search, the default, the key ends with one more object, `"learn": {"graphs": 3,
 "decomposed": 1, "candidates": 1, "learn_components": 0, "dead_ends": 0, "learnt_rules": 0,
 "learnt_a_updates": 0, "learnt_b_updates": 0, "proof_rules": 0, "handoffs": 0, "learn_rounds": 0,
 "activated_rules": 0, "mirrored": 0}`: the dependency graphs explored before the order and the
-learn search's counters (section 5).
+learn search's counters (section 5); under `--fallback-search solver` it ends as shown.
 `rule_list` only with `--rules` (the normalized A-B
 rules: one of `one_of` must be applied before the last of `before_last_of`), `stats` only with
 `--stats` (the engine's counters and phase times, `stats.fallback` with all of `FallbackStats`
@@ -2066,17 +2072,18 @@ proof rules, hand-overs, rounds, activated rules and mirrored components (`-` wh
 did not run; the last nine are `-` under the solver search). The rules are filled whenever they were derived, also when ordering then
 fails. `scripts/sweep.sh` and `scripts/scale.sh` read the first seven fields into their tables.
 
-`--no-fallback` stops after the level-based synthesis (`Options::fallback` off).
-`--max-conflicts` is the conflict budget of the fallback (`Options::max_conflicts`, default
-1,000,000; 0 means no limit). `--fallback-search` selects how the fallback goes on when the
-greedy order of a cyclic component is stuck (`Options::fallback_search`): `solver`, the default,
-or `learn` (section 5, "The learn search"); `--max-dead-ends` is the learn search's budget per
-component before the solver takes over (`Options::max_dead_ends`, default 1,000; 0 means no
-limit). Either way the stringent rules are tried first, and output without the flag is
-unchanged. `--smt2 FILE` writes the normalized rules as an SMT-LIB 2 script
-(`write_smt2`, section 5, update names in the comments) through the hook of `synthesize_with`:
-whenever the rules were derived, whatever the ordering then gives, and not when an end
-configuration is unsafe. An I/O error on it is a failure with exit code 1.
+`--no-fallback` stops after the level-based synthesis (`Options::fallback` off). `--fallback-search`
+selects how the fallback goes on when the greedy order of a cyclic component is stuck
+(`Options::fallback_search`): `learn`, the default (section 5, "The learn search"), or `solver`, the
+CDCL solver (the paper's SMT fallback); `--max-dead-ends` is the learn search's budget per component
+before the solver takes over (`Options::max_dead_ends`, default 1,000; 0 means no limit).
+`--max-conflicts` is the solver's conflict budget (`Options::max_conflicts`, default 1,000,000; 0
+means no limit), under `solver` or on a component that the learn search hands over. Either way the
+stringent rules are tried first, and the output differs between the two searches only on inputs that
+reach a search, and in the `learn` object. `--smt2 FILE` writes the normalized rules as an SMT-LIB 2
+script (`write_smt2`, section 5, update names in the comments) through the hook of
+`synthesize_with`: whenever the rules were derived, whatever the ordering then gives, and not when
+an end configuration is unsafe. An I/O error on it is a failure with exit code 1.
 
 `--igp-order` selects the variable order of the IGP runs (`Options::igp_order`, section 7,
 "Variable order"): `boundary` (the default) or `first-use`. `boundary` applies to the runs with
