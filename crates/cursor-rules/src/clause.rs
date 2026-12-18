@@ -196,6 +196,12 @@ impl ClauseDb {
         self.lits.len()
     }
 
+    /// Where each clause starts among all the literals, and then the number of literals.
+    #[inline]
+    pub(crate) fn starts(&self) -> &[u32] {
+        &self.starts
+    }
+
     /// The literals of clause `i`.
     #[inline]
     pub fn clause(&self, i: usize) -> &[Lit] {

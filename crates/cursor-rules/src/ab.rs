@@ -19,7 +19,7 @@ use std::collections::{BinaryHeap, HashMap};
 use std::fmt;
 
 use crate::acyclic::Acyclic;
-use crate::clause::{ClauseDb, UpdateId};
+use crate::clause::{ClauseDb, Lit, UpdateId};
 use crate::sat::{self, Outcome, Solver};
 use crate::synth::{check_sequence, contradictory, CheckError, Levels};
 
@@ -288,6 +288,7 @@ impl Default for AbTuning {
 /// The rules in one flat array: clause `c` has the distinct updates of `N` in
 /// `upd[start[c]..mid[c]]` and those of `P` in `upd[mid[c]..start[c + 1]]`. A contradictory
 /// clause has an empty range.
+#[cfg_attr(test, derive(Debug, PartialEq))]
 struct Rules {
     start: Vec<u32>,
     mid: Vec<u32>,
@@ -303,13 +304,164 @@ struct Rules {
 /// Most updates for [`Rules::masks`].
 const MASK_UPDATES: usize = 128;
 
+/// Literals per thread of [`Rules::build`] on large inputs: below twice as many, one thread.
+const PAR_LITS: usize = 1 << 17;
+
+/// The threads to share a pass over `lits` literals: one below `2 * PAR_LITS`, otherwise one
+/// per `PAR_LITS` literals, at most the available parallelism and 8.
+fn par_threads(lits: usize) -> usize {
+    if lits < 2 * PAR_LITS {
+        return 1;
+    }
+    std::thread::available_parallelism()
+        .map_or(1, |p| p.get())
+        .min(lits / PAR_LITS)
+        .min(8)
+}
+
+/// A usual clause (updates strictly increasing and below `n`, so no update twice, and both
+/// sides not empty): its number of negative literals and, with `MASKS`, its `N` (words 0 and
+/// 1) and `P` (words 2 and 3) as sets of updates. `None` for any other clause.
+#[inline(always)]
+fn usual<const MASKS: bool>(lits: &[Lit], n: usize) -> Option<(usize, [u64; 4])> {
+    let (mut ok, mut prev, mut nn) = (true, -1i64, 0usize);
+    let mut mk = [0u64; 4];
+    for l in lits {
+        let r = l.raw();
+        let u = r >> 1;
+        ok &= i64::from(u) > prev;
+        prev = i64::from(u);
+        nn += (r & 1) as usize;
+        if MASKS {
+            mk[((!r & 1) << 1 | (u >> 6) & 1) as usize] |= 1u64 << (u & 63);
+        }
+    }
+    (ok && prev < n as i64 && nn > 0 && nn < lits.len()).then_some((nn, mk))
+}
+
+/// The sides of a usual clause with `nn` negative literals into `out`: its negative then its
+/// positive literals' updates, in order; counted per literal (its raw value) in `count`.
+#[inline(always)]
+fn split_usual(lits: &[Lit], nn: usize, out: &mut [u32], count: &mut [u32]) {
+    let (mut i_n, mut i_p) = (0, nn);
+    for l in lits {
+        let r = l.raw();
+        count[r as usize] += 1;
+        let neg = (r & 1) as usize;
+        out[if neg == 1 { i_n } else { i_p }] = r >> 1;
+        i_n += neg;
+        i_p += 1 - neg;
+    }
+}
+
+/// One thread's share of [`Rules::build_par`]: clauses `cs`, whose literals start at `l0`, into
+/// their parts of `upd`, `mid` and `masks`. The counts per literal, or `None` at the first
+/// clause that is not usual.
+fn build_chunk<const MASKS: bool>(
+    db: &ClauseDb,
+    n: usize,
+    cs: std::ops::Range<usize>,
+    l0: usize,
+    upd: &mut [u32],
+    mid: &mut [u32],
+    masks: &mut [[u64; 4]],
+) -> Option<Vec<u32>> {
+    let starts = db.starts();
+    let mut count = vec![0u32; 2 * n];
+    for (i, c) in cs.enumerate() {
+        let lits = db.clause(c);
+        let (nn, mk) = usual::<MASKS>(lits, n)?;
+        let begin = starts[c] as usize - l0;
+        split_usual(lits, nn, &mut upd[begin..begin + lits.len()], &mut count);
+        mid[i] = starts[c] + nn as u32;
+        if MASKS {
+            masks[i] = mk;
+        }
+    }
+    Some(count)
+}
+
 impl Rules {
     fn build(db: &ClauseDb, n: usize) -> Result<Rules, AbError> {
+        let threads = par_threads(db.num_lits());
+        if threads > 1 {
+            let par = if n <= MASK_UPDATES {
+                Self::build_par::<true>(db, n, threads)
+            } else {
+                Self::build_par::<false>(db, n, threads)
+            };
+            if let Some(rules) = par {
+                return Ok(rules);
+            }
+        }
         if n <= MASK_UPDATES {
             Self::build_with::<true>(db, n)
         } else {
             Self::build_with::<false>(db, n)
         }
+    }
+
+    /// [`Rules::build_with`] on `threads` threads, each with a run of clauses of about the same
+    /// number of literals, when every clause is usual: then each clause keeps all its literals,
+    /// so its place in `upd` is its place in `db`, and the result is the same. `None` (and
+    /// nothing kept) when some clause is not usual.
+    fn build_par<const MASKS: bool>(db: &ClauseDb, n: usize, threads: usize) -> Option<Rules> {
+        let m = db.len();
+        let starts = db.starts();
+        let total = db.num_lits();
+        // The first clause of each thread: the first that starts at or after its share.
+        let first: Vec<usize> = (0..=threads)
+            .map(|t| match t {
+                0 => 0,
+                t if t == threads => m,
+                t => starts.partition_point(|&s| (s as usize) < total * t / threads),
+            })
+            .collect();
+        let mut upd = vec![0u32; total];
+        let mut mid = vec![0u32; m];
+        let mut masks = vec![[0u64; 4]; if MASKS { m } else { 0 }];
+        let counts: Vec<Option<Vec<u32>>> = std::thread::scope(|s| {
+            let (mut rest_u, mut rest_m, mut rest_k) = (&mut upd[..], &mut mid[..], &mut masks[..]);
+            let mut handles = Vec::with_capacity(threads - 1);
+            let mut own = None;
+            for t in 0..threads {
+                let (c0, c1) = (first[t], first[t + 1]);
+                let l0 = starts[c0] as usize;
+                let (u, r) = std::mem::take(&mut rest_u).split_at_mut(starts[c1] as usize - l0);
+                rest_u = r;
+                let (md, r) = std::mem::take(&mut rest_m).split_at_mut(c1 - c0);
+                rest_m = r;
+                let (mk, r) =
+                    std::mem::take(&mut rest_k).split_at_mut(if MASKS { c1 - c0 } else { 0 });
+                rest_k = r;
+                let mut work = move || build_chunk::<MASKS>(db, n, c0..c1, l0, u, md, mk);
+                if t + 1 < threads {
+                    handles.push(s.spawn(work));
+                } else {
+                    own = Some(work());
+                }
+            }
+            let mut counts: Vec<Option<Vec<u32>>> = handles
+                .into_iter()
+                .map(|h| h.join().unwrap_or_else(|e| std::panic::resume_unwind(e)))
+                .collect();
+            counts.extend(own);
+            counts
+        });
+        let mut count = vec![0u32; 2 * n];
+        for c in counts {
+            for (a, b) in count.iter_mut().zip(c?) {
+                *a += b;
+            }
+        }
+        Some(Rules {
+            start: starts.to_vec(),
+            mid,
+            upd,
+            masks,
+            ncount: count.iter().skip(1).step_by(2).copied().collect(),
+            pcount: count.iter().step_by(2).copied().collect(),
+        })
     }
 
     /// [`Rules::build`], with the masks when `MASKS`.
@@ -332,34 +484,11 @@ impl Rules {
         for c in 0..m {
             let lits = db.clause(c);
             let begin = upd.len();
-            // The usual clause: updates strictly increasing and in range, so no update twice,
-            // and both sides not empty. Its sides are its negative and its positive literals,
-            // in order. Its masks are kept only then.
-            let (mut ok, mut prev, mut nn) = (true, -1i64, 0usize);
-            let mut mk = [0u64; 4];
-            for l in lits {
-                let r = l.raw();
-                let u = r >> 1;
-                ok &= i64::from(u) > prev;
-                prev = i64::from(u);
-                nn += (r & 1) as usize;
-                if MASKS {
-                    // `N` in words 0 and 1, `P` in words 2 and 3.
-                    mk[((!r & 1) << 1 | (u >> 6) & 1) as usize] |= 1u64 << (u & 63);
-                }
-            }
-            if ok && prev < n as i64 && nn > 0 && nn < lits.len() {
+            // The usual clause: its sides are its negative and its positive literals, in
+            // order.
+            if let Some((nn, mk)) = usual::<MASKS>(lits, n) {
                 upd.resize(begin + lits.len(), 0);
-                let out = &mut upd[begin..];
-                let (mut i_n, mut i_p) = (0, nn);
-                for l in lits {
-                    let r = l.raw();
-                    count[r as usize] += 1;
-                    let neg = (r & 1) as usize;
-                    out[if neg == 1 { i_n } else { i_p }] = r >> 1;
-                    i_n += neg;
-                    i_p += 1 - neg;
-                }
+                split_usual(lits, nn, &mut upd[begin..], &mut count);
                 if MASKS {
                     masks.push(mk);
                 }
@@ -4523,6 +4652,47 @@ mod tests {
             assert_eq!(s.masks, a.masks, "round {round}");
             assert_eq!(s.ncount, a.ncount, "round {round}");
             assert_eq!(s.pcount, a.pcount, "round {round}");
+        }
+    }
+
+    /// The threaded build gives the rules of the one-thread build when every clause is usual,
+    /// and gives up when one is not.
+    #[test]
+    fn rules_build_threads_agree() {
+        let mut rng = Rng(0x7f4a_7c15_9e37_79b9);
+        for round in 0..300 {
+            let n = 2 + rng.below(if round % 4 == 0 { 300 } else { 127 }) as usize;
+            let m = 1 + rng.below(300) as usize;
+            let side = 1 + rng.below(6);
+            let db = random_db(&mut rng, n, m, side, round % 2 == 0);
+            let threads = 2 + rng.below(5) as usize;
+            let (one, par) = if n <= MASK_UPDATES {
+                (
+                    Rules::build_with::<true>(&db, n),
+                    Rules::build_par::<true>(&db, n, threads),
+                )
+            } else {
+                (
+                    Rules::build_with::<false>(&db, n),
+                    Rules::build_par::<false>(&db, n, threads),
+                )
+            };
+            assert_eq!(par, Some(one.expect("valid clauses")), "round {round}");
+            // A repeated literal in one clause: not usual.
+            let mut twin = ClauseDb::new();
+            let bad = rng.below(m as u64) as usize;
+            for c in 0..m {
+                let mut t = db.clause(c).to_vec();
+                if c == bad {
+                    t.push(t[0]);
+                }
+                twin.push(&t, c as u32);
+            }
+            assert_eq!(
+                Rules::build_par::<false>(&twin, n, threads),
+                None,
+                "round {round}"
+            );
         }
     }
 
