@@ -17,7 +17,8 @@ both searches of the fallback:
 
 Timing: --reps rounds per input (3); each round runs both searches, and the search that goes
 first alternates from round to round. An input whose first round has a run over --slow seconds
-(10) gets that round only, as in E3 (`eval.py fallback`). The times are cursor synth's own
+(10) gets that round only, as in E3 (`eval.py fallback`), unless it reaches a search (the SMT
+fallback's outcome is solver or none): those get every round. The times are cursor synth's own
 measurements (`--summary`): the fallback's time, measured around the search on the A-B rules
 (the decomposition, the greedy order, the exact search and, without an order, the shrinking of the
 conflicting rules to a minimal set) and the synthesis time (analysis, rules, order and check). The
@@ -62,6 +63,8 @@ SETTLED_NAMES = {
 }
 RUN_KEYS = ("outcome", "fb_s", "engine_s", "wall_s", "rss_kb")
 SLOW_RUN = 10.0
+# Outcomes of the SMT fallback after a search: the inputs that the two searches can differ on.
+SEARCHED = ("solver", "none", "conflict-budget")
 
 
 def picked_inputs(filt=None):
@@ -87,7 +90,8 @@ def run(args):
     picked = picked_inputs(args.filter)
     todo = [r for r in picked if r["id"] not in sink.done]
     ev.log(f"{EXP}: {len(picked)} corpus inputs with cyclic stringent rules, {len(todo)} to run, "
-           f"{args.reps} rounds each (one when a run takes over {args.slow:g} s)")
+           f"{args.reps} rounds each (one when a run takes over {args.slow:g} s and no search "
+           "runs)")
     tally, problems = Counter(), []
     for k, c in enumerate(todo, 1):
         inp = {key: c[key] for key in ev.INPUT_KEYS}
@@ -119,7 +123,9 @@ def run(args):
                     seqs = {s: sequence(out[s]) for s in SEARCHES}
                     if all(seqs[s] is not None for s in SEARCHES):
                         rec["same_order"] = seqs["solver"] == seqs["learn"]
-                    if max(r["wall_s"] for s in SEARCHES for r in runs[s]) > args.slow:
+                    searched = first["solver"]["outcome"] in SEARCHED
+                    if (not searched
+                            and max(r["wall_s"] for s in SEARCHES for r in runs[s]) > args.slow):
                         break
         for s in SEARCHES:
             rec[s] = dict(first[s], runs=runs[s])
@@ -158,7 +164,8 @@ def main():
     ap.add_argument("--filter", help="only inputs whose id matches this regular expression")
     ap.add_argument("--reps", type=int, default=3, help="rounds per input (3)")
     ap.add_argument("--slow", type=float, default=SLOW_RUN,
-                    help="an input with a run over this many seconds gets one round (10)")
+                    help="an input that reaches no search, with a run over this many seconds, "
+                    "gets one round (10)")
     ap.add_argument("--no-build", action="store_true", help="use the binaries as they are")
     args = ap.parse_args()
     if args.command == "run":
