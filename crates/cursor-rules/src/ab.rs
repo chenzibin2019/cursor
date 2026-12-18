@@ -310,6 +310,13 @@ const PAR_LITS: usize = 1 << 17;
 /// The threads to share a pass over `lits` literals: one below `2 * PAR_LITS`, otherwise one
 /// per `PAR_LITS` literals, at most the available parallelism and 8.
 fn par_threads(lits: usize) -> usize {
+    #[cfg(test)]
+    {
+        let t = TEST_THREADS.with(|t| t.get());
+        if t > 0 {
+            return t;
+        }
+    }
     if lits < 2 * PAR_LITS {
         return 1;
     }
@@ -317,6 +324,67 @@ fn par_threads(lits: usize) -> usize {
         .map_or(1, |p| p.get())
         .min(lits / PAR_LITS)
         .min(8)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Tests: when not 0, the number of threads of every pass that can use several, whatever
+    /// its size.
+    static TEST_THREADS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// `f` on `threads` consecutive parts of `0..len` of about the same size, each on its own thread
+/// (the last on this one); the results in the order of the parts.
+fn par_parts<T: Send>(
+    len: usize,
+    threads: usize,
+    f: impl Fn(std::ops::Range<usize>) -> T + Sync,
+) -> Vec<T> {
+    let part = |t: usize| len * t / threads;
+    let f = &f;
+    std::thread::scope(|s| {
+        let handles: Vec<_> = (0..threads - 1)
+            .map(|t| s.spawn(move || f(part(t)..part(t + 1))))
+            .collect();
+        let own = f(part(threads - 1)..len);
+        let mut out: Vec<T> = handles
+            .into_iter()
+            .map(|h| h.join().unwrap_or_else(|e| std::panic::resume_unwind(e)))
+            .collect();
+        out.push(own);
+        out
+    })
+}
+
+/// `f` on `threads` consecutive parts of `0..len` of about the same size, each with its part of
+/// `out` (item `i` starts at `at(i)` there, `at(0) == 0` and `at(len) == out.len()`), each on its
+/// own thread (the last on this one).
+fn par_fill<T: Send>(
+    len: usize,
+    threads: usize,
+    out: &mut [T],
+    at: impl Fn(usize) -> usize,
+    f: impl Fn(std::ops::Range<usize>, &mut [T]) + Sync,
+) {
+    let part = |t: usize| len * t / threads;
+    let f = &f;
+    std::thread::scope(|s| {
+        let mut rest = out;
+        let mut handles = Vec::with_capacity(threads - 1);
+        for t in 0..threads {
+            let r = part(t)..part(t + 1);
+            let (chunk, tail) = std::mem::take(&mut rest).split_at_mut(at(r.end) - at(r.start));
+            rest = tail;
+            if t + 1 < threads {
+                handles.push(s.spawn(move || f(r, chunk)));
+            } else {
+                f(r, chunk);
+            }
+        }
+        for h in handles {
+            h.join().unwrap_or_else(|e| std::panic::resume_unwind(e));
+        }
+    });
 }
 
 /// A usual clause (updates strictly increasing and below `n`, so no update twice, and both
@@ -1882,23 +1950,64 @@ impl<'a> Engine<'a> {
             nstart[i + 1] = nstart[i] + self.ndeg[u as usize];
             pstart[i + 1] = pstart[i] + self.pdeg[u as usize];
         }
+        let total = (nstart[k] + pstart[k]) as usize;
         let mut cstart = Vec::with_capacity(mc + 1);
         let mut nsplit = Vec::with_capacity(mc);
-        let mut local: Vec<u32> = Vec::with_capacity((nstart[k] + pstart[k]) as usize);
         let mut nocc = vec![0u32; nstart[k] as usize];
         let mut nf = nstart[..k].to_vec();
-        for (j, &c) in clauses.iter().enumerate() {
-            cstart.push(local.len() as u32);
-            for &u in rules.neg(c) {
-                let lu = self.loc[u as usize];
-                local.push(lu);
-                nocc[nf[lu as usize] as usize] = j as u32;
-                nf[lu as usize] += 1;
+        let threads = par_threads(total);
+        let local = if threads > 1 {
+            // The places of the sides and the clauses of each update in `N` first, then the
+            // sides themselves on several threads.
+            let mut at = 0u32;
+            for (j, &c) in clauses.iter().enumerate() {
+                cstart.push(at);
+                let ns = rules.neg(c);
+                for &u in ns {
+                    let lu = self.loc[u as usize] as usize;
+                    nocc[nf[lu] as usize] = j as u32;
+                    nf[lu] += 1;
+                }
+                nsplit.push(at + ns.len() as u32);
+                at += rules.all(c).len() as u32;
             }
-            nsplit.push(local.len() as u32);
-            local.extend(rules.pos(c).iter().map(|&w| self.loc[w as usize]));
-        }
-        cstart.push(local.len() as u32);
+            cstart.push(at);
+            let mut local = vec![0u32; total];
+            let loc = &self.loc;
+            par_fill(
+                mc,
+                threads,
+                &mut local,
+                |j| cstart[j] as usize,
+                |js, mut rest| {
+                    for &c in &clauses[js] {
+                        let all = rules.all(c);
+                        let (out, tail) = rest.split_at_mut(all.len());
+                        rest = tail;
+                        for (o, &u) in out.iter_mut().zip(all) {
+                            *o = loc[u as usize];
+                        }
+                    }
+                },
+            );
+            local
+        } else {
+            let mut local: Vec<u32> = Vec::with_capacity(total);
+            for (j, &c) in clauses.iter().enumerate() {
+                cstart.push(local.len() as u32);
+                for &u in rules.neg(c) {
+                    let lu = self.loc[u as usize];
+                    local.push(lu);
+                    nocc[nf[lu as usize] as usize] = j as u32;
+                    nf[lu as usize] += 1;
+                }
+                nsplit.push(local.len() as u32);
+                local.extend(rules.pos(c).iter().map(|&w| self.loc[w as usize]));
+            }
+            cstart.push(local.len() as u32);
+            local
+        };
+        debug_assert_eq!(local.len(), total);
         debug_assert!((0..k).all(|i| nf[i] == nstart[i + 1]));
         // The lists of the clauses with each update in `P` are built only for the mirrored
         // direction of the learn search.
@@ -4089,8 +4198,43 @@ fn longest_chains_masks(rules: &Rules, order: &[u32], pos: &[u32]) -> Vec<u32> {
         b[(u >> 6) as usize] |= 1 << (u & 63);
         before[i + 1] = b;
     }
+    let m = rules.masks.len();
+    let threads = par_threads(rules.upd.len());
+    let after = if threads > 1 {
+        // The union of the parts' relations, whatever the parts.
+        par_parts(m, threads, |cs| kept_edges(rules, order, pos, &before, cs))
+            .into_iter()
+            .reduce(|mut a, b| {
+                for (x, y) in a.iter_mut().zip(b) {
+                    x[0] |= y[0];
+                    x[1] |= y[1];
+                }
+                a
+            })
+            .expect("a part")
+    } else {
+        kept_edges(rules, order, pos, &before, 0..m)
+    };
+    let mut val = vec![0u32; n];
+    for &u in order.iter().rev() {
+        let best = bits2(after[u as usize]).map(|w| val[w]).max().unwrap_or(0);
+        val[u as usize] = best + 1;
+    }
+    val
+}
+
+/// The kept edges of rules `cs` (see [`longest_chains_masks`]) as a relation: per update, the
+/// updates that some of these rules keeps after it. `before[p]` holds the updates before
+/// position `p`.
+fn kept_edges(
+    rules: &Rules,
+    order: &[u32],
+    pos: &[u32],
+    before: &[[u64; 2]],
+    cs: std::ops::Range<usize>,
+) -> [[u64; 2]; MASK_UPDATES] {
     let mut after = [[0u64; 2]; MASK_UPDATES];
-    for (c, mk) in rules.masks.iter().enumerate() {
+    for (c, mk) in cs.clone().zip(&rules.masks[cs]) {
         let (ns, ps) = (rules.neg(c as u32), rules.pos(c as u32));
         if ns.is_empty() {
             // Ignored (both polarities of an update): no edges.
@@ -4123,12 +4267,7 @@ fn longest_chains_masks(rules: &Rules, order: &[u32], pos: &[u32]) -> Vec<u32> {
             after[x][1] |= kept_p[1];
         }
     }
-    let mut val = vec![0u32; n];
-    for &u in order.iter().rev() {
-        let best = bits2(after[u as usize]).map(|w| val[w]).max().unwrap_or(0);
-        val[u as usize] = best + 1;
-    }
-    val
+    after
 }
 
 /// [`longest_chains_masks`] without the masks: the rules by the position at which their hub's
@@ -4694,6 +4833,49 @@ mod tests {
                 "round {round}"
             );
         }
+    }
+
+    /// The passes that use several threads on large inputs give the results of one thread on
+    /// any input when made to use them.
+    #[test]
+    fn threads_change_no_result() {
+        let mut rng = Rng(0x2545_f491_4f6c_dd1d);
+        let (mut orders, mut proofs) = (0, 0);
+        for round in 0..240 {
+            // Past `MASK_UPDATES` updates, few rules: random rules that make long searches
+            // are as rare as they are slow.
+            let (n, m) = if round % 8 == 0 {
+                let n = MASK_UPDATES + 1 + rng.below(30) as usize;
+                (n, 1 + rng.below(n as u64) as usize)
+            } else {
+                let n = 3 + rng.below(40) as usize;
+                (n, 1 + rng.below(6 * n as u64) as usize)
+            };
+            let side = 1 + rng.below(4);
+            let db = random_db(&mut rng, n, m, side, round % 3 == 0);
+            for search in [AbSearch::Solver, AbSearch::Learn] {
+                // A conflict budget: a few small random rule sets take the solver minutes.
+                let opts = AbOptions {
+                    search,
+                    max_conflicts: 20_000,
+                    ..AbOptions::default()
+                };
+                let one = synthesize_ab(&db, n, &opts);
+                TEST_THREADS.with(|t| t.set(2 + round % 3));
+                let par = synthesize_ab(&db, n, &opts);
+                TEST_THREADS.with(|t| t.set(0));
+                assert_eq!(one, par, "round {round}: {search:?}");
+                match one {
+                    Ok(_) => orders += 1,
+                    Err(AbError::Unsatisfiable { .. }) => proofs += 1,
+                    Err(_) => {}
+                }
+            }
+        }
+        assert!(
+            orders > 50 && proofs > 50,
+            "{orders} orders, {proofs} proofs"
+        );
     }
 
     /// Both ways of [`n_rows`] (bit by bit, and by block transposes) give each update's hubs.
