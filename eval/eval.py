@@ -9,10 +9,39 @@ Abilene, power-law and Topology Zoo topologies); no rule set is built by hand.
   corpus     E2. Every input of the corpus once, with the fallback on and the default budgets:
              did the stringent rules give the order, which step of the fallback did
              (decomposition, greedy order, solver), or why is there none.
+  corpus-learn  Every corpus input that the analysis decided (its stringent rules acyclic or
+             cyclic), again, with the learn search of the fallback (--fallback-search learn) and
+             the same time limit: the synthesis time and the dependency graphs explored before
+             the order or the proof that there is none (1 when the stringent rules give the
+             order). An input that hit a budget or the time limit in the corpus run never
+             reaches the fallback and is not run again (unless --undecided). An input that the
+             corpus run decided and that goes over the time limit here (a slower machine) runs
+             once more with the safety cap, so that every input the corpus run decided is
+             covered; its record keeps the first attempt.
+  corpus-unlimited  Every corpus input that the corpus run did not decide (a budget or the time
+             limit hit before there were rules), again with the learn search and without those
+             limits: no cube or conflict limit, and the node budget at 2^27 (four times the
+             default; it also decides when an IGP task collects garbage, so it cannot go away).
+             Only the machine's memory bounds a run: a watchdog stops a run whose resident
+             memory passes --rss-cap-gib. Two passes, so that no input holds up the others: the
+             first gives every input --first-cap seconds (600), cheapest first (the inputs over
+             the cube budget, then over the node budget, then over the time limit); a run that
+             ends over the node budget or the memory then runs once more on one thread with a
+             budget of 2^28, so that its largest task has the memory to itself; the second pass
+             runs every input still running at the cap again without a time limit, those
+             stopped in the analysis first and those stopped after it (building the rules, or
+             in the exact search of the fallback, which can take exponential time) last. A
+             record that replaces another lists the earlier attempts.
   fallback   E3. Every corpus input whose stringent rules are cyclic, again: timed runs, the
              rule list (which property instances the cycles come from), Z3 on the paper's
              formula (--z3) and a concrete walk of the order (test code that the tool does not
              link) when it has at most --walk-max updates.
+  learn      Every corpus input whose stringent rules are cyclic, under both searches of the
+             fallback (--fallback-search learn and solver): the dependency graphs each explored
+             before the order or the proof that there is none, dead ends, learnt rules, proofs
+             and times. The verdicts must agree with each other and with the corpus run; an
+             input settled before any dead end must get the same output; an order of the learn
+             search that differs from the solver search's is walked (all with --walk-all).
   scale      E1a. The seven BGP scenarios on ba:<n>:3 for growing n, timed runs with phases.
   igp-scale  E1b. double-igp with one waypoint flow on ba:<n>:2 for growing n.
   smt        E1d. Z3 on the rules of the scale inputs of seed 0: the paper's plain SMT route.
@@ -21,9 +50,17 @@ Abilene, power-law and Topology Zoo topologies); no rule set is built by hand.
 Times: the engine time is `cursor synth`'s own measurement of the synthesis (the `--summary`
 line); the whole run is the wall time of the process, measured here; peak memory is the
 process's maximum resident set size. Run experiments one at a time on an otherwise idle machine.
+
+The fallback's search: the runs recorded in eval/results that name no search ran the solver
+search (--fallback-search solver), the default when they ran; the learn search is the default
+since. The experiments that name no search (corpus, fallback, scale, igp-scale, smt, smoke) keep
+the solver search (RECORDED_SEARCH), in their runs and in the walks that synthesize their own
+order, so that they reproduce those results; corpus-learn, corpus-unlimited and learn name
+theirs.
 """
 
 import argparse
+import gzip
 import json
 import os
 import platform
@@ -70,13 +107,26 @@ FLOWS = [1, 2, 3, 5, 10, 20]
 
 # What a run can end with. The first group has a rule set; the order outcomes are those with an
 # order. "conflict-budget" is the fallback's own budget; the others under "not analysed" stop
-# before there is a rule set.
-ORDER = ["stringent", "decomposition", "greedy", "solver"]
-CYCLIC = ["decomposition", "greedy", "solver", "none", "conflict-budget"]
-NOT_ANALYSED = ["cube-budget", "node-budget", "time-cap", "error"]
+# before there is a rule set ("memory-cap": the watchdog of corpus-unlimited stopped the run;
+# "signal": the run died of a signal it was not sent here, as when the kernel runs out of memory).
+ORDER = ["stringent", "decomposition", "greedy", "learn", "solver"]
+CYCLIC = ["decomposition", "greedy", "learn", "solver", "none", "conflict-budget"]
+NOT_ANALYSED = ["cube-budget", "node-budget", "time-cap", "memory-cap", "signal", "error"]
 
 SAFETY_CAP = 600.0  # seconds; the budgets end every run measured so far long before this
+# The search of the fallback in the experiments that name none (module docstring).
+RECORDED_SEARCH = ["--fallback-search", "solver"]
 CORPUS_CAP = 60.0  # seconds per corpus input, the limit of scripts/fallback.sh
+# corpus-unlimited: cubes and conflicts without limit (memory runs out long before 10^12 cubes),
+# the node budget four times the default on the default threads, and on one thread eight times.
+# A BDD node takes about 32 bytes: 2^27 nodes are about 4 GiB, 2^28 about 8 GiB.
+UNLIMITED_CUBES = 10**12
+UNLIMITED_NODES = 2**27
+UNLIMITED_NODES_ONE_THREAD = 2**28
+UNLIMITED_FIRST_CAP = SAFETY_CAP  # seconds per input in the first pass of corpus-unlimited
+RSS_CAP_GIB = 13.0  # of the 16 GB of the machine the rerun ran on
+# What an attempt that a later record replaces keeps of itself (corpus-unlimited).
+ATTEMPT_KEYS = ("outcome", "wall_s", "rss_kb", "threads", "cap_s", "tasks_at_stop")
 SLOW_RUN = 10.0  # seconds; E3 gives an input whose run takes longer one timed run, not three
 
 
@@ -178,39 +228,79 @@ def igp_scale_inputs(sizes, seeds):
 # Processes
 
 
-def run_process(cmd, cap=None, mem_bytes=None, stdout=None, stderr=None, cwd=ROOT):
-    """Runs `cmd` to completion and returns its exit code (None when stopped by `cap` seconds),
-    its wall time and its peak resident set size in KiB. stdout and stderr go to the given open
-    files, or nowhere."""
+def resident_kb(pid):
+    """The resident set size of process `pid` in KiB (0 once it is gone)."""
+    try:
+        with open(f"/proc/{pid}/status") as f:
+            for line in f:
+                if line.startswith("VmRSS:"):
+                    return int(line.split()[1])
+    except OSError:
+        pass
+    return 0
+
+
+def run_process(cmd, cap=None, mem_bytes=None, stdout=None, stderr=None, cwd=ROOT,
+                rss_cap_kb=None):
+    """Runs `cmd` to completion and returns its exit code (None when stopped by `cap` seconds or
+    by `rss_cap_kb` of resident memory; `stopped` says which, and `tasks_at_stop` how many
+    threads the process had then), its wall time and its peak resident set size in KiB. stdout
+    and stderr go to the given open files, or nowhere."""
     preexec = None
     if mem_bytes:
         def preexec():
             resource.setrlimit(resource.RLIMIT_AS, (mem_bytes, mem_bytes))
     lock = threading.Lock()
-    state = {"done": False, "killed": False}
+    state = {"done": False, "killed": None, "tasks": None}
     t0 = time.perf_counter()
     p = subprocess.Popen(cmd, cwd=cwd, stdin=subprocess.DEVNULL,
                          stdout=stdout if stdout else subprocess.DEVNULL,
                          stderr=stderr if stderr else subprocess.DEVNULL, preexec_fn=preexec)
 
-    def kill():
+    def kill(why):
         with lock:
-            if not state["done"]:
-                state["killed"] = True
+            if not state["done"] and not state["killed"]:
+                state["killed"] = why
+                # cursor synth runs its analysis on a thread pool that it drops afterwards: one
+                # thread left means the run was past the analysis (building the rules from the
+                # cubes, or in the fallback).
+                try:
+                    state["tasks"] = len(os.listdir(f"/proc/{p.pid}/task"))
+                except OSError:
+                    pass
                 p.kill()
 
-    timer = threading.Timer(cap, kill) if cap else None
+    timer = threading.Timer(cap, kill, ("time",)) if cap else None
     if timer:
         timer.start()
+    watchdog = None
+    if rss_cap_kb:
+        # Polled, not a resource limit: the allocator reserves address space far beyond what it
+        # touches, so RLIMIT_AS would stop a run long before its memory is really used.
+        def watch():
+            while True:
+                with lock:
+                    if state["done"]:
+                        return
+                if resident_kb(p.pid) > rss_cap_kb:
+                    kill("memory")
+                    return
+                time.sleep(0.2)
+
+        watchdog = threading.Thread(target=watch, daemon=True)
+        watchdog.start()
     _, status, usage = os.wait4(p.pid, 0)
     wall = time.perf_counter() - t0
     with lock:
         state["done"] = True
     if timer:
         timer.cancel()
+    if watchdog:
+        watchdog.join()
     p.returncode = os.waitstatus_to_exitcode(status)
     code = None if state["killed"] else p.returncode
-    return {"code": code, "wall_s": wall, "rss_kb": usage.ru_maxrss}
+    return {"code": code, "wall_s": wall, "rss_kb": usage.ru_maxrss, "stopped": state["killed"],
+            "tasks_at_stop": state["tasks"]}
 
 
 GEN_RE = re.compile(
@@ -257,6 +347,24 @@ def parse_summary(text):
                 "fb_solver_rules": num(f[12]), "fb_conflicts": num(f[13]),
                 "fb_s": num(f[14], float),
             }
+    return None
+
+
+SEARCH_KEYS = ["graphs", "decomposed", "candidates", "solver_rounds", "dead_ends",
+               "learnt_rules", "learnt_a_updates", "learnt_b_updates", "proof_rules",
+               "handoffs", "learn_rounds", "activated_rules", "mirrored"]
+
+
+def parse_search(text):
+    """The fields of the `search` line of `cursor synth --summary --fallback-search` (README,
+    "Reproducing the numbers"): `-` where the fallback did not run or the field belongs to the
+    other search."""
+    for line in text.splitlines():
+        if line.startswith("search\t"):
+            f = line.split("\t")
+            out = {"search": f[1]}
+            out.update({k: num(v) for k, v in zip(SEARCH_KEYS, f[2:])})
+            return out
     return None
 
 
@@ -307,25 +415,39 @@ def classify(code, summary, stderr_text):
     raise RuntimeError(f"cursor synth exited with {code}: {stderr_text[-600:]}")
 
 
-def synthesize(instance, tmp, flags, cap=SAFETY_CAP, stats=True, out=None):
+def synthesize(instance, tmp, flags, cap=SAFETY_CAP, stats=True, out=None, rss_cap_kb=None):
     """One `cursor synth` run. Returns the summary fields, the outcome, the process's wall time
     and peak memory, the phase times and counters (`--stats`) and, for no-order results, the
-    conflicting rules that the message lists."""
+    conflicting rules that the message lists. With `rss_cap_kb` a run over that resident memory
+    is stopped ("memory-cap"), and one that dies of a signal is recorded ("signal") rather
+    than ending the experiment."""
     out = out or tmp / "out.json"
     if out.exists():
         out.unlink()
+    if "--fallback-search" not in flags:
+        flags = [*flags, *RECORDED_SEARCH]
     cmd = [str(CURSOR), "synth", str(instance), "--summary", "-o", str(out), *flags]
     if stats:
         cmd.append("--stats")
     err = tmp / "synth.err"
     with open(err, "w") as fe:
-        r = run_process(cmd, cap=cap, stderr=fe)
+        r = run_process(cmd, cap=cap, stderr=fe, rss_cap_kb=rss_cap_kb)
     text = err.read_text(errors="replace")
     summary = parse_summary(text)
     res = {"code": r["code"], "wall_s": r["wall_s"], "rss_kb": r["rss_kb"]}
+    if r["stopped"] and r["tasks_at_stop"] is not None:
+        res["tasks_at_stop"] = r["tasks_at_stop"]
     if summary:
         res.update({k: v for k, v in summary.items() if k != "code"})
-    res["outcome"] = classify(r["code"], summary, text)
+    search = parse_search(text)
+    if search:
+        res["search"] = search
+    if r["stopped"] == "memory":
+        res["outcome"] = "memory-cap"
+    elif rss_cap_kb and r["code"] is not None and r["code"] < 0:
+        res["outcome"] = "signal"
+    else:
+        res["outcome"] = classify(r["code"], summary, text)
     if r["code"] == 0 and stats:
         st = read_stats(out)
         res["phases"] = {k: st.get(k) for k in PHASES if k in st}
@@ -345,7 +467,7 @@ def synthesize(instance, tmp, flags, cap=SAFETY_CAP, stats=True, out=None):
             "listed_properties": len({m2.group(3) for m2 in listed}),
             "unlisted": int(more.group(1)) if more else 0,
         }
-    if res["outcome"] in ("error", "time-cap"):
+    if res["outcome"] in ("error", "time-cap", "memory-cap", "signal"):
         res["message"] = text.strip()[-600:]
     return res
 
@@ -419,6 +541,8 @@ def walk(inp, reversed_=False, order=None, cap=1800.0):
         cmd.append("--reversed")
     if order is not None:
         cmd += ["--order", str(order)]
+    else:
+        cmd += RECORDED_SEARCH
     with tempfile.TemporaryFile("w+") as fo:
         r = run_process(cmd, cap=cap, stdout=fo, stderr=subprocess.STDOUT)
         fo.seek(0)
@@ -483,11 +607,18 @@ def results_path(name):
     return RESULTS / f"{name}.jsonl"
 
 
-def load(name):
+def load(name, committed=True):
+    """The records of <name>.jsonl, or of the committed <name>.jsonl.gz when there is no
+    .jsonl (and `committed`)."""
     path = results_path(name)
-    if not path.exists():
+    gz = path.with_suffix(".jsonl.gz")
+    if path.exists():
+        f = open(path)
+    elif committed and gz.exists():
+        f = gzip.open(gz, "rt")
+    else:
         return []
-    with open(path) as f:
+    with f:
         return [json.loads(line) for line in f if line.strip()]
 
 
@@ -497,7 +628,7 @@ class Sink:
     def __init__(self, name):
         RESULTS.mkdir(parents=True, exist_ok=True)
         self.path = results_path(name)
-        self.done = {r["id"] for r in load(name)}
+        self.done = {r["id"] for r in load(name, committed=False)}
         self.lock = threading.Lock()
 
     def write(self, rec):
@@ -540,9 +671,18 @@ def write_env(experiment, z3=None):
         "commit": cmd("git", "rev-parse", "HEAD"),
         "dirty": bool(cmd("git", "status", "--porcelain", "--untracked-files=no")),
         "z3": z3_version(z3) if z3 else None,
+        # Records the results file already held: a resumed run (after a restart, possibly on
+        # another machine) wrote only the records after these.
+        "records_before": len(load(experiment, committed=False)),
     }
     RESULTS.mkdir(parents=True, exist_ok=True)
-    (RESULTS / f"env-{experiment}.json").write_text(json.dumps(env, indent=2) + "\n")
+    # A resumed run keeps the environment of the earlier part: env-<experiment>.json, then
+    # env-<experiment>.2.json and so on.
+    path, k = RESULTS / f"env-{experiment}.json", 1
+    while path.exists():
+        k += 1
+        path = RESULTS / f"env-{experiment}.{k}.json"
+    path.write_text(json.dumps(env, indent=2) + "\n")
     return env
 
 
@@ -587,6 +727,188 @@ def run_corpus(args):
                 f" ({rec.get('engine_s') or 0:.3f} s)  so far {dict(tally)}")
 
 
+def run_corpus_learn(args):
+    sink = Sink("corpus-learn")
+    corpus = {r["id"]: r for r in load("corpus")}
+    inputs = [i for i in corpus_inputs() if not args.filter or re.search(args.filter, i["id"])]
+    # Only the inputs that the analysis decided, unless --undecided: on the others (a budget or
+    # the time limit hit before there were rules) the search of the fallback is never reached.
+    picked = [i for i in inputs if i["id"] in corpus and (
+        args.undecided or corpus[i["id"]]["outcome"] in ["stringent", *CYCLIC])]
+    todo = [i for i in picked if i["id"] not in sink.done]
+    log(f"corpus-learn: {len(picked)} of {len(inputs)} corpus inputs "
+        f"({'all' if args.undecided else 'decided by the analysis'}), {len(todo)} to run")
+
+    def run(i, cap):
+        inp = dict(i, exp="corpus-learn",
+                   synth_flags=[*i["synth_flags"], "--fallback-search", "learn"])
+        with tempfile.TemporaryDirectory(prefix="cursor-eval-") as d:
+            tmp = Path(d)
+            counts = generate(inp, tmp / "in.json", tmp)
+            rec = instance_record(inp, counts)
+            rec["corpus_outcome"] = corpus[i["id"]]["outcome"]
+            rec.update(synthesize(tmp / "in.json", tmp, inp["synth_flags"], cap=cap))
+        o = rec["outcome"]
+        rec["graphs"] = 1 if o == "stringent" else (rec.get("search") or {}).get("graphs")
+        return rec
+
+    def check(rec):
+        # The stringent rules, the decomposition and the first greedy order do not depend on the
+        # search, and both searches are exact: anything else is a bug. A run over the time limit
+        # or a budget is recorded and reported; so is an input the corpus run did not decide.
+        o, co = rec["outcome"], rec["corpus_outcome"]
+        if o == "error" or o not in NOT_ANALYSED and co not in NOT_ANALYSED and (
+                (o == "stringent") != (co == "stringent")
+                or (co in ("decomposition", "greedy") and o != co)
+                or (o in ORDER) != (co in ORDER)):
+            raise SystemExit(f"{rec['id']}: {o} with the learn search, {co} in the corpus run")
+
+    tally = Counter()
+    for k, i in enumerate(todo, 1):
+        rec = run(i, args.cap)
+        sink.write(rec)
+        tally[rec["outcome"]] += 1
+        check(rec)
+        o = rec["outcome"]
+        if o != "stringent" or k % 500 == 0 or k == len(todo):
+            log(f"[{k}/{len(todo)}] {rec['id']}: {o} (corpus: {rec['corpus_outcome']}), "
+                f"{rec['graphs']} graphs ({rec.get('engine_s') or 0:.3f} s)  so far "
+                f"{dict(tally)}")
+
+    # On a machine slower than the corpus run's, an input that the corpus run decided within
+    # the time limit can go over it here. Each such input runs once more with the safety cap,
+    # so that the rerun covers every input the corpus run decided (the graphs explored do not
+    # depend on the time taken). Its record replaces the first one and keeps that attempt's
+    # outcome and wall time. An input the corpus run did not decide keeps the time limit.
+    by_id = {i["id"]: i for i in picked}
+    recs = load("corpus-learn", committed=False)
+    over = [r for r in recs
+            if r["outcome"] == "time-cap" and "first_outcome" not in r and r["id"] in by_id
+            and r["corpus_outcome"] not in NOT_ANALYSED]
+    if over:
+        log(f"corpus-learn: {len(over)} inputs over the time limit, run again with a limit of "
+            f"{SAFETY_CAP:g} s")
+    for k, r in enumerate(over, 1):
+        rec = run(by_id[r["id"]], SAFETY_CAP)
+        rec["first_outcome"], rec["first_wall_s"] = r["outcome"], r.get("wall_s")
+        recs = [rec if x["id"] == rec["id"] else x for x in recs]
+        part = sink.path.with_suffix(".tmp")
+        part.write_text("".join(json.dumps(x, sort_keys=True) + "\n" for x in recs))
+        part.replace(sink.path)
+        check(rec)
+        log(f"[again {k}/{len(over)}] {rec['id']}: {rec['outcome']} "
+            f"(corpus: {rec['corpus_outcome']}), {rec['graphs']} graphs "
+            f"({rec.get('engine_s') or 0:.3f} s)")
+
+
+def run_corpus_unlimited(args):
+    sink = Sink("corpus-unlimited")
+    corpus = {r["id"]: r for r in load("corpus")}
+    inputs = [i for i in corpus_inputs() if not args.filter or re.search(args.filter, i["id"])]
+    picked = [i for i in inputs
+              if i["id"] in corpus and corpus[i["id"]]["outcome"] in NOT_ANALYSED]
+    # Cheapest first, so that a run that takes very long holds up as few others as possible:
+    # over the cube budget, then over the node budget (each by the time the corpus run took to
+    # reach it), then over the time limit (by updates).
+    rank = {"cube-budget": 0, "node-budget": 1}
+
+    def cost(i):
+        c = corpus[i["id"]]
+        return rank.get(c["outcome"], 2), round(c.get("wall_s") or 0), c.get("updates") or 0
+
+    picked.sort(key=cost)
+    by_id = {i["id"]: i for i in picked}
+    first = args.first_cap or None
+    todo = [i for i in picked if i["id"] not in sink.done]
+    rss = int(args.rss_cap_gib * 2**20)
+    log(f"corpus-unlimited: {len(picked)} corpus inputs that the corpus run did not decide, "
+        f"{len(todo)} to run; first pass {first or 'without a time limit'}"
+        f"{' s per input' if first else ''}, memory up to {args.rss_cap_gib:g} GiB")
+
+    def run(i, cap, one_thread=False):
+        nodes = UNLIMITED_NODES_ONE_THREAD if one_thread else UNLIMITED_NODES
+        flags = [*i["synth_flags"], "--fallback-search", "learn", "--max-cubes",
+                 str(UNLIMITED_CUBES), "--max-nodes", str(nodes), "--max-conflicts", "0"]
+        inp = dict(i, exp="corpus-unlimited", synth_flags=flags)
+        if one_thread:
+            inp["synth_flags"] = [*flags, "--threads", "1"]
+            inp["threads"] = 1
+        with tempfile.TemporaryDirectory(prefix="cursor-eval-") as d:
+            tmp = Path(d)
+            counts = generate(inp, tmp / "in.json", tmp)
+            rec = instance_record(inp, counts)
+            rec["corpus_outcome"] = corpus[i["id"]]["outcome"]
+            rec["cap_s"] = cap
+            rec.update(synthesize(tmp / "in.json", tmp, inp["synth_flags"], cap=cap,
+                                  rss_cap_kb=rss))
+        o = rec["outcome"]
+        rec["graphs"] = 1 if o == "stringent" else (rec.get("search") or {}).get("graphs")
+        return rec
+
+    def show(prefix, rec):
+        stop = rec.get("tasks_at_stop")
+        log(f"{prefix} {rec['id']}: {rec['outcome']} (corpus: {rec['corpus_outcome']}), "
+            f"{rec['graphs']} graphs, {rec.get('updates')} updates, {rec.get('rules')} rules, "
+            f"engine {rec.get('engine_s') or 0:.1f} s, wall {rec['wall_s']:.1f} s, "
+            f"{(rec.get('rss_kb') or 0) / 2**20:.2f} GiB"
+            + (f", {stop} thread{'s' if stop != 1 else ''} at the stop" if stop else ""))
+
+    def replace(rec, earlier):
+        """Puts `rec` in the place of `earlier`, the record of the same input that it reruns,
+        and lists that attempt (and those before it) in `rec`."""
+        rec["attempts"] = [*earlier.get("attempts", []),
+                           {k: earlier.get(k) for k in ATTEMPT_KEYS}]
+        recs = [rec if x["id"] == rec["id"] else x
+                for x in load("corpus-unlimited", committed=False)]
+        part = sink.path.with_suffix(".tmp")
+        part.write_text("".join(json.dumps(x, sort_keys=True) + "\n" for x in recs))
+        part.replace(sink.path)
+
+    tally = Counter()
+    for k, i in enumerate(todo, 1):
+        rec = run(i, first)
+        sink.write(rec)
+        tally[rec["outcome"]] += 1
+        show(f"[{k}/{len(todo)}]", rec)
+        if k % 20 == 0 or k == len(todo):
+            log(f"corpus-unlimited: so far {dict(tally)}")
+
+    # A run over the node budget or the memory, or one that died of a signal, runs once more on
+    # one thread with twice the budget: its largest task then has the memory to itself.
+    again = [r for r in load("corpus-unlimited", committed=False)
+             if r["outcome"] in ("node-budget", "memory-cap", "signal") and r.get("threads") != 1
+             and r["id"] in by_id]
+    if again:
+        log(f"corpus-unlimited: {len(again)} inputs over the node budget or the memory, run "
+            f"again on one thread with a budget of {UNLIMITED_NODES_ONE_THREAD:,} nodes")
+    for k, r in enumerate(again, 1):
+        rec = run(by_id[r["id"]], first, one_thread=True)
+        replace(rec, r)
+        show(f"[again {k}/{len(again)}]", rec)
+
+    # The second pass: every input still running at the first pass's time limit, again without
+    # one, on the threads of that attempt. Those stopped in the analysis (on its thread pool)
+    # first, those stopped after it (building the rules, or in the fallback) last: the exact
+    # search of the fallback can take exponential time, while the analysis ends at the latest at
+    # the node budget or the memory.
+    late = [r for r in load("corpus-unlimited", committed=False)
+            if r["outcome"] == "time-cap" and r.get("cap_s") and r["id"] in by_id]
+    late.sort(key=lambda r: (r.get("tasks_at_stop") == 1, cost(by_id[r["id"]])))
+    if late:
+        log(f"corpus-unlimited: {len(late)} inputs over {first:g} s, again without a time "
+            f"limit ({sum(1 for r in late if r.get('tasks_at_stop') == 1)} of them stopped "
+            "after the analysis)")
+    for k, r in enumerate(late, 1):
+        rec = run(by_id[r["id"]], None, one_thread=r.get("threads") == 1)
+        replace(rec, r)
+        show(f"[late {k}/{len(late)}]", rec)
+
+
+# The fields of a corpus record that describe its input.
+INPUT_KEYS = ("id", "exp", "family", "scenario", "topology", "topo_name", "topo_class", "props",
+              "flows", "seed", "n", "threads", "gen_flags", "synth_flags")
+
+
 def run_fallback(args):
     sink = Sink("fallback")
     corpus = load("corpus")
@@ -598,9 +920,7 @@ def run_fallback(args):
     reversed_left = args.reversed_controls - sum(
         1 for r in load("fallback") if r.get("walk_reversed"))
     for k, c in enumerate(todo, 1):
-        inp = {key: c[key] for key in ("id", "exp", "family", "scenario", "topology",
-                                       "topo_name", "topo_class", "props", "flows", "seed", "n",
-                                       "threads", "gen_flags", "synth_flags")}
+        inp = {key: c[key] for key in INPUT_KEYS}
         inp["exp"] = "fallback"
         with tempfile.TemporaryDirectory(prefix="cursor-eval-") as d:
             tmp = Path(d)
@@ -659,6 +979,62 @@ def run_fallback(args):
             raise SystemExit(f"{inp['id']}: the walk of the order failed: {w}")
         if rec.get("walk_z3") and not rec["walk_z3"]["ok"]:
             raise SystemExit(f"{inp['id']}: the walk of Z3's order failed: {rec['walk_z3']}")
+        if rec.get("walk_reversed", {}).get("violated") == 0:
+            raise SystemExit(f"{inp['id']}: the reversed control found no violation")
+
+
+def run_learn(args):
+    sink = Sink("learn")
+    picked = [r for r in load("corpus") if r["outcome"] in CYCLIC]
+    if args.filter:
+        picked = [r for r in picked if re.search(args.filter, r["id"])]
+    todo = [r for r in picked if r["id"] not in sink.done]
+    log(f"learn: {len(picked)} corpus inputs with cyclic stringent rules, {len(todo)} to run")
+    reversed_left = args.reversed_controls - sum(
+        1 for r in load("learn", committed=False) if r.get("walk_reversed"))
+    tally = Counter()
+    for k, c in enumerate(todo, 1):
+        inp = {key: c[key] for key in INPUT_KEYS}
+        inp["exp"] = "learn"
+        with tempfile.TemporaryDirectory(prefix="cursor-eval-") as d:
+            tmp = Path(d)
+            counts = generate(inp, tmp / "in.json", tmp)
+            rec = instance_record(inp, counts)
+            rec["corpus_outcome"] = c["outcome"]
+            out = {s: tmp / f"{s}.json" for s in ("learn", "solver")}
+            for s in out:
+                rec[s] = synthesize(tmp / "in.json", tmp,
+                                    [*inp["synth_flags"], "--fallback-search", s], out=out[s])
+            lo, so = rec["learn"]["outcome"], rec["solver"]["outcome"]
+            rec["outcome"], rec["rules"] = lo, rec["learn"].get("rules")
+            if so != c["outcome"]:
+                raise SystemExit(f"{inp['id']}: {so} now, {c['outcome']} in the corpus run: the "
+                                 "results are not deterministic")
+            if lo not in CYCLIC or (lo in ORDER) != (so in ORDER):
+                raise SystemExit(f"{inp['id']}: the learn search gives {lo}, the solver search "
+                                 f"{so}")
+            if lo in ORDER:
+                seqs = {s: json.loads(out[s].read_text())["sequence"] for s in out}
+                rec["same_order"] = seqs["learn"] == seqs["solver"]
+                if so in ("decomposition", "greedy") and (lo != so or not rec["same_order"]):
+                    raise SystemExit(f"{inp['id']}: settled by the {so} step, yet the learn "
+                                     f"search gives {lo} and another order")
+                if rec["updates"] <= args.walk_max and (args.walk_all or not rec["same_order"]):
+                    rec["walk"] = walk(inp, order=out["learn"])
+                    if reversed_left > 0 and rec["rules"]:
+                        rec["walk_reversed"] = walk(inp, reversed_=True, order=out["learn"])
+                        reversed_left -= 1
+        sink.write(rec)
+        tally[f"{c['outcome']}->{lo}"] += 1
+        ls, w = rec["learn"].get("search") or {}, rec.get("walk", {})
+        if lo not in ("decomposition", "greedy") or k % 200 == 0 or k == len(todo):
+            log(f"[{k}/{len(todo)}] {rec['id']}: {lo} (corpus: {c['outcome']}), "
+                f"{ls.get('graphs')} graphs, {ls.get('dead_ends')} dead ends, fallback "
+                f"{rec['learn'].get('fb_s') or 0:.4f} s (solver search "
+                f"{rec['solver'].get('fb_s') or 0:.4f} s); walk {w.get('violated', '-')} "
+                f"violated  so far {dict(tally)}")
+        if w and not w["ok"]:
+            raise SystemExit(f"{inp['id']}: the walk of the learn search's order failed: {w}")
         if rec.get("walk_reversed", {}).get("violated") == 0:
             raise SystemExit(f"{inp['id']}: the reversed control found no violation")
 
@@ -815,7 +1191,8 @@ def run_smoke(args):
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("experiment",
-                    choices=["corpus", "fallback", "scale", "igp-scale", "smt", "smoke", "env"])
+                    choices=["corpus", "corpus-learn", "corpus-unlimited", "fallback", "learn",
+                             "scale", "igp-scale", "smt", "smoke", "env"])
     ap.add_argument("--filter", help="only inputs whose id matches this regular expression")
     ap.add_argument("--reps", type=int, help="timed runs per input (scale 5, igp-scale 3, "
                     "fallback 3)")
@@ -827,13 +1204,28 @@ def main():
     ap.add_argument("--z3-cap", type=float, default=300.0, help="seconds Z3 may take (300)")
     ap.add_argument("--z3-mem-gb", type=float, default=12.0, help="memory Z3 may use (12)")
     ap.add_argument("--walk-max", type=int, default=25000,
-                    help="fallback: walk orders of at most this many updates (25000)")
+                    help="fallback, learn: walk orders of at most this many updates (25000)")
     ap.add_argument("--reversed-controls", type=int, default=5,
-                    help="fallback: inputs whose order is also walked backwards (5)")
-    ap.add_argument("--cap", type=float, default=CORPUS_CAP,
-                    help="corpus: seconds per input; a run over it is not analysed (60)")
+                    help="fallback, learn: inputs whose order is also walked backwards (5)")
+    ap.add_argument("--walk-all", action="store_true",
+                    help="learn: walk every order, also those equal to the solver search's")
+    ap.add_argument("--cap", type=float,
+                    help="corpus, corpus-learn: seconds per input; a run over it is not "
+                    "analysed (60)")
+    ap.add_argument("--first-cap", type=float, default=UNLIMITED_FIRST_CAP,
+                    help="corpus-unlimited: seconds per input in the first pass; the second "
+                    f"runs the inputs over it without a time limit ({UNLIMITED_FIRST_CAP:g}; 0: "
+                    "one pass, without a time limit)")
+    ap.add_argument("--rss-cap-gib", type=float, default=RSS_CAP_GIB,
+                    help="corpus-unlimited: resident memory a run may reach before it is "
+                    f"stopped ({RSS_CAP_GIB:g})")
+    ap.add_argument("--undecided", action="store_true",
+                    help="corpus-learn: also the inputs the corpus run did not decide (a budget "
+                    "or the time limit hit first); they keep the time limit")
     ap.add_argument("--no-build", action="store_true", help="use the binaries as they are")
     args = ap.parse_args()
+    if args.cap is None and args.experiment in ("corpus", "corpus-learn"):
+        args.cap = CORPUS_CAP
     if not args.no_build:
         build()
     for b in (CURSOR, WALK):
@@ -852,7 +1244,10 @@ def main():
     args.sizes = args.sizes or sizes
     {
         "corpus": run_corpus,
+        "corpus-learn": run_corpus_learn,
+        "corpus-unlimited": run_corpus_unlimited,
         "fallback": run_fallback,
+        "learn": run_learn,
         "scale": run_scale,
         "igp-scale": run_igp_scale,
         "smt": run_smt,

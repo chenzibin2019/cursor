@@ -557,6 +557,8 @@ fn help_lists_scenarios_topologies_and_exit_codes() {
         "--egress-waypoints",
         "--no-fallback",
         "--max-conflicts <N>",
+        "--fallback-search <SEARCH>",
+        "--max-dead-ends <N>",
         "--smt2 <FILE>",
     ] {
         assert!(r.stdout.contains(option), "synth help lists {option}");
@@ -660,7 +662,8 @@ fn summary_fields(stderr: &str) -> Vec<String> {
 }
 
 /// `double-igp` on Abilene with 20 flows, seed 1: cyclic stringent rules, two components left
-/// by the decomposition, both settled by the greedy order.
+/// by the decomposition, both settled by the greedy order (no dead end for the learn search, the
+/// default).
 #[test]
 fn fallback_finds_an_order() {
     let dir = scratch("fallback_finds_an_order");
@@ -674,7 +677,12 @@ fn fallback_finds_an_order() {
         serde_json::json!({"rule_updates": 13, "components": 2, "component_updates": 11,
                            "component_rules": 23, "greedy_components": 2,
                            "solver_components": 0, "solver_updates": 0, "solver_rules": 0,
-                           "solver_rounds": 0, "conflicts": 0})
+                           "solver_rounds": 0, "conflicts": 0,
+                           "learn": {"graphs": 3, "decomposed": 1, "candidates": 1,
+                                     "learn_components": 0, "dead_ends": 0, "learnt_rules": 0,
+                                     "learnt_a_updates": 0, "learnt_b_updates": 0,
+                                     "proof_rules": 0, "handoffs": 0, "learn_rounds": 0,
+                                     "activated_rules": 0, "mirrored": 0}})
     );
     // The key sits between `sequence` and `rule_list`.
     let with_rules = run(&["synth", s(&instance), "--rules"]);
@@ -711,6 +719,24 @@ fn fallback_finds_an_order() {
         assert!(f[key].is_u64(), "stats.fallback has {key}: {f:?}");
     }
     assert_eq!(f["greedy_components"].as_u64(), Some(2));
+    // The dependency graphs explored: the stringent graph, the decomposed one (it settled 3 of
+    // the 26 rules) and the greedy order as the one candidate. The learn search's counters under
+    // the learn search, the default, and not under --fallback-search solver.
+    let graphs = ["graphs", "decomposed", "candidates"].map(|k| f[k].as_u64());
+    assert_eq!(graphs, [Some(3), Some(1), Some(1)], "{f:?}");
+    assert_eq!(f["learn"]["dead_ends"].as_u64(), Some(0), "{f:?}");
+    let solver = run(&[
+        "synth",
+        s(&instance),
+        "--stats",
+        "--fallback-search",
+        "solver",
+    ]);
+    let solver: Value = serde_json::from_str(&solver.stdout).unwrap();
+    let g = solver["stats"]["fallback"]
+        .as_object()
+        .expect("stats.fallback");
+    assert!(!g.contains_key("learn"), "{g:?}");
     assert_eq!(
         &r.stdout[..without_stats(&r.stdout).len()],
         &one.stdout[..one.stdout.len() - 2]
@@ -720,6 +746,145 @@ fn fallback_finds_an_order() {
     let r = run(&["synth", s(&instance), "--max-conflicts", "0"]);
     assert_eq!(r.code, 0, "{}", r.stderr);
     assert_eq!(r.stdout, one.stdout);
+}
+
+/// The fields of the `search` line on standard error (with --summary and --fallback-search).
+fn search_fields(stderr: &str) -> Vec<String> {
+    let line = stderr
+        .lines()
+        .find(|l| l.starts_with("search\t"))
+        .expect("search line");
+    let fields: Vec<String> = line.split('\t').map(str::to_string).collect();
+    assert_eq!(fields.len(), 15, "{line}");
+    fields
+}
+
+/// The two searches of the fallback: the learn search, the default (also as `--fallback-search
+/// learn`), and `--fallback-search solver`. Acyclic stringent rules give the same output under
+/// both; so does an input that the greedy order settles, but for the `learn` object in
+/// `fallback`. On `halve-igp` on Abilene with 50 flows, seed 2, where the solver search runs the
+/// solver, one dead end with one learnt rule and one round (a full order that breaks 4 rules not
+/// active yet) give the order (5 graphs); with one dead end allowed, the solver takes over. On
+/// `double-igp` with 50 flows, seed 0, two dead ends, one learnt rule and three rounds end in the
+/// proof that no order exists, with 6 rules where the solver search names 10.
+#[test]
+fn fallback_search_learn() {
+    let dir = scratch("fallback_search_learn");
+    let learn = ["--summary", "--fallback-search", "learn"];
+    let synth = |instance: &Path, extra: &[&str]| {
+        let mut args = vec!["synth", s(instance)];
+        args.extend_from_slice(extra);
+        run(&args)
+    };
+
+    let file = dir.join("h.json");
+    std::fs::write(&file, HAND_WRITTEN).unwrap();
+    let default = synth(&file, &["--summary"]);
+    let r = synth(&file, &learn);
+    assert_eq!(r.code, 0, "{}", r.stderr);
+    assert_eq!(r.stdout, default.stdout);
+    assert!(!default.stderr.contains("search\t"), "{}", default.stderr);
+    let solver = synth(&file, &["--fallback-search", "solver"]);
+    assert_eq!(solver.stdout, default.stdout);
+    assert_eq!(
+        &search_fields(&r.stderr)[1..],
+        ["learn", "-", "-", "-", "-", "-", "-", "-", "-", "-", "-", "-", "-", "-"]
+    );
+
+    let instance = gen_with(&dir, "double-igp", "abilene", "1", &["--flows", "20"]);
+    let default = synth(&instance, &[]);
+    let solver = synth(&instance, &["--fallback-search", "solver"]);
+    let r = synth(&instance, &learn);
+    assert_eq!(r.code, 0, "{}", r.stderr);
+    assert_eq!(r.stdout, default.stdout);
+    let mut out = check_order(&r.stdout, &instance);
+    assert_eq!(
+        out["fallback"]["learn"],
+        serde_json::json!({"graphs": 3, "decomposed": 1, "candidates": 1, "learn_components": 0,
+                           "dead_ends": 0, "learnt_rules": 0, "learnt_a_updates": 0,
+                           "learnt_b_updates": 0, "proof_rules": 0, "handoffs": 0,
+                           "learn_rounds": 0, "activated_rules": 0, "mirrored": 0})
+    );
+    out["fallback"].as_object_mut().unwrap().remove("learn");
+    assert_eq!(out, serde_json::from_str::<Value>(&solver.stdout).unwrap());
+    assert_eq!(summary_fields(&r.stderr)[7], "greedy");
+    assert_eq!(
+        &search_fields(&r.stderr)[1..],
+        ["learn", "3", "1", "1", "0", "0", "0", "0", "0", "0", "0", "0", "0", "0"]
+    );
+    let r = synth(&instance, &["--summary", "--fallback-search", "solver"]);
+    assert_eq!(r.stdout, solver.stdout);
+    assert_eq!(
+        &search_fields(&r.stderr)[1..],
+        ["solver", "3", "1", "1", "0", "-", "-", "-", "-", "-", "-", "-", "-", "-"]
+    );
+
+    let instance = gen_with(&dir, "halve-igp", "abilene", "2", &["--flows", "50"]);
+    let r = synth(&instance, &["--summary", "--fallback-search", "solver"]);
+    assert_eq!(summary_fields(&r.stderr)[7], "solver");
+    let default = synth(&instance, &["--summary"]);
+    assert_eq!(summary_fields(&default.stderr)[7], "learn");
+    let r = synth(&instance, &learn);
+    assert_eq!(r.code, 0, "{}", r.stderr);
+    assert_eq!(r.stdout, default.stdout);
+    let out = check_order(&r.stdout, &instance);
+    assert_eq!(out["fallback"]["solver_components"].as_u64(), Some(0));
+    assert_eq!(
+        out["fallback"]["learn"]["learn_components"].as_u64(),
+        Some(1)
+    );
+    assert_eq!(summary_fields(&r.stderr)[7], "learn");
+    assert_eq!(
+        &search_fields(&r.stderr)[1..],
+        ["learn", "5", "1", "3", "0", "1", "1", "3", "2", "0", "0", "1", "4", "0"]
+    );
+    let r = synth(
+        &instance,
+        &[
+            "--summary",
+            "--fallback-search",
+            "learn",
+            "--max-dead-ends",
+            "1",
+        ],
+    );
+    assert_eq!(r.code, 0, "{}", r.stderr);
+    check_order(&r.stdout, &instance);
+    assert_eq!(summary_fields(&r.stderr)[7], "solver");
+    let f = search_fields(&r.stderr);
+    assert_eq!(
+        (f[6].as_str(), f[7].as_str(), f[11].as_str()),
+        ("1", "0", "1"),
+        "{f:?}"
+    );
+
+    let instance = gen_with(&dir, "double-igp", "abilene", "0", &["--flows", "50"]);
+    let r = synth(&instance, &learn);
+    assert_eq!(r.code, 5, "{}", r.stderr);
+    assert!(
+        r.stderr.contains("these 6 rules exclude each other"),
+        "{}",
+        r.stderr
+    );
+    assert_eq!(summary_fields(&r.stderr)[7], "none");
+    assert_eq!(
+        &search_fields(&r.stderr)[1..],
+        ["learn", "7", "1", "5", "0", "2", "1", "3", "1", "6", "0", "3", "14", "0"]
+    );
+    let r = synth(&instance, &[]);
+    assert_eq!(r.code, 5, "{}", r.stderr);
+    assert!(
+        r.stderr.contains("these 6 rules exclude each other"),
+        "{}",
+        r.stderr
+    );
+    let r = synth(&instance, &["--fallback-search", "solver"]);
+    assert_eq!(r.code, 5, "{}", r.stderr);
+    assert!(
+        r.stderr.contains("these 10 rules exclude each other"),
+        "{}",
+        r.stderr
+    );
 }
 
 /// `double-igp` on Abilene with 50 flows, seed 4: two rules that need each other's update first.
@@ -756,8 +921,9 @@ fn no_safe_order_exits_5() {
     assert_eq!(&f[7..], ["-"; 8]);
 }
 
-/// `clos-refresh` on an 8-pod fabric: cyclic stringent rules that only the solver step settles;
-/// one more required path leaves no safe order. The Clos flags belong to `clos-refresh` alone.
+/// `clos-refresh` on an 8-pod fabric: cyclic stringent rules that only a search settles (the
+/// learn search by default, the solver under `--fallback-search solver`); one more required path
+/// leaves no safe order. The Clos flags belong to `clos-refresh` alone.
 #[test]
 fn clos_refresh() {
     let dir = scratch("clos_refresh");
@@ -768,7 +934,17 @@ fn clos_refresh() {
     assert_eq!(out["updates"].as_u64(), Some(32));
     let f = summary_fields(&r.stderr);
     assert_eq!(&f[1..6], ["84", "32", "952", "16", "0"]);
-    assert_eq!(f[7], "solver");
+    assert_eq!(f[7], "learn");
+    let r = run(&[
+        "synth",
+        s(&instance),
+        "--summary",
+        "--fallback-search",
+        "solver",
+    ]);
+    assert_eq!(r.code, 0, "{}", r.stderr);
+    check_order(&r.stdout, &instance);
+    assert_eq!(summary_fields(&r.stderr)[7], "solver");
     let r = run(&["synth", s(&instance), "--no-fallback"]);
     assert_eq!(r.code, 4, "{}", r.stderr);
 
@@ -816,20 +992,26 @@ fn clos_refresh() {
     );
 }
 
-/// The conflict budget of the exact search, on `double-igp` on Abilene with 50 flows, seed 0
-/// (no safe order; the search needs 6 conflicts).
+/// The conflict budget of the solver search, on `double-igp` on Abilene with 50 flows, seed 0
+/// (no safe order; the solver search needs 6 conflicts). The learn search, the default, settles
+/// it without the solver, so the budget does not stop it.
 #[test]
 fn conflict_budget_names_its_option() {
     let dir = scratch("conflict_budget_names_its_option");
     let instance = gen_with(&dir, "double-igp", "abilene", "0", &["--flows", "50"]);
-    let r = run(&["synth", s(&instance), "--max-conflicts", "1", "--summary"]);
+    let solver = |extra: &[&str]| {
+        let mut args = vec!["synth", s(&instance), "--fallback-search", "solver"];
+        args.extend_from_slice(extra);
+        run(&args)
+    };
+    let r = solver(&["--max-conflicts", "1", "--summary"]);
     assert_failure(&r, &["conflict budget (1)", "--max-conflicts"]);
     let f = summary_fields(&r.stderr);
     assert_eq!(&f[3..6], ["65", "-", "1"]);
     assert_eq!(&f[7..9], ["budget", "14"]);
     assert_eq!(f[13], "1");
     // Enough for the proof but not for shrinking the subset: not minimal.
-    let r = run(&["synth", s(&instance), "--max-conflicts", "6"]);
+    let r = solver(&["--max-conflicts", "6"]);
     assert_eq!(r.code, 5, "{}", r.stderr);
     assert!(
         r.stderr
@@ -837,10 +1019,17 @@ fn conflict_budget_names_its_option() {
         "{}",
         r.stderr
     );
-    let r = run(&["synth", s(&instance)]);
+    let r = solver(&[]);
     assert_eq!(r.code, 5, "{}", r.stderr);
     assert!(
         r.stderr.contains("rules exclude each other"),
+        "{}",
+        r.stderr
+    );
+    let r = run(&["synth", s(&instance), "--max-conflicts", "1"]);
+    assert_eq!(r.code, 5, "{}", r.stderr);
+    assert!(
+        r.stderr.contains("these 6 rules exclude each other"),
         "{}",
         r.stderr
     );

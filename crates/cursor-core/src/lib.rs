@@ -34,5 +34,5 @@ pub use cursor_rules as rules;
 
 pub use pipeline::{
     analyze, analyze_for_synthesis, synthesize, synthesize_with, Analysis, Corner, Error,
-    FallbackStats, Options, Output, Stats, UnsafeInstance,
+    FallbackStats, LearnStats, Options, Output, Stats, UnsafeInstance,
 };

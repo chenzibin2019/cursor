@@ -20,7 +20,8 @@ matplotlib.use("Agg")
 import matplotlib.pyplot as plt  # noqa: E402
 from matplotlib.lines import Line2D  # noqa: E402
 from matplotlib.patches import Patch, Polygon, Rectangle  # noqa: E402
-from matplotlib.ticker import FuncFormatter, LogLocator, NullFormatter  # noqa: E402
+from matplotlib.ticker import (FuncFormatter, LogFormatterSciNotation, LogLocator,  # noqa: E402
+                               NullFormatter)
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import report as R  # noqa: E402
@@ -109,6 +110,14 @@ def log_axis(axis, fmt):
     axis.set_major_locator(LogLocator(base=10, numticks=12))
     axis.set_minor_locator(LogLocator(base=10, subs=range(2, 10), numticks=12))
     axis.set_major_formatter(FuncFormatter(fmt))
+    axis.set_minor_formatter(NullFormatter())
+
+
+def pow10_axis(axis):
+    """A log axis labelled 10^k at every decade, minor ticks unlabelled."""
+    axis.set_major_locator(LogLocator(base=10, numticks=12))
+    axis.set_minor_locator(LogLocator(base=10, subs=range(2, 10), numticks=12))
+    axis.set_major_formatter(LogFormatterSciNotation(base=10))
     axis.set_minor_formatter(NullFormatter())
 
 
@@ -583,12 +592,118 @@ def f7_fallback(fb):
     save(fig, "f7_fallback")
 
 
+# ---------------------------------------------------------------------------------------------
+# The corpus again under the learn search of the fallback
+
+
+def f8_corpus_learn(recs):
+    """Synthesis time against the number of updates, every input the analysis decided, with the
+    learn search of the fallback (eval.py corpus-learn)."""
+    dec = [r for r in recs if r["outcome"] in R.ANALYSED and r.get("engine_s") is not None]
+    if not dec:
+        return
+    fams = [("bgp", "BGP scenarios", SLOT[0]), ("igp", "IGP scenarios", SLOT[1])]
+    fig, ax = plt.subplots(figsize=(4.6, 3.2))
+    fig.subplots_adjust(left=0.15, right=0.97, top=0.97, bottom=0.14)
+    for fam, _, c in fams:
+        rs = [r for r in dec if r["family"] == fam]
+        # Dense: small markers (4 px and a 1 px ring), partly transparent, so density shows.
+        ax.plot([r["updates"] for r in rs], [r["engine_s"] for r in rs], ls="none", marker="o",
+                ms=5 * PT, mfc=c, mec=SURFACE, mew=1 * PT, alpha=0.55,
+                zorder=3 if fam == "igp" else 2)
+    ax.set_xscale("log")
+    ax.set_yscale("log")
+    top = max(r["engine_s"] for r in dec)
+    ax.set_xlim(1, 10 ** max(6, math.ceil(math.log10(max(r["updates"] for r in dec)))))
+    low = min(r["engine_s"] for r in dec if r["engine_s"] > 0)
+    ax.set_ylim(10 ** min(-4, math.floor(math.log10(low))),
+                10 ** max(2, math.ceil(math.log10(top))))
+    pow10_axis(ax.xaxis)
+    pow10_axis(ax.yaxis)
+    grid(ax)
+    ax.set_xlabel("Number of updates")
+    ax.set_ylabel("Synthesis time [s]")
+    handles = [Line2D([], [], ls="none", marker="o", ms=MARK_FILL + RING, mfc=c, mec=SURFACE,
+                      mew=RING,
+                      label=f"{lab} ({sum(1 for r in dec if r['family'] == f):,})")
+               for f, lab, c in fams]
+    # Lower right: no input of either family is that fast at that size.
+    ax.legend(handles=handles, loc="lower right")
+    save(fig, "f8_corpus_learn")
+
+
+def f9_corpus_end_to_end(learned, unlimited):
+    """Synthesis time against the number of updates, every corpus input end to end: those the
+    corpus run decided as corpus-learn ran them, the others without the corpus run's limits
+    (eval.py corpus-unlimited), marked as diamonds."""
+    recs = R.end_to_end(learned, unlimited)
+    dec = [r for r in recs if r["outcome"] in R.ANALYSED and r.get("engine_s") is not None]
+    if not dec:
+        return
+    # Runs without the limits that ended before a result (over the first pass's time limit and
+    # not yet run in the second, or at the node budget or the memory): plotted at the time they
+    # stopped, a lower bound of their synthesis time.
+    stopped = [r for r in unlimited if r["outcome"] not in R.ANALYSED and r.get("wall_s")
+               and r.get("updates")]
+    fams = [("bgp", "BGP scenarios", SLOT[0]), ("igp", "IGP scenarios", SLOT[1])]
+    fig, ax = plt.subplots(figsize=(4.6, 3.6))
+    fig.subplots_adjust(left=0.15, right=0.97, top=0.83, bottom=0.12)
+    for fam, _, c in fams:
+        rs = [r for r in dec if r["family"] == fam and r["exp"] != "corpus-unlimited"]
+        ax.plot([r["updates"] for r in rs], [r["engine_s"] for r in rs], ls="none", marker="o",
+                ms=5 * PT, mfc=c, mec=SURFACE, mew=1 * PT, alpha=0.55,
+                zorder=3 if fam == "igp" else 2)
+    # The inputs that needed the limits lifted: fewer, so larger, opaque and on top.
+    for fam, _, c in fams:
+        rs = [r for r in dec if r["family"] == fam and r["exp"] == "corpus-unlimited"]
+        ax.plot([r["updates"] for r in rs], [r["engine_s"] for r in rs], ls="none", marker="D",
+                ms=6 * PT, mfc=c, mec=INK, mew=0.75 * PT, zorder=5, clip_on=False)
+        rs = [r for r in stopped if r["family"] == fam]
+        ax.plot([r["updates"] for r in rs], [r["wall_s"] for r in rs], ls="none", marker="^",
+                ms=6 * PT, mfc=SURFACE, mec=c, mew=1.25 * PT, zorder=4, clip_on=False)
+    ax.set_xscale("log")
+    ax.set_yscale("log")
+    top = max([r["engine_s"] for r in dec] + [r["wall_s"] for r in stopped])
+    ax.set_xlim(1, 10 ** max(6, math.ceil(math.log10(max(r["updates"] for r in dec)))))
+    low = min(r["engine_s"] for r in dec if r["engine_s"] > 0)
+    ax.set_ylim(10 ** min(-4, math.floor(math.log10(low))),
+                10 ** max(2, math.ceil(math.log10(top))))
+    pow10_axis(ax.xaxis)
+    pow10_axis(ax.yaxis)
+    grid(ax)
+    ax.set_xlabel("Number of updates")
+    ax.set_ylabel("Synthesis time [s]")
+    lifted = sum(1 for r in dec if r["exp"] == "corpus-unlimited")
+    handles = [Line2D([], [], ls="none", marker="o", ms=MARK_FILL + RING, mfc=c, mec=SURFACE,
+                      mew=RING,
+                      label=f"{lab} ({sum(1 for r in dec if r['family'] == f):,})")
+               for f, lab, c in fams]
+    handles.append(Line2D([], [], ls="none", marker="D", ms=6 * PT, mfc="none", mec=INK,
+                          mew=0.75 * PT, label=f"analysed only without the limits ({lifted:,})"))
+    if stopped:
+        handles.append(Line2D([], [], ls="none", marker="^", ms=6 * PT, mfc=SURFACE, mec=INK,
+                              mew=1.25 * PT,
+                              label=f"not finished: time at the stop ({len(stopped):,})"))
+    # Above the plot, the families in one row and each marker in a row of its own: the points
+    # fill every corner once the slowest inputs are in.
+    rows = [handles[:2]] + [[h] for h in handles[2:]]
+    fig.subplots_adjust(top=0.83 - 0.05 * (len(rows) - 2))
+    for k, row in enumerate(rows):
+        leg = ax.legend(handles=row, loc="lower left",
+                        bbox_to_anchor=(0, 1.01 + 0.065 * (len(rows) - 1 - k)), ncol=len(row),
+                        borderaxespad=0, columnspacing=1.2, handletextpad=0.4)
+        ax.add_artist(leg)
+    save(fig, "f9_corpus_end_to_end")
+
+
 def main():
     results = Path(sys.argv[1]) if len(sys.argv) > 1 else R.ROOT / "eval" / "results"
     corpus = R.load(results, "corpus")
     fb = R.load(results, "fallback")
     scale = R.load(results, "scale")
     smt = R.load(results, "smt")
+    corpus_learn = R.load(results, "corpus-learn")
+    corpus_unlimited = R.load(results, "corpus-unlimited")
     if scale:
         f1_scale(scale)
         f2_phases(scale)
@@ -600,6 +715,10 @@ def main():
         f4_smt(smt, scale)
     if fb:
         f7_fallback(fb)
+    if corpus_learn:
+        f8_corpus_learn(corpus_learn)
+    if corpus_learn and corpus_unlimited:
+        f9_corpus_end_to_end(corpus_learn, corpus_unlimited)
 
 
 if __name__ == "__main__":

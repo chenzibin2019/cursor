@@ -4,14 +4,16 @@
 //! ```text
 //! cargo run -p cursor-testkit --release --example walk -- <scenario> <topology> \
 //!     [--shared-prefix] [--primary-prefix] [--waypoints-only] [--egress-waypoints] \
-//!     [--egresses K] [--flows F] [--seed S] [--threads N] [--reversed] [--order FILE]
+//!     [--egresses K] [--flows F] [--seed S] [--threads N] [--fallback-search S] [--reversed] \
+//!     [--order FILE]
 //! cargo run -p cursor-testkit --release --example walk -- clos-refresh clos:<pods>[:...] \
 //!     [--spine-planes K] [--spine-swaps R] [--fabric-every M] [--min-paths K] [--threads N] \
-//!     [--reversed] [--order FILE]
+//!     [--fallback-search S] [--reversed] [--order FILE]
 //! ```
 //!
 //! Generates the instance with `cursor-scenarios`, runs `synthesize` (with the exact search on
-//! the A-B rules when the stringent rules are cyclic; the output says when it found the
+//! the A-B rules when the stringent rules are cyclic, by default the learn search, `solver` or
+//! `learn` with `--fallback-search` as in `cursor synth`; the output says when it found the
 //! order), and then builds each of
 //! the `n + 1` configurations along the returned sequence concretely (plain Dijkstra and plain
 //! BiNode, `cursor_testkit::brute`) and checks every property instance in it. With
@@ -44,6 +46,7 @@ use std::time::Instant;
 use cursor_core::igp::Graph;
 use cursor_core::{synthesize, Error, Options};
 use cursor_model::{Network, Property, PropertyKind, Target};
+use cursor_rules::AbSearch;
 use cursor_scenarios::{
     generate, generate_clos, topology, ClosParams, ClosShape, Params, Scenario, CLOS_REFRESH,
 };
@@ -51,7 +54,7 @@ use cursor_testkit::brute::{prefix_assignment, State};
 
 fn usage() -> ExitCode {
     eprintln!(
-        "usage: walk <scenario> <topology> [--shared-prefix] [--primary-prefix] [--waypoints-only] [--egress-waypoints] [--egresses K] [--flows F] [--seed S] [--threads N] [--reversed] [--order FILE]\n       walk clos-refresh clos:<pods>[:<planes>:<spines>:<tors>] [--spine-planes K] [--spine-swaps R] [--fabric-every M] [--min-paths K] [--threads N] [--reversed] [--order FILE]"
+        "usage: walk <scenario> <topology> [--shared-prefix] [--primary-prefix] [--waypoints-only] [--egress-waypoints] [--egresses K] [--flows F] [--seed S] [--threads N] [--fallback-search solver|learn] [--reversed] [--order FILE]\n       walk clos-refresh clos:<pods>[:<planes>:<spines>:<tors>] [--spine-planes K] [--spine-swaps R] [--fabric-every M] [--min-paths K] [--threads N] [--fallback-search solver|learn] [--reversed] [--order FILE]"
     );
     ExitCode::from(2)
 }
@@ -171,6 +174,14 @@ fn main() -> ExitCode {
             "--reversed" => reversed = true,
             "--order" if i + 1 < args.len() => {
                 order_file = Some(args[i + 1].clone());
+                i += 1;
+            }
+            "--fallback-search" if i + 1 < args.len() => {
+                opts.fallback_search = match args[i + 1].as_str() {
+                    "solver" => AbSearch::Solver,
+                    "learn" => AbSearch::Learn,
+                    _ => return usage(),
+                };
                 i += 1;
             }
             "--spine-planes" | "--spine-swaps" | "--fabric-every" | "--min-paths"
@@ -293,10 +304,17 @@ fn synthesized(net: &Network, opts: &Options) -> Option<Vec<u32>> {
         t.elapsed()
     );
     if let Some(f) = &out.stats.fallback {
+        // Under the learn search: the components it settled, its dead ends and hand-overs.
+        let learn = f.learn.map_or_else(String::new, |l| {
+            format!(
+                "learn search on {} with {} dead ends and {} hand-overs, ",
+                l.learn_components, l.dead_ends, l.handoffs
+            )
+        });
         println!(
             "synthesize: cyclic stringent rules; the exact search found the order \
              ({} components left by the decomposition, {} settled by the greedy order, \
-             solver on {} with {} rules, {} conflicts, {:.3?})",
+             {learn}solver on {} with {} rules, {} conflicts, {:.3?})",
             f.components,
             f.greedy_components,
             f.solver_components,
