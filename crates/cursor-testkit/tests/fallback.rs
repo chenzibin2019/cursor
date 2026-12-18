@@ -162,8 +162,12 @@ fn build(input: &'static Input) -> Case {
     }
 }
 
-fn opts() -> AbOptions {
-    AbOptions::default()
+/// The solver search (`AbSearch::Solver`, `cursor synth --fallback-search solver`).
+fn solver() -> AbOptions {
+    AbOptions {
+        search: AbSearch::Solver,
+        ..AbOptions::default()
+    }
 }
 
 /// The learn search with the dead-end budget of `cursor synth`.
@@ -306,7 +310,7 @@ fn every_step_is_reached() {
     let mut seen = [false; 4];
     for case in cases() {
         let n = case.net.num_updates();
-        let r = synthesize_ab(&case.db, n, &opts());
+        let r = synthesize_ab(&case.db, n, &solver());
         let s = stats_of(&r);
         let path = path_of(&r);
         eprintln!(
@@ -344,7 +348,7 @@ fn every_step_is_reached() {
         .unwrap();
     let Err(AbError::Unsatisfiable {
         clauses, minimal, ..
-    }) = synthesize_ab(&case.db, case.net.num_updates(), &opts())
+    }) = synthesize_ab(&case.db, case.net.num_updates(), &solver())
     else {
         panic!("{}: an order", case.name)
     };
@@ -397,7 +401,7 @@ fn learn_search_steps() {
     for case in cases() {
         let n = case.net.num_updates();
         let r = synthesize_ab(&case.db, n, &learn());
-        let t = synthesize_ab(&case.db, n, &opts());
+        let t = synthesize_ab(&case.db, n, &solver());
         let (s, st) = (stats_of(&r), stats_of(&t));
         eprintln!(
             "{}: {:?}; {} graphs ({} decomposed, {} candidates; {} under the solver search), \
@@ -487,7 +491,7 @@ fn learn_search_steps() {
 fn orders_are_safe() {
     for case in cases() {
         let n = case.net.num_updates();
-        for opts in [opts(), learn()] {
+        for opts in [solver(), learn()] {
             match synthesize_ab(&case.db, n, &opts) {
                 Ok(o) => {
                     assert_eq!(o.levels.level_of.len(), n);
@@ -514,7 +518,7 @@ fn abilene_verdicts_match_the_exhaustive_search() {
         let net = &case.net;
         let g = Graph::from_network(net);
         let exists = safe_order_exists(net, &g, Options::default().ecmp);
-        for opts in [opts(), learn()] {
+        for opts in [solver(), learn()] {
             let r = synthesize_ab(&case.db, net.num_updates(), &opts);
             assert_eq!(r.is_ok(), exists, "{} ({:?})", case.name, opts.search);
         }
@@ -622,7 +626,7 @@ fn every_setting_gives_the_same_verdict() {
             if !large && case.db.len() > 10_000 {
                 continue;
             }
-            let r = synthesize_ab_tuned(&case.db, n, &opts(), tuning);
+            let r = synthesize_ab_tuned(&case.db, n, &solver(), tuning);
             let s = stats_of(&r);
             solver_runs += s.solver_components;
             if *is_eager {
@@ -857,7 +861,7 @@ fn pipeline_runs_the_fallback() {
     let (mut ordered, mut none) = (0, 0);
     for case in cases().iter().filter(picked) {
         let (net, n) = (&case.net, case.net.num_updates());
-        for (search, ab) in [(AbSearch::Solver, opts()), (AbSearch::Learn, learn())] {
+        for (search, ab) in [(AbSearch::Solver, solver()), (AbSearch::Learn, learn())] {
             let name = &format!("{} ({search:?})", case.name);
             let options = Options {
                 fallback_search: search,
@@ -964,7 +968,7 @@ fn verdicts_match_an_external_smt_solver() {
             .output()
             .unwrap();
         let verdict = String::from_utf8_lossy(&out.stdout).trim().to_string();
-        let ours = synthesize_ab(&case.db, n, &opts()).is_ok();
+        let ours = synthesize_ab(&case.db, n, &solver()).is_ok();
         match verdict.as_str() {
             "sat" => sat += 1,
             "unsat" => unsat += 1,

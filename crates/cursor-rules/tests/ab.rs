@@ -5,8 +5,12 @@
 
 use cursor_rules::*;
 
-fn opts() -> AbOptions {
-    AbOptions::default()
+/// The solver search (`AbSearch::Solver`).
+fn solver() -> AbOptions {
+    AbOptions {
+        search: AbSearch::Solver,
+        ..AbOptions::default()
+    }
 }
 
 fn learn() -> AbOptions {
@@ -120,7 +124,7 @@ fn permutations(n: usize) -> Vec<Vec<u32>> {
 /// The same under both searches: no search runs on these, or the greedy order settles them.
 #[test]
 fn input_handling() {
-    for opts in [opts(), learn()] {
+    for opts in [solver(), learn()] {
         let mut db = ClauseDb::new();
         db.push(&[Lit::pos(0), Lit::neg(1)], 0);
         db.push(&[Lit::pos(0), Lit::pos(1)], 1);
@@ -242,7 +246,7 @@ fn learn_search_cases() {
         ),
         (1, 0, 0, 1, 0, 0, 3)
     );
-    assert_eq!(synthesize_ab(&db, 4, &opts()).unwrap().levels, o.levels);
+    assert_eq!(synthesize_ab(&db, 4, &solver()).unwrap().levels, o.levels);
     // With one dead end allowed, the solver takes over from the stuck candidate (1, then the
     // rest ascending) and finds the same order; nothing learnt is handed over.
     let capped = AbOptions {
@@ -332,7 +336,7 @@ fn learn_search_cases() {
         let pos = |u: u32| p.iter().position(|&v| v == u).unwrap();
         assert!(pos(0).min(pos(1)) > pos(2).min(pos(3)), "{p:?}");
     }
-    for opts in [opts(), learn()] {
+    for opts in [solver(), learn()] {
         let o = synthesize_ab(&db, 4, &opts).unwrap();
         assert_eq!(o.levels.levels, [[2], [0], [3], [1]]);
         assert_eq!(

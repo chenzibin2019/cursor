@@ -1,7 +1,10 @@
 #!/usr/bin/env bash
 # Evaluates the fallback on the A-B rules on generated scenarios (README, "The fallback on the
 # A-B rules"): how many inputs have cyclic stringent rules, which step settles them, and how
-# much of each rule set reaches the solver.
+# much of each rule set reaches the solver. The fallback runs its solver search
+# (`--fallback-search solver`, the paper's SMT fallback), with which the README's tables were
+# measured; the learn search, the default, is measured by eval/eval.py learn and
+# eval/fallback_compare.py.
 #
 # Usage: scripts/fallback.sh igp|bgp
 #   igp  double-igp and halve-igp on abilene, ba:50:2 and ba:100:3 with 1, 5, 10, 20 and 50
@@ -67,7 +70,7 @@ if [ "${1:-}" = "--one" ]; then
     fi
     code=0
     timeout "$FALLBACK_LIMIT" "$FALLBACK_CURSOR" synth "$dir/in.json" --summary \
-        -o "$dir/out.json" 2>"$dir/synth.err" || code=$?
+        --fallback-search solver -o "$dir/out.json" 2>"$dir/synth.err" || code=$?
     line="$(grep '^summary' "$dir/synth.err" || true)"
     if [ -z "$line" ]; then
         # Stopped by the time limit (124) or before the summary was printed.

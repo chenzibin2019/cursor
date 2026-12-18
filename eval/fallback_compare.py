@@ -8,12 +8,12 @@ synthesis gives no order and the fallback runs: their outcome is decomposition, 
 none or conflict-budget (2,834 inputs). Each is generated again and given to `cursor synth` under
 both searches of the fallback:
 
-  solver  --fallback-search solver, the default: the CDCL solver with "the chosen order pairs
-          have no cycle" as its theory, on the rules that the greedy order violates (the
-          paper's SMT fallback, built in)
-  learn   --fallback-search learn: the graph-based search, Kahn's loop on the A-B rules that
-          learns a new A-B rule at every dead end and tries the next dependency graph (the
-          solver takes a component over after --max-dead-ends, 1,000 by default)
+  solver  --fallback-search solver: the CDCL solver with "the chosen order pairs have no
+          cycle" as its theory, on the rules that the greedy order violates (the paper's SMT
+          fallback, built in; the default when this comparison ran)
+  learn   --fallback-search learn, the default now: the graph-based search, Kahn's loop on the
+          A-B rules that learns a new A-B rule at every dead end and tries the next dependency
+          graph (the solver takes a component over after --max-dead-ends, 1,000 by default)
 
 Timing: --reps rounds per input (3); each round runs both searches, and the search that goes
 first alternates from round to round. An input whose first round has a run over --slow seconds

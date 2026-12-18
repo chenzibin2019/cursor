@@ -35,8 +35,8 @@ Output (one JSON object, compact):
   fallback    only when the fallback found the order: its deterministic counters, from the
               rules to what the solver was given (rule_updates, components, component_updates,
               component_rules, greedy_components, solver_components, solver_updates,
-              solver_rules, solver_rounds, conflicts); with --fallback-search learn also
-              `learn`: the dependency graphs explored before the order (graphs, decomposed,
+              solver_rules, solver_rounds, conflicts); with the learn search (the default)
+              also `learn`: the dependency graphs explored before the order (graphs, decomposed,
               candidates) and the learn search's counters (learn_components, dead_ends,
               learnt_rules, learnt_a_updates, learnt_b_updates, proof_rules, handoffs,
               learn_rounds, activated_rules, mirrored)
@@ -98,14 +98,17 @@ pub struct SynthArgs {
     /// instead of searching exactly on the order rules.
     #[arg(long)]
     pub no_fallback: bool,
-    /// Largest number of solver conflicts the exact search may spend; 0 means no limit.
+    /// Largest number of conflicts the CDCL solver of the exact search may spend (with
+    /// --fallback-search solver, or on a component that the learn search hands over); 0 means no
+    /// limit.
     #[arg(long, value_name = "N", default_value_t = Options::default().max_conflicts)]
     pub max_conflicts: u64,
-    /// How the fallback goes on when the greedy order of a cyclic component is stuck: `solver`
-    /// (the default) gives the CDCL solver the rules that the candidate order violates; `learn`
-    /// runs the level-based synthesis's own loop on the order rules and learns a new rule at
-    /// every dead end, with the solver only when --max-dead-ends runs out. Both are exact and
-    /// give the same verdicts. Given explicitly, --summary adds a `search` line.
+    /// How the fallback goes on when the greedy order of a cyclic component is stuck: `learn`
+    /// (the default) runs the level-based synthesis's own loop on the order rules and learns a
+    /// new rule at every dead end, with the solver only when --max-dead-ends runs out; `solver`
+    /// gives the CDCL solver the rules that the candidate order violates (the paper's SMT
+    /// fallback). Both are exact and give the same verdicts. Given explicitly, --summary adds a
+    /// `search` line.
     #[arg(long, value_name = "SEARCH", value_enum)]
     pub fallback_search: Option<FallbackSearch>,
     /// Dead ends per cyclic component that the learn search may meet before the solver takes
@@ -343,7 +346,7 @@ fn run_inner(args: &SynthArgs, summary: &mut Summary) -> Result<(), Failure> {
         max_conflicts: args.max_conflicts,
         fallback_search: args
             .fallback_search
-            .map_or(AbSearch::Solver, AbSearch::from),
+            .map_or(Options::default().fallback_search, AbSearch::from),
         max_dead_ends: args.max_dead_ends,
         igp_order: args.igp_order.into(),
         igp_refine: !args.no_igp_refine,

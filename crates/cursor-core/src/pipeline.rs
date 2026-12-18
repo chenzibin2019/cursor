@@ -75,11 +75,12 @@ pub struct Options {
     /// ([`Error::NoSafeOrder`]). Off, a cycle is [`Error::NoStringentOrder`]. [`analyze`]
     /// ignores it.
     pub fallback: bool,
-    /// Conflict budget of the exact search; 0 means no limit. A count, not a time, so that the
+    /// Conflict budget of the CDCL solver in the exact search (the solver search, or a component
+    /// that the learn search hands over); 0 means no limit. A count, not a time, so that the
     /// outcome does not depend on the machine ([`Error::SearchBudget`]).
     pub max_conflicts: u64,
     /// How the exact search goes on when the greedy order of a cyclic component is stuck: the
-    /// CDCL solver, or the learn search ([`AbSearch`]). Same verdicts either way.
+    /// learn search (the default), or the CDCL solver ([`AbSearch`]). Same verdicts either way.
     #[serde(serialize_with = "serialize_search")]
     pub fallback_search: AbSearch,
     /// With [`AbSearch::Learn`]: dead ends per component before the solver takes over; 0 means
@@ -127,7 +128,7 @@ impl Default for Options {
             egress_waypoints: false,
             fallback: true,
             max_conflicts: 1_000_000,
-            fallback_search: AbSearch::Solver,
+            fallback_search: AbSearch::Learn,
             max_dead_ends: 1_000,
             igp_order: igp::VarOrder::Boundary,
             igp_refine: true,

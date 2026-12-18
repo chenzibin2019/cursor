@@ -2,17 +2,20 @@
 //! stringent rules are cyclic.
 //!
 //! An order of the updates is safe iff it satisfies the A-B rule `min pos(N) < max pos(P)` of
-//! every clause. Deciding that is NP-complete in general, so the search is a lazy SMT solver: a
-//! CDCL core (`crate::sat`) over the hub encoding, with acyclicity of the chosen edges as the
-//! theory (`crate::acyclic`). Before it, the stringent graph is decomposed into strongly
-//! connected components, which settles every rule that is not internal to one component, a
-//! greedy order settles what it can, and the solver gets only the rules that the current
-//! candidate order violates.
+//! every clause. Deciding that is NP-complete in general, so the search is exact and exponential
+//! in the worst case. First the stringent graph is decomposed into strongly connected
+//! components, which settles every rule that is not internal to one component, and a greedy
+//! order settles what it can. Then one of two searches goes on ([`AbSearch`]):
 //!
-//! [`AbSearch::Learn`] searches without the solver: the greedy order is Kahn's loop on the A-B
-//! rules, and at each dead end the updates that wait only for each other (a knot of the waiting
-//! graph) give a new A-B rule that every safe order satisfies. The loop restarts with it, until
-//! an order comes out or a learnt rule has no `P` side, which proves that there is none.
+//! [`AbSearch::Learn`], the default, searches without the solver: the greedy order is Kahn's
+//! loop on the A-B rules, and at each dead end the updates that wait only for each other (a knot
+//! of the waiting graph) give a new A-B rule that every safe order satisfies. The loop goes on
+//! with it, until an order comes out or a learnt rule has no `P` side, which proves that there
+//! is none; after `max_dead_ends` dead ends the solver takes the component over.
+//!
+//! [`AbSearch::Solver`] is a lazy SMT solver: a CDCL core (`crate::sat`) over the hub encoding,
+//! with acyclicity of the chosen edges as the theory (`crate::acyclic`), which gets only the
+//! rules that the current candidate order violates.
 
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap};
@@ -26,11 +29,13 @@ use crate::synth::{check_sequence, contradictory, CheckError, Levels};
 /// Options of the exact search.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct AbOptions {
-    /// Stop after this many solver conflicts in total; 0 means no limit. The bound is a count,
+    /// Stop after this many solver conflicts in total (under [`AbSearch::Solver`], or on the
+    /// components that the learn search hands over); 0 means no limit. The bound is a count,
     /// not a time, so that the outcome does not depend on the machine. A conflict at decision
     /// level 0 completes a proof and is reported even when it is one beyond the limit.
     pub max_conflicts: u64,
-    /// How an irreducible component is searched once its greedy order is stuck.
+    /// How an irreducible component is searched once its greedy order is stuck (by default the
+    /// learn search).
     pub search: AbSearch,
     /// With [`AbSearch::Learn`]: dead ends per component before the solver takes over from the
     /// last candidate order; 0 means no limit. A count, like `max_conflicts`.
@@ -45,11 +50,13 @@ pub struct AbOptions {
 /// are exact and give the same verdicts; the orders found and the rules named can differ.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum AbSearch {
-    /// The CDCL solver with the acyclicity theory, on the rules the candidate order violates.
-    #[default]
+    /// The CDCL solver with the acyclicity theory, on the rules the candidate order violates
+    /// (the paper's SMT fallback; `cursor synth --fallback-search solver`).
     Solver,
-    /// Kahn's loop on the A-B rules, learning an A-B rule at every dead end (design.md, section
-    /// 5, "The learn search"); the solver takes over only when `max_dead_ends` runs out.
+    /// The default: Kahn's loop on the A-B rules, learning an A-B rule at every dead end
+    /// (design.md, section 5, "The learn search"); the solver takes over only when
+    /// `max_dead_ends` runs out.
+    #[default]
     Learn,
 }
 

@@ -50,6 +50,13 @@ Abilene, power-law and Topology Zoo topologies); no rule set is built by hand.
 Times: the engine time is `cursor synth`'s own measurement of the synthesis (the `--summary`
 line); the whole run is the wall time of the process, measured here; peak memory is the
 process's maximum resident set size. Run experiments one at a time on an otherwise idle machine.
+
+The fallback's search: the runs recorded in eval/results that name no search ran the solver
+search (--fallback-search solver), the default when they ran; the learn search is the default
+since. The experiments that name no search (corpus, fallback, scale, igp-scale, smt, smoke) keep
+the solver search (RECORDED_SEARCH), in their runs and in the walks that synthesize their own
+order, so that they reproduce those results; corpus-learn, corpus-unlimited and learn name
+theirs.
 """
 
 import argparse
@@ -107,6 +114,8 @@ CYCLIC = ["decomposition", "greedy", "learn", "solver", "none", "conflict-budget
 NOT_ANALYSED = ["cube-budget", "node-budget", "time-cap", "memory-cap", "signal", "error"]
 
 SAFETY_CAP = 600.0  # seconds; the budgets end every run measured so far long before this
+# The search of the fallback in the experiments that name none (module docstring).
+RECORDED_SEARCH = ["--fallback-search", "solver"]
 CORPUS_CAP = 60.0  # seconds per corpus input, the limit of scripts/fallback.sh
 # corpus-unlimited: cubes and conflicts without limit (memory runs out long before 10^12 cubes),
 # the node budget four times the default on the default threads, and on one thread eight times.
@@ -415,6 +424,8 @@ def synthesize(instance, tmp, flags, cap=SAFETY_CAP, stats=True, out=None, rss_c
     out = out or tmp / "out.json"
     if out.exists():
         out.unlink()
+    if "--fallback-search" not in flags:
+        flags = [*flags, *RECORDED_SEARCH]
     cmd = [str(CURSOR), "synth", str(instance), "--summary", "-o", str(out), *flags]
     if stats:
         cmd.append("--stats")
@@ -530,6 +541,8 @@ def walk(inp, reversed_=False, order=None, cap=1800.0):
         cmd.append("--reversed")
     if order is not None:
         cmd += ["--order", str(order)]
+    else:
+        cmd += RECORDED_SEARCH
     with tempfile.TemporaryFile("w+") as fo:
         r = run_process(cmd, cap=cap, stdout=fo, stderr=subprocess.STDOUT)
         fo.seek(0)

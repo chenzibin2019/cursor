@@ -8,17 +8,22 @@
 #   REPS (environment, default 3): runs per cell; the smallest time is printed.
 #   LIMIT (environment, default 600): seconds after which a run is stopped (`timeout`).
 #   SWAPS2_MAX (environment, default 128): largest number of pods for the second column.
+#   SEARCH (environment, default solver): the fallback's search (`synth --fallback-search`). The
+#   README's tables were measured with the solver search, the default then; `cursor synth` now
+#   runs the learn search by default (SEARCH=learn).
 #
 # Columns: pods, routers, updates of the default refresh, rack pairs (property instances), then
 # for each refresh the number of rules, the engine time in seconds (`synth --summary`), and the
-# step of the exact search that settled the order (`greedy` or `solver`). A cell whose run does
-# not exit with 0 shows `exit:<code>`.
+# step of the exact search that settled the order (`greedy`, `learn` or `solver`; `solver` also
+# when the learn search handed the component over). A cell whose run does not exit with 0 shows
+# `exit:<code>`.
 set -euo pipefail
 
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 reps="${REPS:-3}"
 limit="${LIMIT:-600}"
 swaps2_max="${SWAPS2_MAX:-128}"
+search="${SEARCH:-solver}"
 if [ "$#" -gt 0 ]; then
     sizes=("$@")
 else
@@ -49,8 +54,8 @@ cell() {
     props="$(sed -n 's/.* \([0-9]*\) property entries.*/\1/p' "$tmp/gen.err")"
     for _ in $(seq "$reps"); do
         code=0
-        timeout "$limit" "$cursor" synth "$tmp/instance.json" --summary -o "$tmp/out.json" \
-            2>"$tmp/synth.err" || code=$?
+        timeout "$limit" "$cursor" synth "$tmp/instance.json" --summary \
+            --fallback-search "$search" -o "$tmp/out.json" 2>"$tmp/synth.err" || code=$?
         line="$(grep '^summary' "$tmp/synth.err" || true)"
         if [ -n "$line" ]; then
             IFS=$'\t' read -r _ routers updates rules _ _ s step _ <<<"$line"
