@@ -67,8 +67,10 @@ RESULT_COLUMNS = [
                 "safe order exists (exit 5); conflict-budget: the fallback's conflict budget; "
                 "cube-budget, node-budget: a budget of the analysis (exit 1); time-cap: over the "
                 "time limit (60 s per corpus input; corpus_unlimited.csv: still running at the "
-                "limit of its pass, cap_s, and not yet run in the next); memory-cap (corpus_unlimited.csv): stopped "
-                "at the resident-memory limit; signal: died of a signal it was not sent; "
+                "limit of its pass, cap_s, and not yet run in the next); memory-cap "
+                "(corpus_unlimited.csv): stopped at the resident-memory limit, 12.5 GiB (13 GiB "
+                "until 18 December 2026, 05:00 UTC), or ended by the kernel's OOM killer first "
+                "(oom_kill); signal: died of a signal it was not sent; "
                 "unsafe-end: the end configuration is unsafe (exit 3); n/a: cursor gen cannot "
                 "build the input; error: anything else"),
     ("code", "exit code of cursor synth (empty when stopped at the time or memory limit)"),
@@ -102,6 +104,10 @@ RESULT_COLUMNS = [
     ("tasks_at_stop", "corpus_unlimited.csv: for a run stopped at the time or memory limit, its "
                       "threads then (1: past the analysis's thread pool, normalizing the rules "
                       "or in the fallback)"),
+    ("oom_kill", "corpus_unlimited.csv, corpus_end_to_end.csv: for memory-cap, true when the "
+                 "kernel's OOM killer ended the run, its memory growing faster than the "
+                 "watchdog looks, when the container's 13.35 GiB for the harness and its runs "
+                 "ran out (its threads then as the watchdog last saw them, no stack sample)"),
     ("phase_at_stop", "corpus_unlimited.csv, corpus_end_to_end.csv: for a run stopped at the "
                       "time or memory limit, where it was: analysis (more than one thread), "
                       "and past it, by a stack sample, normalize (removing the rules that "
@@ -113,8 +119,8 @@ RESULT_COLUMNS = [
                                "budget or the memory, again on one thread with 2^28 nodes; "
                                "still running at the limit of its pass, again from the start "
                                "with the next limit (600 s, 3600 s, 21600 s, none). Each with "
-                               "its outcome, wall_s, rss_kb, threads, cap_s, tasks_at_stop and "
-                               "phase_at_stop"),
+                               "its outcome, wall_s, rss_kb, threads, cap_s, tasks_at_stop, "
+                               "phase_at_stop and oom_kill"),
     ("same_order", "learn.csv: both searches of the fallback returned the same sequence"),
 ]
 

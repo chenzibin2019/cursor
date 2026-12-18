@@ -23,19 +23,20 @@ Abilene, power-law and Topology Zoo topologies); no rule set is built by hand.
              limits: no cube or conflict limit, and the node budget at 2^27 (four times the
              default; it also decides when an IGP task collects garbage, so it cannot go away).
              Only the machine's memory bounds a run: a watchdog stops a run whose resident
-             memory passes --rss-cap-gib. In passes, so that no input holds up the others: the
-             first gives every input --first-cap seconds (600), cheapest first (the inputs over
-             the cube budget, then over the node budget, then over the time limit); each later
-             pass runs every input still running at the last pass's limit again, from the
-             start, with the next limit of --late-caps (1 h, then 6 h, then none). In each,
-             those stopped in the analysis come first, then those stopped while normalizing the
-             rules, and those stopped in the exact search of the fallback, which can take
-             exponential time, last. After each pass, a run that ended over the node budget or
-             the memory runs once more, with that pass's limit, on one thread with a budget of
-             2^28, so that its largest task has the memory to itself. Where a stopped run was
-             comes from its thread count (one thread left: past the analysis) and, past the
-             analysis, from a stack sample by gdb, when there is one. A record that replaces
-             another lists the earlier attempts.
+             memory passes --rss-cap-gib, or the kernel's OOM killer does when the run's memory
+             grows faster than the watchdog looks (both "memory-cap"). In passes, so that no
+             input holds up the others: the first gives every input --first-cap seconds (600),
+             cheapest first (the inputs over the cube budget, then over the node budget, then
+             over the time limit); each later pass runs every input still running at the last
+             pass's limit again, from the start, with the next limit of --late-caps (1 h, then
+             6 h, then none). In each, those stopped in the analysis come first, then those
+             stopped while normalizing the rules, and those stopped in the exact search of the
+             fallback, which can take exponential time, last. After each pass, a run that ended
+             over the node budget or the memory runs once more, with that pass's limit, on one
+             thread with a budget of 2^28, so that its largest task has the memory to itself.
+             Where a stopped run was comes from its thread count (one thread left: past the
+             analysis) and, past the analysis, from a stack sample by gdb, when there is one. A
+             record that replaces another lists the earlier attempts.
   fallback   E3. Every corpus input whose stringent rules are cyclic, again: timed runs, the
              rule list (which property instances the cycles come from), Z3 on the paper's
              formula (--z3) and a concrete walk of the order (test code that the tool does not
@@ -64,6 +65,7 @@ import platform
 import re
 import resource
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -104,8 +106,9 @@ FLOWS = [1, 2, 3, 5, 10, 20]
 
 # What a run can end with. The first group has a rule set; the order outcomes are those with an
 # order. "conflict-budget" is the fallback's own budget; the others under "not analysed" stop
-# before there is a rule set ("memory-cap": the watchdog of corpus-unlimited stopped the run;
-# "signal": the run died of a signal it was not sent here, as when the kernel runs out of memory).
+# before there is a rule set ("memory-cap": the watchdog of corpus-unlimited stopped the run, or
+# the kernel's OOM killer did when its memory grew faster than the watchdog looks; "signal": the
+# run died of another signal it was not sent here).
 ORDER = ["stringent", "decomposition", "greedy", "learn", "solver"]
 CYCLIC = ["decomposition", "greedy", "learn", "solver", "none", "conflict-budget"]
 NOT_ANALYSED = ["cube-budget", "node-budget", "time-cap", "memory-cap", "signal", "error"]
@@ -120,10 +123,15 @@ UNLIMITED_NODES = 2**27
 UNLIMITED_NODES_ONE_THREAD = 2**28
 UNLIMITED_FIRST_CAP = SAFETY_CAP  # seconds per input in the first pass of corpus-unlimited
 UNLIMITED_LATE_CAPS = (3600.0, 21600.0, 0.0)  # the later passes' limits (0: none)
-RSS_CAP_GIB = 13.0  # of the 16 GB of the machine the rerun ran on
+# The container of the rerun gives the harness and its runs 13.35 GiB together (of the 16 GB of
+# the machine). The cap stays far enough below that for the watchdog, which looks every
+# WATCH_S, to stop a run whose table doubles at memory speed before the kernel's OOM killer
+# does: at 13 GiB it did not, three times (13.0 until 18 December 2026, 05:00 UTC).
+RSS_CAP_GIB = 12.5
+WATCH_S = 0.02
 # What an attempt that a later record replaces keeps of itself (corpus-unlimited).
 ATTEMPT_KEYS = ("outcome", "wall_s", "rss_kb", "threads", "cap_s", "tasks_at_stop",
-                "phase_at_stop")
+                "phase_at_stop", "oom_kill")
 # Where a stopped `cursor synth` past its analysis was, by the functions on its stack: the first
 # phase with a function there (see synthesize_with in crates/cursor-core/src/pipeline.rs).
 STACK_PHASES = (
@@ -265,20 +273,50 @@ def stack_phase(pid):
                 "other")
 
 
+def uptime():
+    """Seconds since boot, the clock of the kernel's log."""
+    with open("/proc/uptime") as f:
+        return float(f.read().split()[0])
+
+
+KILLED_RE = re.compile(r"^\[\s*([0-9.]+)\].*\bKilled process (\d+) \(", re.M)
+
+
+def oom_killed(pid, since):
+    """Whether the kernel's OOM killer ended process `pid`, started at `since` (uptime): its log
+    says so (pids repeat, hence the time)."""
+    try:
+        text = subprocess.run(["dmesg"], stdin=subprocess.DEVNULL, capture_output=True,
+                              text=True, timeout=60).stdout
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return any(int(m.group(2)) == pid and float(m.group(1)) >= since - 30
+               for m in KILLED_RE.finditer(text))
+
+
 def run_process(cmd, cap=None, mem_bytes=None, stdout=None, stderr=None, cwd=ROOT,
                 rss_cap_kb=None, probe=False):
     """Runs `cmd` to completion and returns its exit code (None when stopped by `cap` seconds or
     by `rss_cap_kb` of resident memory; `stopped` says which, and `tasks_at_stop` how many
     threads the process had then), its wall time (of a stopped run: until the stop) and its
-    peak resident set size in KiB. With `probe`, a stopped run with one thread left is sampled
-    first (`phase_at_stop`, stack_phase). stdout and stderr go to the given open files, or
-    nowhere."""
+    peak resident set size in KiB. With `rss_cap_kb`, a run that the kernel's OOM killer ends
+    (its memory grew faster than the watchdog looks) counts as stopped at the memory too
+    (`oom_kill`; its threads as the watchdog last saw them). With `probe`, a stopped run with
+    one thread left is sampled first (`phase_at_stop`, stack_phase). stdout and stderr go to
+    the given open files, or nowhere."""
     preexec = None
-    if mem_bytes:
+    if mem_bytes or rss_cap_kb:
         def preexec():
-            resource.setrlimit(resource.RLIMIT_AS, (mem_bytes, mem_bytes))
+            if mem_bytes:
+                resource.setrlimit(resource.RLIMIT_AS, (mem_bytes, mem_bytes))
+            if rss_cap_kb:
+                # Out of memory, the kernel ends the run and not the harness.
+                with open("/proc/self/oom_score_adj", "w") as f:
+                    f.write("1000")
     lock = threading.Lock()
-    state = {"done": False, "killed": None, "tasks": None, "phase": None, "stop": None}
+    state = {"done": False, "killed": None, "tasks": None, "phase": None, "stop": None,
+             "seen_tasks": None, "oom": False}
+    since = uptime()
     t0 = time.perf_counter()
     p = subprocess.Popen(cmd, cwd=cwd, stdin=subprocess.DEVNULL,
                          stdout=stdout if stdout else subprocess.DEVNULL,
@@ -289,6 +327,12 @@ def run_process(cmd, cap=None, mem_bytes=None, stdout=None, stderr=None, cwd=ROO
             if not state["done"] and not state["killed"]:
                 state["killed"] = why
                 state["stop"] = time.perf_counter()
+                # Stopped first: a run over the memory limit grows no further while it is
+                # sampled.
+                try:
+                    os.kill(p.pid, signal.SIGSTOP)
+                except OSError:
+                    pass
                 # cursor synth runs its analysis on a thread pool that it drops afterwards: one
                 # thread left means the run was past the analysis (normalizing the rules, or in
                 # the fallback).
@@ -316,7 +360,11 @@ def run_process(cmd, cap=None, mem_bytes=None, stdout=None, stderr=None, cwd=ROO
                 if resident_kb(p.pid) > rss_cap_kb:
                     kill("memory")
                     return
-                time.sleep(0.2)
+                try:
+                    state["seen_tasks"] = len(os.listdir(f"/proc/{p.pid}/task"))
+                except OSError:
+                    pass
+                time.sleep(WATCH_S)
 
         watchdog = threading.Thread(target=watch, daemon=True)
         watchdog.start()
@@ -331,9 +379,15 @@ def run_process(cmd, cap=None, mem_bytes=None, stdout=None, stderr=None, cwd=ROO
     if watchdog:
         watchdog.join()
     p.returncode = os.waitstatus_to_exitcode(status)
+    if (rss_cap_kb and not state["killed"] and p.returncode == -signal.SIGKILL
+            and oom_killed(p.pid, since)):
+        state.update(killed="memory", oom=True, tasks=state["seen_tasks"])
+        if probe and (state["tasks"] or 0) > 1:
+            state["phase"] = "analysis"
     code = None if state["killed"] else p.returncode
     return {"code": code, "wall_s": wall, "rss_kb": usage.ru_maxrss, "stopped": state["killed"],
-            "tasks_at_stop": state["tasks"], "phase_at_stop": state["phase"]}
+            "tasks_at_stop": state["tasks"], "phase_at_stop": state["phase"],
+            "oom_kill": state["oom"]}
 
 
 GEN_RE = re.compile(
@@ -453,9 +507,10 @@ def synthesize(instance, tmp, flags, cap=SAFETY_CAP, stats=True, out=None, rss_c
     """One `cursor synth` run. Returns the summary fields, the outcome, the process's wall time
     and peak memory, the phase times and counters (`--stats`) and, for no-order results, the
     conflicting rules that the message lists. With `rss_cap_kb` a run over that resident memory
-    is stopped ("memory-cap"), and one that dies of a signal is recorded ("signal") rather
-    than ending the experiment. With `probe`, a stopped run records where it was
-    (`phase_at_stop`: analysis, normalize, fallback, levels, check or other)."""
+    is stopped ("memory-cap"; `oom_kill` when the kernel's OOM killer ended it first), and one
+    that dies of another signal is recorded ("signal") rather than ending the experiment. With
+    `probe`, a stopped run records where it was (`phase_at_stop`: analysis, normalize,
+    fallback, levels, check or other)."""
     out = out or tmp / "out.json"
     if out.exists():
         out.unlink()
@@ -472,6 +527,8 @@ def synthesize(instance, tmp, flags, cap=SAFETY_CAP, stats=True, out=None, rss_c
         res["tasks_at_stop"] = r["tasks_at_stop"]
     if r["stopped"] and r["phase_at_stop"]:
         res["phase_at_stop"] = r["phase_at_stop"]
+    if r["oom_kill"]:
+        res["oom_kill"] = True
     if summary:
         res.update({k: v for k, v in summary.items() if k != "code"})
     search = parse_search(text)
@@ -1267,7 +1324,8 @@ def main():
                     f"{' '.join(f'{c:g}' for c in UNLIMITED_LATE_CAPS)})")
     ap.add_argument("--rss-cap-gib", type=float, default=RSS_CAP_GIB,
                     help="corpus-unlimited: resident memory a run may reach before it is "
-                    f"stopped ({RSS_CAP_GIB:g})")
+                    f"stopped ({RSS_CAP_GIB:g}; leave room for a table that doubles below the "
+                    "memory the container allows)")
     ap.add_argument("--undecided", action="store_true",
                     help="corpus-learn: also the inputs the corpus run did not decide (a budget "
                     "or the time limit hit first); they keep the time limit")

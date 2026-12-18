@@ -599,9 +599,11 @@ def corpus_unlimited_tables(learned, unlimited, corpus):
     one_thread = [r for r in unlimited if tried(r, ("node-budget", "memory-cap", "signal"))]
     uncapped = [r for r in unlimited if tried(r, ("time-cap",))]
     note = ("No cube or conflict limit, the node budget at 2^27 on the default threads; only the "
-            "memory of the machine bounds a run (*memory*: stopped at the resident-memory "
-            "limit). Every input had 10 min in a first pass; those still running then run "
-            "again from the start with 1 h, then 6 h, then without a time limit. *Time*: "
+            "memory of the machine bounds a run (*memory*: stopped at 12.5 GiB of resident "
+            "memory, 13 GiB until 18 December 2026, 05:00 UTC, or ended by the kernel's OOM "
+            "killer first when the container's 13.35 GiB ran out). Every input had 10 min in "
+            "a first pass; those still running then run again from the start with 1 h, then "
+            "6 h, then without a time limit. *Time*: "
             "engine time of the inputs with an order or a proof.")
     for rs, what in ((one_thread, "over the node budget or the memory ran again on one thread "
                                   "with 2^28 nodes"),
