@@ -27,7 +27,7 @@ process's wall time is measured here. The report uses the median over the rounds
   python3 eval/fallback_compare.py run      runs the inputs not yet in
                                             eval/results/fallback-compare.jsonl (resumable)
   python3 eval/fallback_compare.py report   eval/results/fallback-compare.csv, the tables (on
-                                            standard output) and the figure in eval/figures
+                                            standard output) and the figures in eval/figures
                                             (needs matplotlib)
 """
 
@@ -658,6 +658,125 @@ def figure_size(rows, band, path):
     plt.close(fig)
 
 
+def figure_total(rows, path):
+    """The fallback time of the inputs that reach a search, summed from the smallest search to the
+    largest, under both fallbacks."""
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+    from matplotlib import ticker
+
+    ink, ink2, grid, axis, surface = "#191919", "#666666", "#e7e7e7", "#c2c2c2", "#ffffff"
+    # Emphasis: the graph-based fallback in the accent blue, the SMT fallback as the gray
+    # reference; both are named at their ends.
+    graph_c, smt_c = "#257de0", "#8f8f8f"
+    diff = sorted((r for r in rows if r["group"] != "same" and r["component_rules"]),
+                  key=lambda r: (r["component_rules"], r["smt_fallback_ms"]))
+    if not diff:
+        return
+    xs = [r["component_rules"] for r in diff]
+    xlo, xhi = min(xs) / 1.4, max(xs) * 1.7
+    # A step up at each input's size: the time summed over the inputs up to that size.
+    steps = [xlo] + xs
+    sums = {}
+    for key in ("smt_fallback_ms", "graph_fallback_ms"):
+        acc = [0.0]
+        for r in diff:
+            acc.append(acc[-1] + r[key])
+        sums[key] = acc
+    smt, graph = sums["smt_fallback_ms"], sums["graph_fallback_ms"]
+    top = smt[-1]
+
+    plt.rcParams.update({"font.family": "DejaVu Sans", "font.size": 9})
+    fig, ax = plt.subplots(figsize=(8.0, 5.0), dpi=200)
+    ax.fill_between(steps, graph, smt, step="post", color=graph_c, alpha=0.10, lw=0, zorder=1)
+    line = dict(drawstyle="steps-post", lw=2.2, solid_capstyle="round",
+                solid_joinstyle="round")
+    ax.plot(steps, smt, color=smt_c, zorder=3, **line)
+    ax.plot(steps, graph, color=graph_c, zorder=4, **line)
+    for y, c in ((smt[-1], smt_c), (graph[-1], graph_c)):
+        ax.plot([xs[-1]], [y], ls="", marker="o", ms=6.5, color=c, mec=surface, mew=1.5,
+                zorder=5, clip_on=False)
+    ax.set_xscale("log")
+    ax.set_xlim(xlo, xhi)
+    ax.set_ylim(0, top * 1.08)
+    decades = [10 ** e for e in range(0, 8) if xlo <= 10 ** e <= xhi]
+    ax.xaxis.set_major_locator(ticker.FixedLocator(decades))
+    ax.xaxis.set_major_formatter(ticker.FuncFormatter(lambda v, _: f"{v:,.0f}"))
+    ax.xaxis.set_minor_formatter(ticker.NullFormatter())
+    ax.yaxis.set_major_locator(ticker.MaxNLocator(nbins=8, steps=[1, 2, 5, 10]))
+    ax.yaxis.set_major_formatter(ticker.FuncFormatter(lambda v, _: f"{v:,.0f}"))
+    ax.grid(True, axis="y", color=grid, lw=0.6)
+    ax.set_axisbelow(True)
+    for side in ("top", "right", "left"):
+        ax.spines[side].set_visible(False)
+    ax.spines["bottom"].set_color(axis)
+    ax.tick_params(colors=ink2, which="both", length=3)
+    ax.tick_params(axis="y", length=0)
+    ax.set_xlabel("Size of the search: rules left to order after the decomposition (log scale)",
+                  color=ink2)
+    ax.set_ylabel("Cumulative fallback time (ms)", color=ink2)
+    # Each fallback named at its end, outside the plot, and the ratio of the two ends between.
+    for y, name in ((smt[-1], "SMT fallback"), (graph[-1], "Graph-based fallback")):
+        ax.annotate(f"{name}\n{fmt_ms(y)}", xy=(1.0, y), xycoords=("axes fraction", "data"),
+                    xytext=(16, 0), textcoords="offset points", ha="left", va="center",
+                    color=ink, fontsize=9.5, linespacing=1.4, annotation_clip=False)
+    ax.annotate("", xy=(1.0, graph[-1]), xycoords=("axes fraction", "data"),
+                xytext=(1.0, smt[-1]), textcoords=("axes fraction", "data"),
+                arrowprops=dict(arrowstyle="<->", color=ink2, lw=0.9, shrinkA=7, shrinkB=7),
+                annotation_clip=False)
+    ax.annotate(f"{graph[-1] / smt[-1]:.2f}\u00d7 the time", xy=(1.0, (smt[-1] + graph[-1]) / 2),
+                xycoords=("axes fraction", "data"), xytext=(9, 0), textcoords="offset points",
+                ha="left", va="center", color=ink, fontsize=9.5, fontweight="bold",
+                annotation_clip=False)
+    same = len(rows) - len(diff)
+    fig.suptitle("The graph-based fallback takes half the time of the SMT fallback", x=0.012,
+                 ha="left", color=ink, fontsize=12.5)
+    fig.text(0.012, 0.912, "Fallback time of cursor synth (median of 3 runs), summed over the "
+             f"{len(diff)} inputs that reach a search, smallest search first.\nThe other "
+             f"{same:,} inputs with cyclic stringent rules are settled before any search, by code "
+             "that both fallbacks share.", ha="left", va="top", color=ink2, fontsize=8.5,
+             linespacing=1.45)
+    fig.subplots_adjust(left=0.085, right=0.77, top=0.80, bottom=0.11)
+    band_label(fig, ax, steps, graph, smt, "time saved", color=ink2, fontsize=8.5, zorder=2)
+    for suffix in (".png", ".pdf"):
+        fig.savefig(path.with_suffix(suffix))
+    plt.close(fig)
+
+
+def band_label(fig, ax, steps, lower, upper, text, **style):
+    """Name the band between two step lines (`steps-post`, the lines ending at the last step) inside
+    it, where it leaves the label the most room above and below, so that it does not read as a band
+    around one line; on one line or on two, and not at all if it fits nowhere."""
+    fig.canvas.draw()
+    renderer = fig.canvas.get_renderer()
+    to_px = ax.transData.transform
+    from_px = ax.transData.inverted().transform
+    pad = 3 * fig.dpi / 72
+    lo_x, hi_x = math.log10(steps[1]), math.log10(steps[-1])
+    for words in (text, text.replace(" ", "\n", 1)):
+        label = ax.text(0, 0, words, ha="center", va="center", **style)
+        box = label.get_window_extent(renderer)
+        best = None
+        for k in range(1, 400):
+            xc = 10 ** (lo_x + (hi_x - lo_x) * k / 400)
+            cx = to_px((xc, 0))[0]
+            xa = from_px((cx - box.width / 2 - pad, 0))[0]
+            xb = from_px((cx + box.width / 2 + pad, 0))[0]
+            if xa < steps[1] or xb > steps[-1]:
+                continue
+            on = [i for i in range(len(steps) - 1) if steps[i + 1] > xa and steps[i] < xb]
+            ylo = to_px((xc, max(lower[i] for i in on)))[1]
+            yhi = to_px((xc, min(upper[i] for i in on)))[1]
+            room = (yhi - ylo) - box.height - 2 * pad
+            if room >= 0 and (best is None or room > best[0]):
+                best = (room, xc, from_px((cx, (ylo + yhi) / 2))[1])
+        if best:
+            label.set_position(best[1:])
+            return
+        label.remove()
+
+
 def report(args):
     recs = [r for r in load_records() if r.get("outcome") != "n/a"]
     if args.filter:
@@ -682,8 +801,10 @@ def report(args):
     figure(rows, band, fig_path)
     size_path = fig_path.parent / "f10_fallback_speedup"
     figure_size(rows, band, size_path)
-    print(f"\nwrote {csv_path} ({len(rows):,} rows), {EXP}.md, {fig_path}.png/.pdf and "
-          f"{size_path}.png/.pdf")
+    total_path = fig_path.parent / "f11_fallback_total"
+    figure_total(rows, total_path)
+    print(f"\nwrote {csv_path} ({len(rows):,} rows), {EXP}.md, {fig_path}.png/.pdf, "
+          f"{size_path}.png/.pdf and {total_path}.png/.pdf")
 
 
 if __name__ == "__main__":

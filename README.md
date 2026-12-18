@@ -855,6 +855,14 @@ Every verdict agrees, every round gives its search's verdict, and the solver sea
 corpus run's on every input. `eval/results/fallback-compare.csv` has one row per input, every round
 included, and `eval/results/fallback-compare.md` lists its columns.
 
+Summed over the 263 inputs that reach a search, the only ones on which the two fallbacks run
+different code, the graph-based fallback takes 324 ms and the SMT fallback 667 ms, 0.49 of the time;
+the figure adds the inputs up from the smallest search to the largest:
+
+![Fallback time of the 263 inputs that reach a search, summed from the smallest search to the largest, under both fallbacks](eval/figures/f11_fallback_total.png)
+
+Every input, one point each:
+
 ![Fallback time and synthesis time per input under both searches, 2,834 inputs](eval/figures/f9_fallback_compare.png)
 
 | What the SMT fallback needed (corpus run) | Inputs | SMT: median | Max | Total | Graph-based: median | Max | Total | Graph-based faster | Within noise | Slower |
@@ -1540,8 +1548,8 @@ The two searches timed side by side on the same inputs, three rounds each (about
 4 cores; it needs the Topology Zoo files of `eval/fetch-zoo.sh`). `run` writes
 `eval/results/fallback-compare.jsonl`; `report` writes `eval/results/fallback-compare.csv` (one row
 per input), `eval/results/fallback-compare.md` (the tables and the columns) and the figures
-`eval/figures/f9_fallback_compare.png` and `eval/figures/f10_fallback_speedup.png` (it needs
-matplotlib):
+`eval/figures/f9_fallback_compare.png`, `eval/figures/f10_fallback_speedup.png` and
+`eval/figures/f11_fallback_total.png` (it needs matplotlib):
 
 ```bash
 python3 eval/fallback_compare.py run
