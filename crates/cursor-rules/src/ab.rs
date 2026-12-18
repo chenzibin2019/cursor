@@ -1757,8 +1757,7 @@ impl<'a> Engine<'a> {
         let mut nsplit = Vec::with_capacity(mc);
         let mut local: Vec<u32> = Vec::with_capacity((nstart[k] + pstart[k]) as usize);
         let mut nocc = vec![0u32; nstart[k] as usize];
-        let mut pocc = vec![0u32; pstart[k] as usize];
-        let (mut nf, mut pf) = (nstart[..k].to_vec(), pstart[..k].to_vec());
+        let mut nf = nstart[..k].to_vec();
         for (j, &c) in clauses.iter().enumerate() {
             cstart.push(local.len() as u32);
             for &u in rules.neg(c) {
@@ -1768,20 +1767,17 @@ impl<'a> Engine<'a> {
                 nf[lu as usize] += 1;
             }
             nsplit.push(local.len() as u32);
-            for &w in rules.pos(c) {
-                let lw = self.loc[w as usize];
-                local.push(lw);
-                pocc[pf[lw as usize] as usize] = j as u32;
-                pf[lw as usize] += 1;
-            }
+            local.extend(rules.pos(c).iter().map(|&w| self.loc[w as usize]));
         }
         cstart.push(local.len() as u32);
-        debug_assert!((0..k).all(|i| nf[i] == nstart[i + 1] && pf[i] == pstart[i + 1]));
-        let occ = GOcc {
+        debug_assert!((0..k).all(|i| nf[i] == nstart[i + 1]));
+        // The lists of the clauses with each update in `P` are built only for the mirrored
+        // direction of the learn search.
+        let mut occ = GOcc {
             nstart,
             nocc,
             pstart,
-            pocc,
+            pocc: Vec::new(),
         };
         let cl = Local {
             cstart: &cstart,
@@ -1798,7 +1794,7 @@ impl<'a> Engine<'a> {
         // The greedy guess. A valid one is the answer: the solver would only confirm it. The
         // learn search starts from the same greedy order and goes on from its dead ends.
         let guess = if self.search == AbSearch::Learn {
-            match self.learn(k, &cl, clauses, &occ) {
+            match self.learn(k, &cl, clauses, &mut occ) {
                 Learnt::Order(order) => return Ok(global(order)),
                 Learnt::Proof(given) => return Err((Outcome::Unsat, given)),
                 Learnt::Budget(last) => {
@@ -1868,7 +1864,7 @@ impl<'a> Engine<'a> {
 
     /// The learn search on one irreducible component (design.md, section 5, "The learn
     /// search").
-    fn learn(&mut self, k: usize, cl: &Local, clauses: &[u32], occ: &GOcc) -> Learnt {
+    fn learn(&mut self, k: usize, cl: &Local, clauses: &[u32], occ: &mut GOcc) -> Learnt {
         // The pairs that the greedy order satisfies the rules with start the watched pairs.
         let want_pairs = Watch::fits(k);
         match greedy_run::<false>(
@@ -1894,7 +1890,7 @@ impl<'a> Engine<'a> {
         cl: &Local,
         clauses: &[u32],
         stuck: Stuck,
-        occ: &GOcc,
+        occ: &mut GOcc,
     ) -> Learnt {
         let mc = cl.nsplit.len();
         let lf = self.tuning.learnt_first;
@@ -1911,7 +1907,7 @@ impl<'a> Engine<'a> {
         k: usize,
         cl: &Local,
         clauses: &[u32],
-        occ: &GOcc,
+        occ: &mut GOcc,
         dirs: &mut Vec<Dir>,
         scratch: &mut Scratch,
     ) -> Learnt {
@@ -1927,6 +1923,7 @@ impl<'a> Engine<'a> {
                 // Start the mirrored direction from its own greedy order: one more candidate.
                 self.stats.mirrored += 1;
                 self.stats.candidates += 1;
+                occ.build_pocc(k, cl);
                 let pass =
                     greedy_run::<true>(k, cl.cstart, cl.nsplit, cl.local, occ, usize::MAX, false);
                 match pass {
@@ -3243,7 +3240,8 @@ fn greedy_pass(
 }
 
 /// The clauses of a component that hold each update in `N` and in `P` (CSR over local update
-/// ids; local clause indices, ascending).
+/// ids; local clause indices, ascending). The lists of `P` (`pocc`) are empty until
+/// [`GOcc::build_pocc`]: only the mirrored greedy pass reads them.
 struct GOcc {
     nstart: Vec<u32>,
     nocc: Vec<u32>,
@@ -3252,6 +3250,22 @@ struct GOcc {
 }
 
 impl GOcc {
+    /// Fills the lists of `P` (`pstart` already holds their offsets).
+    fn build_pocc(&mut self, k: usize, cl: &Local) {
+        if self.pocc.len() == self.pstart[k] as usize {
+            return;
+        }
+        let mut pocc = vec![0u32; self.pstart[k] as usize];
+        let mut pf = self.pstart[..k].to_vec();
+        for j in 0..cl.nsplit.len() {
+            for &w in cl.pos(j) {
+                pocc[pf[w as usize] as usize] = j as u32;
+                pf[w as usize] += 1;
+            }
+        }
+        self.pocc = pocc;
+    }
+
     #[cfg(test)]
     fn build(k: usize, var_start: &[u32], nsplit: &[u32], local: &[u32]) -> GOcc {
         let mc = nsplit.len();
@@ -3324,17 +3338,21 @@ fn greedy_run<const REV: bool>(
             nsplit[j] as usize..var_start[j + 1] as usize
         }
     };
-    let (nstart, nocc, pstart, pocc) = if REV {
-        (&occ.pstart, &occ.pocc, &occ.nstart, &occ.nocc)
+    let (nstart, nocc, pstart) = if REV {
+        debug_assert_eq!(
+            occ.pocc.len() as u32,
+            occ.pstart[k],
+            "the P lists are built"
+        );
+        (&occ.pstart, &occ.pocc, &occ.nstart)
     } else {
-        (&occ.nstart, &occ.nocc, &occ.pstart, &occ.pocc)
+        (&occ.nstart, &occ.nocc, &occ.pstart)
     };
     let neg = |j: usize| &local[nrange(j)];
     let pos = |j: usize| &local[prange(j)];
 
     let mut applied = vec![false; k];
     let mut sat = vec![false; mc];
-    let mut punapplied: Vec<u32> = (0..mc).map(|j| pos(j).len() as u32).collect();
     // Unsatisfied clauses that hold `u` in `N` (applying `u` satisfies them) and in `P`, and
     // unsatisfied learnt rules that hold `u` in `N`.
     let mut unsat_n: Vec<u32> = (0..k).map(|u| nstart[u + 1] - nstart[u]).collect();
@@ -3347,9 +3365,32 @@ fn greedy_run<const REV: bool>(
     let mut unsat_p: Vec<u32> = (0..k).map(|u| pstart[u + 1] - pstart[u]).collect();
     // Unsatisfied clauses in which `u` is the last unapplied `P` update.
     let mut blocking = vec![0u32; k];
+    // Per clause, while it is unsatisfied: two of its unapplied `P` updates are watched
+    // (`watch[2 * j]` and `watch[2 * j + 1]`, each with `j` in its list `watchers`), and the
+    // updates of its `P` before position `next[j]` of `local` other than those two are
+    // applied. So a clause is visited when a watched update is applied, and has one unapplied
+    // `P` update left (`last[j]`, then in `watch[2 * j]`) exactly when no other one is found
+    // from `next[j]` on: the step at which an unapplied count would reach one.
+    let mut watch = vec![0u32; 2 * mc];
+    let mut next = vec![0u32; mc];
+    let mut last = vec![false; mc];
+    let mut watchers: Vec<Vec<u32>> = vec![Vec::new(); k];
     for j in 0..mc {
-        if let [w] = pos(j) {
-            blocking[*w as usize] += 1;
+        let r = prange(j);
+        match local[r.clone()] {
+            [] => {}
+            [w] => {
+                blocking[w as usize] += 1;
+                last[j] = true;
+                watch[2 * j] = w;
+            }
+            [a, b, ..] => {
+                watch[2 * j] = a;
+                watch[2 * j + 1] = b;
+                next[j] = r.start as u32 + 2;
+                watchers[a as usize].push(j as u32);
+                watchers[b as usize].push(j as u32);
+            }
         }
     }
     // With `want_pairs`, per clause: the pair that it was satisfied with, an `N` update applied
@@ -3449,18 +3490,31 @@ fn greedy_run<const REV: bool>(
         let step = order.len() as u32;
         applied[ui] = true;
         order.push(u);
-        for &j in &pocc[pstart[ui] as usize..pstart[ui + 1] as usize] {
+        for j in std::mem::take(&mut watchers[ui]) {
             let j = j as usize;
-            punapplied[j] -= 1;
-            if !sat[j] {
-                debug_assert!(punapplied[j] > 0, "the greedy applied an unsafe update");
-                if punapplied[j] == 1 {
-                    let w = pos(j)
-                        .iter()
-                        .find(|&&w| !applied[w as usize])
-                        .expect("one left");
-                    blocking[*w as usize] += 1;
-                }
+            if sat[j] {
+                continue;
+            }
+            debug_assert!(!last[j], "the greedy applied an unsafe update");
+            // `u` is one of the two watched updates: watch another one, else the other one is
+            // the last.
+            let slot = 2 * j + usize::from(watch[2 * j] != u);
+            let end = prange(j).end;
+            let mut p = next[j] as usize;
+            while p < end && applied[local[p] as usize] {
+                p += 1;
+            }
+            if p < end {
+                let w = local[p];
+                watch[slot] = w;
+                next[j] = p as u32 + 1;
+                watchers[w as usize].push(j as u32);
+            } else {
+                let w = watch[slot ^ 1];
+                next[j] = end as u32;
+                last[j] = true;
+                watch[2 * j] = w;
+                blocking[w as usize] += 1;
             }
         }
         for &j in &nocc[nstart[ui] as usize..nstart[ui + 1] as usize] {
@@ -3482,13 +3536,13 @@ fn greedy_run<const REV: bool>(
             }
             // Some update of `P` is not applied yet: the greedy never applies the last one of an
             // unsatisfied clause. When it is the last one, it no longer blocks for this clause.
-            let last = punapplied[j] == 1;
-            if last || want_pairs {
+            if last[j] || want_pairs {
                 let w = *pos(j)
                     .iter()
                     .find(|&&w| !applied[w as usize])
                     .expect("an update of P is left");
-                if last {
+                if last[j] {
+                    debug_assert_eq!(w, watch[2 * j], "the last update is the one watched");
                     blocking[w as usize] -= 1;
                 }
                 if want_pairs {
@@ -3519,16 +3573,25 @@ fn greedy_run<const REV: bool>(
         return Pass::Order(order);
     }
     let rest: Vec<u32> = (0..k as u32).filter(|&u| !applied[u as usize]).collect();
+    // The blocking clauses of each update left, from one pass over the clauses (ascending, so
+    // a strictly smaller key replaces the best so far).
+    let mut best = vec![NIL; k];
+    for j in 0..mc {
+        if sat[j] || !last[j] {
+            continue;
+        }
+        let w = watch[2 * j] as usize;
+        let key = |j: usize| (pos(j).len(), neg(j).len());
+        if best[w] == NIL || key(j) < key(best[w] as usize) {
+            best[w] = j as u32;
+        }
+    }
     let blocker = rest
         .iter()
         .map(|&u| {
-            let ui = u as usize;
-            pocc[pstart[ui] as usize..pstart[ui + 1] as usize]
-                .iter()
-                .copied()
-                .filter(|&j| !sat[j as usize] && punapplied[j as usize] == 1)
-                .min_by_key(|&j| (pos(j as usize).len(), neg(j as usize).len(), j))
-                .expect("an update left at a dead end is blocked")
+            let j = best[u as usize];
+            assert!(j != NIL, "an update left at a dead end is blocked");
+            j
         })
         .collect();
     Pass::Stuck(Stuck {
