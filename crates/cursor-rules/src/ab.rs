@@ -258,8 +258,9 @@ pub struct AbTuning {
     pub reduce_inc: u64,
     /// Solver: compact the clause arena after every removal that deleted something.
     pub compact_always: bool,
-    /// Learn search: rank the updates first by the unsatisfied learnt rules they satisfy; off
-    /// counts a learnt rule in the ranking like any other.
+    /// Learn search: rank the updates first by the unsatisfied learnt rules they satisfy, then
+    /// by the reference order; off ranks by the reference order alone (a learnt rule then only
+    /// blocks, like any other).
     pub learnt_first: bool,
 }
 
@@ -872,14 +873,16 @@ fn transpose64(a: &mut [u64; 64]) {
     let mut s = 32;
     let mut m: u64 = 0x0000_0000_FFFF_FFFF;
     while s != 0 {
-        let mut r = 0;
-        while r < 64 {
-            // Rows `r` and `r + s` with `r & s == 0`: swap the columns `c & s != 0` of row `r`
-            // with the columns `c & s == 0` of row `r + s`.
-            let t = ((a[r] >> s) ^ a[r + s]) & m;
-            a[r + s] ^= t;
-            a[r] ^= t << s;
-            r = (r + s + 1) & !s;
+        // Rows `r` and `r + s` with `r & s == 0`: swap the columns `c & s != 0` of row `r` with
+        // the columns `c & s == 0` of row `r + s`. The rows come in blocks of `2 * s`, the
+        // first half against the second, which the compiler can do several rows at a time.
+        for block in a.chunks_exact_mut(2 * s) {
+            let (lo, hi) = block.split_at_mut(s);
+            for (x, y) in lo.iter_mut().zip(hi.iter_mut()) {
+                let t = ((*x >> s) ^ *y) & m;
+                *y ^= t;
+                *x ^= t << s;
+            }
         }
         s >>= 1;
         m ^= m << s;
@@ -1857,7 +1860,17 @@ impl<'a> Engine<'a> {
     /// The learn search on one irreducible component (design.md, section 5, "The learn
     /// search").
     fn learn(&mut self, k: usize, cl: &Local, clauses: &[u32], occ: &GOcc) -> Learnt {
-        match greedy_run::<false>(k, cl.cstart, cl.nsplit, cl.local, occ, usize::MAX) {
+        // The pairs that the greedy order satisfies the rules with start the watched pairs.
+        let want_pairs = Watch::fits(k);
+        match greedy_run::<false>(
+            k,
+            cl.cstart,
+            cl.nsplit,
+            cl.local,
+            occ,
+            usize::MAX,
+            want_pairs,
+        ) {
             Pass::Order(order) => {
                 self.stats.initial_order_valid += 1;
                 Learnt::Order(order)
@@ -1904,7 +1917,9 @@ impl<'a> Engine<'a> {
                 // Start the mirrored direction from its own greedy order: one more candidate.
                 self.stats.mirrored += 1;
                 self.stats.candidates += 1;
-                match greedy_run::<true>(k, cl.cstart, cl.nsplit, cl.local, occ, usize::MAX) {
+                let pass =
+                    greedy_run::<true>(k, cl.cstart, cl.nsplit, cl.local, occ, usize::MAX, false);
+                match pass {
                     Pass::Order(mut order) => {
                         self.stats.learn_components += 1;
                         order.reverse();
@@ -2871,6 +2886,9 @@ impl Dir {
             watch: Watch::new(k, mc),
             dead_ends: 0,
         };
+        if let (Some(w), false) = (dir.watch.as_mut(), stuck.pairs.is_empty()) {
+            w.plant(&stuck.pairs);
+        }
         for (i, &u) in stuck.prefix.iter().chain(&stuck.rest).enumerate() {
             dir.refpos[u as usize] = i as u32;
             dir.refat[i] = u;
@@ -2971,9 +2989,17 @@ struct Watch {
 }
 
 impl Watch {
+    /// Whether a component of `k` updates has a bucket per pair.
+    fn fits(k: usize) -> bool {
+        k.checked_mul(k).is_some_and(|nb| nb <= 1 << 22)
+    }
+
     /// `None` when the component has too many updates for a bucket per pair.
     fn new(k: usize, mc: usize) -> Option<Watch> {
-        let nb = k.checked_mul(k).filter(|&nb| nb <= 1 << 22)?;
+        if !Watch::fits(k) {
+            return None;
+        }
+        let nb = k * k;
         Some(Watch {
             k,
             head: vec![NIL; nb],
@@ -2984,9 +3010,29 @@ impl Watch {
         })
     }
 
+    /// Watches each rule by the pair that the greedy order satisfied it with (`pairs`, from
+    /// [`greedy_run`]); a rule without one (`NIL`) stays not watched yet.
+    fn plant(&mut self, pairs: &[u32]) {
+        self.fresh.clear();
+        for (j, &b) in pairs.iter().enumerate() {
+            if b == NIL {
+                self.fresh.push(j as u32);
+                continue;
+            }
+            let bi = b as usize;
+            self.next[j] = self.head[bi];
+            self.head[bi] = j as u32;
+            if !self.listed[bi] {
+                self.listed[bi] = true;
+                self.buckets.push(b);
+            }
+        }
+    }
+
     /// Takes the watched pairs of `other`, whose rules active in `other` (`other_active`) are
     /// not watched: they and the rules not watched yet in `other` are not watched yet here, each
-    /// once (before its first check, `other` has every rule as not watched yet, active or not).
+    /// once (a rule active in `other` is not watched there, but can still be listed as not
+    /// watched yet before `other`'s first check).
     fn seed(&mut self, other: &Watch, other_active: &[bool]) {
         self.head.clone_from(&other.head);
         self.next.clone_from(&other.next);
@@ -3121,7 +3167,7 @@ fn greedy(
     local: &[u32],
     occ: &GOcc,
 ) -> (Vec<u32>, bool) {
-    match greedy_run::<false>(k, var_start, nsplit, local, occ, usize::MAX) {
+    match greedy_run::<false>(k, var_start, nsplit, local, occ, usize::MAX, false) {
         Pass::Order(order) => (order, true),
         Pass::Stuck(s) => {
             let mut order = s.prefix;
@@ -3141,6 +3187,9 @@ struct Stuck {
     /// update and no `N` update is applied. The one with the fewest `P` updates, then the fewest
     /// `N` updates, then the lowest index (small `P` sides make small learnt rules).
     blocker: Vec<u32>,
+    /// When asked for: per clause, the pair it was satisfied with, as a bucket of [`Watch`]
+    /// (`NIL` for none); empty otherwise.
+    pairs: Vec<u32>,
 }
 
 /// The outcome of [`greedy_run`].
@@ -3165,7 +3214,7 @@ fn greedy_pass(
     learnt_from: usize,
 ) -> Pass {
     let occ = GOcc::build(k, var_start, nsplit, local);
-    greedy_run::<false>(k, var_start, nsplit, local, &occ, learnt_from)
+    greedy_run::<false>(k, var_start, nsplit, local, &occ, learnt_from, false)
 }
 
 /// The clauses of a component that hold each update in `N` and in `P` (CSR over local update
@@ -3225,6 +3274,7 @@ impl GOcc {
 /// from `learnt_from` on are learnt rules, which the ranking puts first (`usize::MAX`: none).
 /// `occ` holds the occurrences of each update. With `REV` the pass runs on the mirrored rules
 /// (`N` and `P` swapped), whose order, reversed, is an order for the rules themselves.
+#[allow(clippy::too_many_arguments)]
 fn greedy_run<const REV: bool>(
     k: usize,
     var_start: &[u32],
@@ -3232,6 +3282,7 @@ fn greedy_run<const REV: bool>(
     local: &[u32],
     occ: &GOcc,
     learnt_from: usize,
+    want_pairs: bool,
 ) -> Pass {
     let mc = nsplit.len();
     let nrange = |j: usize| {
@@ -3276,6 +3327,14 @@ fn greedy_run<const REV: bool>(
             blocking[*w as usize] += 1;
         }
     }
+    // With `want_pairs`, per clause: the pair that it was satisfied with, an `N` update applied
+    // while a `P` update was not, as a bucket of `Watch` (`a * k + b`, in the order of the
+    // rules themselves; `NIL` for a clause left unsatisfied).
+    let mut pairs = if want_pairs {
+        vec![NIL; mc]
+    } else {
+        Vec::new()
+    };
     // Updates that are in no unsatisfied `P` are always safe and never hurt: they go first,
     // smallest id first. The others are ranked by the learnt rules they satisfy (a learnt rule
     // asks for one of its knot early, and among many original rules one more would hardly move
@@ -3385,16 +3444,31 @@ fn greedy_run<const REV: bool>(
                 continue;
             }
             sat[j] = true;
-            let learnt = u32::from(j >= learnt_from);
             for &w in neg(j) {
                 unsat_n[w as usize] -= 1;
-                unsat_ln[w as usize] -= learnt;
+            }
+            if j >= learnt_from {
+                for &w in neg(j) {
+                    unsat_ln[w as usize] -= 1;
+                }
             }
             for &w in pos(j) {
-                let wi = w as usize;
-                unsat_p[wi] -= 1;
-                if !applied[wi] && punapplied[j] == 1 {
-                    blocking[wi] -= 1;
+                unsat_p[w as usize] -= 1;
+            }
+            // Some update of `P` is not applied yet: the greedy never applies the last one of an
+            // unsatisfied clause. When it is the last one, it no longer blocks for this clause.
+            let last = punapplied[j] == 1;
+            if last || want_pairs {
+                let w = *pos(j)
+                    .iter()
+                    .find(|&&w| !applied[w as usize])
+                    .expect("an update of P is left");
+                if last {
+                    blocking[w as usize] -= 1;
+                }
+                if want_pairs {
+                    let (a, b) = if REV { (w, u) } else { (u, w) };
+                    pairs[j] = a * k as u32 + b;
                 }
             }
             if heaps {
@@ -3436,6 +3510,7 @@ fn greedy_run<const REV: bool>(
         prefix: order,
         rest,
         blocker,
+        pairs,
     })
 }
 
@@ -3492,15 +3567,11 @@ pub fn synthesize_ab_tuned(
     };
     let search = (opts.search, max_dead_ends);
     let mut engine = Engine::new(&rules, n, *tuning, limit, search.0, search.1);
-    let mut in_rule = vec![false; n];
-    for &c in &active {
-        for &u in rules.all(c) {
-            in_rule[u as usize] = true;
-        }
-    }
     engine.stats.rules = active.len() as u64;
-    engine.stats.rule_updates = in_rule.iter().filter(|&&b| b).count() as u64;
-    drop(in_rule);
+    // An update is in an active rule iff it has a count (those of an ignored rule are not).
+    engine.stats.rule_updates = (0..n)
+        .filter(|&u| rules.ncount[u] + rules.pcount[u] > 0)
+        .count() as u64;
     match engine.run((0..n as u32).collect(), active, true) {
         Solved::Sat(order) => {
             debug_assert!(
@@ -4051,6 +4122,7 @@ mod tests {
             prefix: order,
             rest,
             blocker,
+            pairs: Vec::new(),
         })
     }
 
@@ -4526,7 +4598,7 @@ mod tests {
                 mlocal.extend_from_slice(&local[start[j] as usize..nsplit[j] as usize]);
             }
             let occ = GOcc::build(k, &start, &nsplit, &local);
-            let a = greedy_run::<true>(k, &start, &nsplit, &local, &occ, learnt_from);
+            let a = greedy_run::<true>(k, &start, &nsplit, &local, &occ, learnt_from, false);
             let b = greedy_pass(k, &start, &msplit, &mlocal, learnt_from);
             assert!(same(&a, &b), "round {round}: k {k}, m {m}");
         }

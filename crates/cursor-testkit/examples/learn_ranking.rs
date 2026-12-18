@@ -8,10 +8,10 @@
 //! `cursor gen <scenario> --topology <topology> --flows <flows> --seed <seed>`), from FILE or
 //! standard input. Each input is generated and analysed as `cursor synth` does, and its rules are
 //! searched by `synthesize_ab` with `AbSearch::Learn` twice: with `AbTuning::learnt_first` off
-//! (a learnt rule counts in the ranking of the greedy order like any other rule) and on (the
-//! default: the updates that satisfy the most unsatisfied learnt rules go first). The two differ
-//! only after a first dead end, so the inputs worth running are those on which the corpus run
-//! needed the solver or found no order. `--max-dead-ends` is the budget per component (1,000, as
+//! (the next update is the first available one in the reference order, and a learnt rule only
+//! blocks, like any other rule) and on (the default: the updates that satisfy the most
+//! unsatisfied learnt rules go first). The two differ only after a first dead end, so the inputs
+//! worth running are those on which the corpus run needed the solver or found no order. `--max-dead-ends` is the budget per component (1,000, as
 //! in `cursor synth`); past it the component goes to the solver.
 //!
 //! Prints one line per input (verdict, then per ranking: dead ends, dependency graphs explored,
