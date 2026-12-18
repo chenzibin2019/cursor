@@ -11,8 +11,9 @@
 //! (the next update is the first available one in the reference order, and a learnt rule only
 //! blocks, like any other rule) and on (the default: the updates that satisfy the most
 //! unsatisfied learnt rules go first). The two differ only after a first dead end, so the inputs
-//! worth running are those on which the corpus run needed the solver or found no order. `--max-dead-ends` is the budget per component (1,000, as
-//! in `cursor synth`); past it the component goes to the solver.
+//! worth running are those on which the corpus run needed the solver or found no order.
+//! `--max-dead-ends` is the budget per component (1,000, as in `cursor synth`); past it the
+//! component goes to the solver.
 //!
 //! Prints one line per input (verdict, then per ranking: dead ends, dependency graphs explored,
 //! hand-overs and seconds of the search, shrinking included) and a summary per verdict. Both
