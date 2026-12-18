@@ -745,14 +745,16 @@ and `mirrored`. `shrink` runs with the search it was given.
 Measured on the 2,834 corpus inputs with cyclic stringent rules (`eval/eval.py learn`, both
 searches on each input; the tables are in the README, "The fallback on the A-B rules"): the
 verdicts agree on every input. The decomposition settles 1,920 (2 graphs) and the first greedy
-order 651 (2 or 3 graphs), identically under both searches. Of the 63 inputs that reach the solver
-under the solver search, the learn search settles 61 by learning (median 4 graphs, at most 615) and
-hands 2 to the solver after 1,000 dead ends; the 200 proofs take a median of 4 graphs and at most
-685. The solver search stays the default: the learn search hands two inputs over (after 27 s and
-40 s, against 0.11 s and 0.20 s) and takes more than 1 s on six inputs, while the solver search
-never takes more than 0.30 s. Each dead end runs Kahn's loop again over every rule of the
-component (26 to 39 ms a pass with 41,660 to 71,951 rules), while a solver round checks every rule
-once and resolves its conflicts on the rules handed to it (at most 432 on these inputs).
+order 651 (2 or 3 graphs), identically under both searches. The learn search settles all 63 inputs
+that reach the solver under the solver search by learning (median 10 graphs, at most 427), after at
+most 389 dead ends, and hands none to the solver; the 200 proofs take a median of 5 graphs and at
+most 339. In one run per input it takes at most 32 ms on an input (the solver search at most
+68 ms), and 0.34 s against 0.72 s on the 263 inputs that need a dead end; timed side by side, the
+median of three rounds each, 324 ms against 667 ms (README, "The two searches timed side by
+side"). Its first version, which went back to the empty state after every dead end and ran Kahn's
+loop again over every rule of the component (26 to 39 ms a pass with 41,660 to 71,951 rules),
+handed two inputs over (after 27 s and 40 s, against 0.11 s and 0.20 s with the solver search) and
+took more than 1 s on six inputs. The solver search is the default.
 
 Over the whole corpus (`eval/eval.py corpus-learn`: the 28,802 inputs whose analysis gave rules,
 again under the learn search, in its first version, which went back to the empty state after every

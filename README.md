@@ -696,57 +696,53 @@ search:
 |---|---|---|---|---|---|---|---|---|---|---|---|
 | Order by the decomposition | 1,920 | 1,920 | 0 | 0 | 0 | 0 | 0 | 2 | 2 | 2 | 2 |
 | Order by the first greedy order | 651 | 63 | 588 | 0 | 0 | 0 | 0 | 3 | 3 | 3 | 3 |
-| Order after learning | 61 | 0 | 2 | 31 | 16 | 10 | 2 | 4 | 615 | 9 | 43 |
-| Order after a hand-over | 2 | 0 | 0 | 0 | 0 | 0 | 2 | 1,034 | 1,046 | 48 | 63 |
-| No safe order | 200 | 21 | 75 | 21 | 38 | 38 | 7 | 4 | 685 | 5 | 15 |
-| All | 2,834 | 2,004 | 665 | 52 | 54 | 48 | 11 | 2 | 1,046 | 2 | 63 |
+| Order after learning | 63 | 0 | 0 | 3 | 29 | 23 | 8 | 10 | 427 | 9 | 63 |
+| No safe order | 200 | 21 | 75 | 0 | 41 | 54 | 9 | 5 | 339 | 5 | 15 |
+| All | 2,834 | 2,004 | 663 | 3 | 70 | 77 | 17 | 2 | 427 | 2 | 63 |
 
 The 2,571 inputs that the decomposition or the first greedy order settles get the same order from
-both searches: the search for another graph starts at the first dead end. Of the 63 inputs that
-reach the solver under the default search, the learn search settles 61 by learning, 31 of them
-after one dead end (3 or 4 graphs); the most graphs among them are 615 (`double-igp` on `ba:50:2`, 50
-flows, seed 14) and 355 (`double-igp` on Geant2012, 20 flows, seed 0). The other two run into the
-budget of 1,000 dead ends and are handed to the solver: `double-igp` on `ba:50:2` (50 flows, seed
-13) and `halve-igp` on Ntelos (20 flows, seed 0). The 200 proofs that no order exists take a median
-of 4 graphs and at most 685 (`double-igp` on `ba:50:2`, 50 flows, seed 15). The work and time of
-the inputs that need a dead end:
+both searches: the search for another graph starts at the first dead end. The learn search settles
+all 63 inputs that reach the solver under the default search by learning, 17 of them after one
+dead end, and hands none to the solver: it needs at most 389 dead ends (`halve-igp` on `ba:50:2`,
+50 flows, seed 14, which also explores the most graphs, 427). The 200 proofs that no order exists
+take a median of 5 graphs and at most 339 (`halve-igp` on Ans, 20 flows, seed 1). The work and time
+of the inputs that need a dead end:
 
 | Outcome | Inputs | Dead ends: median | Max | Solver search, conflicts: median | Max | Fallback: median | Max | Solver search: median | Max |
 |---|---|---|---|---|---|---|---|---|---|
-| Order after learning | 61 | 1 | 612 | 0 | 248 | 1.5 ms | 13.3 s | 1.5 ms | 135 ms |
-| Order after a hand-over | 2 | 1,000 | 1,000 | 197.5 | 200 | 33.5 s | 39.7 s | 154 ms | 199 ms |
-| No safe order | 200 | 2 | 683 | 2 | 350 | 0.12 ms | 773 ms | 0.30 ms | 78 ms |
+| Order after learning | 63 | 4 | 389 | 0 | 248 | 0.35 ms | 32 ms | 0.46 ms | 68 ms |
+| No safe order | 200 | 2 | 316 | 2 | 350 | 0.10 ms | 9.3 ms | 0.22 ms | 36 ms |
 
 Fallback times are `cursor synth`'s own measurement (`--summary`), one run each. The learn
-search's order differs from the solver search's on 58 inputs; each was walked concretely, every
+search's order differs from the solver search's on 54 inputs; each was walked concretely, every
 configuration along it with every property checked, and none passes through an unsafe state (five
 of them walked backwards, as a control, do). Both searches shrink their proofs to minimal sets of
 conflicting rules, of a median of 6 rules each; the learn search's set is smaller on 22 inputs,
-the same size on 117 and larger on 61 (at most 51 rules, against 27): deletion keeps a minimal
+the same size on 142 and larger on 36 (at most 31 rules, against 27): deletion keeps a minimal
 subset of the rules it starts from, the rules behind the last knot or the rules handed to the
 solver.
 
 The ranking of step 4 matters where many dead ends are needed. On the 263 inputs on which the two
 rankings can differ (those that need a dead end), counting a learnt rule like any other rule needs
-5,625 dead ends and 3 hand-overs on the 63 inputs with an order (197 s in all), and learnt rules
-first 3,356 and 2 (93 s; `halve-igp` on Ntelos is handed over under both); learnt rules first
-needs fewer dead ends on 28 of them, as many on 28 and more on 7. On the 200 inputs without an order the two need about as many (4,056 and 4,131
-dead ends, 3.6 s and 3.4 s): a proof has to rule out every order, and the ranking only changes
-which order is tried first.
+6,305 dead ends on the 63 inputs with an order and hands four of them over to the solver
+(`double-igp` and `halve-igp`, on Ntelos with 20 flows and seed 0 and on `ba:50:2` with 50 flows and
+seed 14), and learnt rules first needs 2,219 and hands none over (0.36 s and 0.17 s in all, single
+runs in one process); learnt rules first needs fewer dead ends on 43 of them, as many on 17 and more
+on 3. On the 200 inputs without an order the gap is smaller (3,819 and 3,015 dead ends, 0.15 s and
+0.12 s; fewer on 50, as many on 134 and more on 16): a proof has to rule out every order, and the
+ranking only changes which order is tried first.
 
-**The default stays the solver.** The plan was to make the learn search the default if it agreed
-on every verdict, never handed over and stayed within about 1 s per input. It agrees on every
-verdict, but it hands two inputs over, after 39.7 s and 27.3 s, which the solver search settles in
-0.20 s and 0.11 s, and it takes more than 1 s on six inputs (13.3 s on the slowest it settles by
-learning, `double-igp` on Geant2012, where the solver search takes 0.11 s), while the solver search
-never takes more than 0.30 s. Over all 2,834 inputs the fallback takes 98.6 s with the learn search
-(31.6 s without the two hand-overs) and 7.8 s with the solver search. Where few dead ends suffice
-the learn search is as fast or faster (faster on 166 of the 263 inputs that need a dead end, all
-of them under 40 ms with either search). The difference lies in what a failure costs: each dead
-end runs Kahn's loop again over every rule of the component (26 to 39 ms a pass on the slowest
-inputs, with 41,660 to 71,951 rules in the component), while the solver search checks a candidate
-against every rule once per round (at most 60 rounds here) and resolves its conflicts on the rules
-handed to it (at most 432). `--fallback-search learn` stays available: what it learns are A-B
+**The default.** The plan was to make the learn search the default if it agreed on every verdict,
+never handed over and stayed within about 1 s per input. Its first version agreed on every verdict
+but handed two inputs over, after 39.7 s and 27.3 s, which the solver search settles in 0.20 s and
+0.11 s, and took more than 1 s on six inputs: each of its dead ends ran Kahn's loop again over
+every rule of the component, from the empty state (26 to 39 ms a pass on the slowest inputs, with
+41,660 to 71,951 rules in the component). The current version meets all three conditions on these
+inputs: it agrees on every verdict, hands nothing over and takes at most 32 ms on an input, against
+at most 68 ms for the solver search. Over the 263 inputs that need a dead end its fallback takes
+0.34 s, against 0.72 s with the solver search, and is faster on 208 of them (single runs here; the
+medians of three rounds are in "The two searches timed side by side", below). The default is still
+the solver search, the paper's SMT fallback; with `--fallback-search learn` the fallback learns A-B
 rules over update names, and its count of graphs is the measure of this section.
 
 **The whole corpus under the learn search.** `python3 eval/eval.py corpus-learn` runs the corpus
@@ -760,9 +756,9 @@ cyclic stringent rules. It reruns the 28,802 inputs whose analysis gave rules th
 analysis stopped before there were rules (*not analysed*, below). Every verdict is the corpus run's,
 the stringent rules, the decomposition and the first greedy order settle the same inputs, and each
 of the 2,834 inputs with cyclic stringent rules explores as many graphs, after as many dead ends, as
-in the learn experiment with the same version. The dependency graphs explored per input, the
-stringent graph included, so that 1 graph means that the stringent rules gave the order and 2 graphs
-one graph after the stringent one:
+in the learn experiment run with the same version (`eval/results/learn.jsonl.gz` at commit
+`26568f4`). The dependency graphs explored per input, the stringent graph included, so that 1 graph
+means that the stringent rules gave the order and 2 graphs one graph after the stringent one:
 
 | Inputs | All | Not analysed | 1 graph (stringent rules) | 2 graphs | 3 | 4 | 5 | 6 to 10 | 11 to 100 | 101 to 1,000 | Over 1,000 |
 |---|---|---|---|---|---|---|---|---|---|---|---|
@@ -849,46 +845,80 @@ Cogentco, up to 20.6 s) never run it.
 corpus inputs with cyclic stringent rules: `--fallback-search solver`, the CDCL solver (the
 paper's SMT fallback, built in), and `--fallback-search learn`, the graph-based search above. Each
 input runs three rounds of both searches, the search that goes first alternating from round to
-round; the 36 inputs with a run over 10 s get one round. The times are the median over the rounds
-of `cursor synth`'s own measurement of the fallback (`--summary`), on an Intel Xeon at 2.30 GHz
-with 4 cores. Every verdict agrees, and the solver search's is the corpus run's on every input.
-`eval/results/fallback-compare.csv` has one row per input, every round included, and
-`eval/results/fallback-compare.md` lists its columns.
+round; an input that reaches no search and has a run over 10 s gets one round (29 inputs, whose
+synthesis is almost all analysis). The times are the median over the rounds of `cursor synth`'s
+own measurement of the fallback (`--summary`), which covers all of it: building the rules, the
+decomposition, the first greedy order, the search, and the levels of the order or the shrinking of
+the conflicting rules. The run used an Intel Xeon at 2.30 GHz with 4 cores, at commit `6d041e2`
+(`eval/results/env-fallback-compare.json`; the later commits change no result and no default).
+Every verdict agrees, every round gives its search's verdict, and the solver search's is the
+corpus run's on every input. `eval/results/fallback-compare.csv` has one row per input, every round
+included, and `eval/results/fallback-compare.md` lists its columns.
 
 ![Fallback time and synthesis time per input under both searches, 2,834 inputs](eval/figures/f9_fallback_compare.png)
 
 | What the SMT fallback needed (corpus run) | Inputs | SMT: median | Max | Total | Graph-based: median | Max | Total | Graph-based faster | Within noise | Slower |
 |---|---|---|---|---|---|---|---|---|---|---|
-| Decomposition | 1,920 | 0.078 ms | 82.9 ms | 2.6 s | 0.076 ms | 75.7 ms | 2.6 s | 96 | 1,716 | 108 |
-| First greedy order | 651 | 0.219 ms | 367 ms | 2.4 s | 0.221 ms | 573 ms | 2.7 s | 17 | 613 | 21 |
-| Exact search (CDCL solver) | 63 | 0.998 ms | 212 ms | 1.3 s | 1.16 ms | 30.5 s | 70.1 s | 11 | 26 | 26 |
-| No safe order (proof) | 200 | 0.255 ms | 61.2 ms | 439 ms | 0.098 ms | 675 ms | 2.8 s | 114 | 55 | 31 |
-| All | 2,834 | 0.113 ms | 367 ms | 6.8 s | 0.105 ms | 30.5 s | 78.1 s | 238 | 2,410 | 186 |
+| Decomposition | 1,920 | 0.049 ms | 27.9 ms | 906 ms | 0.048 ms | 29.2 ms | 903 ms | 98 | 1,729 | 93 |
+| First greedy order | 651 | 0.090 ms | 18.8 ms | 419 ms | 0.091 ms | 26.0 ms | 435 ms | 22 | 593 | 36 |
+| Exact search (CDCL solver) | 63 | 0.506 ms | 53.2 ms | 426 ms | 0.382 ms | 21.7 ms | 194 ms | 28 | 35 | 0 |
+| No safe order (proof) | 200 | 0.206 ms | 31.0 ms | 242 ms | 0.106 ms | 9.30 ms | 130 ms | 91 | 105 | 4 |
+| All | 2,834 | 0.064 ms | 53.2 ms | 2.0 s | 0.062 ms | 29.2 ms | 1.7 s | 239 | 2,462 | 133 |
 
 On the 2,571 inputs that the decomposition or the first greedy order settles, both searches run
-the same code, so the ratio of their times measures the noise: a median of 1.000, and 0.71 to 1.40
-from the 5th to the 95th percentile. A search counts as faster or slower here only outside 0.71 to
-1.42 (that band, made symmetric), which is why the first two rows still have about 5% of their
-inputs on either side. The inputs that reach a search, by what settled them under the graph-based
-one (speedup: the SMT time over the graph-based time):
+the same code and give the same order, so the ratio of their times measures the noise: a median of
+1.000, and 0.69 to 1.43 from the 5th to the 95th percentile. A search counts as faster or slower
+here only outside 0.69 to 1.44 (that band, made symmetric), which is why the first two rows still
+have a few percent of their inputs on either side. The inputs that reach a search, by what settled
+them under the graph-based one (speedup: the SMT time over the graph-based time):
 
 | Settled under the graph-based fallback | Inputs | Graph-based faster | Within noise | Slower | Speedup: median | Geometric mean | Min | Max | SMT total | Graph-based total |
 |---|---|---|---|---|---|---|---|---|---|---|
-| Learning | 61 | 11 | 26 | 24 | 0.85 | 0.58 | 0.0075 | 2.40 | 956 ms | 18.2 s |
-| Hand-over to the solver | 2 | 0 | 0 | 2 | 0.01 | 0.01 | 0.0043 | 0.01 | 305 ms | 51.9 s |
-| No safe order | 200 | 114 | 55 | 31 | 1.55 | 1.41 | 0.0071 | 18.68 | 439 ms | 2.8 s |
-| All that reach a search | 263 | 125 | 81 | 57 | 1.37 | 1.10 | 0.0043 | 18.68 | 1.7 s | 72.8 s |
+| Learning | 63 | 28 | 35 | 0 | 1.35 | 1.44 | 0.73 | 3.62 | 426 ms | 194 ms |
+| No safe order | 200 | 91 | 105 | 4 | 1.37 | 1.65 | 0.54 | 18.74 | 242 ms | 130 ms |
+| All that reach a search | 263 | 119 | 140 | 4 | 1.37 | 1.60 | 0.54 | 18.74 | 667 ms | 324 ms |
 
-Where a search runs, the graph-based one is faster on more inputs than it is slower (125 against
-57), mostly on the proofs that no order exists (114 of 200, median speedup 1.55; at most 18.7
-times faster, `double-igp` on Pern with 20 flows, seed 2: 0.047 ms against 0.878 ms). Those times
-are small: the 125 inputs save 49.5 ms in all. The 57 inputs on which it is slower cost 71.2 s,
-19 of them over 100 ms and 5 over 1 s with the graph-based search, against at most 212 ms with
-the SMT one: the two hand-overs (30.5 s and 21.4 s, against 212 ms and 93 ms) and `double-igp` on
-Geant2012 with 20 flows, seed 0 (10.9 s, against 97.5 ms) above all. Over all 2,834 inputs the
-fallback takes 78.1 s with the graph-based search and 6.8 s with the SMT one (26.2 s and 6.5 s
-without the two hand-overs), and the whole synthesis 1,150 s and 1,072 s. The single runs of the
-learn experiment above, on a slower machine, gave the same picture (98.6 s and 7.8 s).
+The graph-based search orders all 63 inputs that have an order by learning, after at most 389
+dead ends, and hands none to the solver; its order is the SMT fallback's on 9 of them, and each is
+checked against every rule. On the 263 inputs together it takes 324 ms, 0.49 of the SMT
+fallback's 667 ms. It is faster outside the noise band on 119 of them and slower on 4 tiny proofs
+(at most 7 rules: 0.04 to 0.12 ms, against 0.03 to 0.08 ms). Its largest speedup is 18.7
+(`double-igp` on WideJpn with 20 flows, seed 1: 0.076 ms against 1.42 ms), and its slowest input
+takes 21.7 ms (`halve-igp` on Ntelos with 20 flows, seed 0, against 53.2 ms). By the rules left in
+the cyclic components after the decomposition, that is, by the size of what is left to search:
+
+| Rules in the cyclic components | Inputs | SMT: median | Total | Graph-based: median | Total | Graph-based / SMT, totals | Speedup: median | Graph-based faster | Within noise | Slower |
+|---|---|---|---|---|---|---|---|---|---|---|
+| Under 1,000 | 209 | 0.169 ms | 136 ms | 0.097 ms | 59.5 ms | 0.44 | 1.35 | 93 | 112 | 4 |
+| 1,000 to 9,999 | 36 | 2.22 ms | 136 ms | 1.54 ms | 86.0 ms | 0.63 | 1.31 | 15 | 21 | 0 |
+| 10,000 to 49,999 | 14 | 9.33 ms | 227 ms | 7.19 ms | 108 ms | 0.48 | 1.54 | 7 | 7 | 0 |
+| 50,000 or more | 4 | 44.0 ms | 168 ms | 17.5 ms | 69.8 ms | 0.42 | 2.56 | 4 | 0 | 0 |
+
+![Speedup of the graph-based fallback per input against the rules left to search, 263 inputs](eval/figures/f10_fallback_speedup.png)
+
+Both fallbacks run the same steps around the search: building the rules, the decomposition, the
+first greedy order and, with an order, its levels. On the 2,571 inputs that these steps settle
+they take 1.33 s and 1.34 s in all. Where the search needs few dead ends, the same steps are most
+of either time, and the ratio stays nearer 1: on the 178 inputs that need at most 6 dead ends the
+graph-based fallback takes 0.67 of the SMT fallback's time (82 ms against 123 ms), on the 85 that
+need more 0.44 (241 ms against 544 ms), and 0.41 on the 13 of these with 10,000 rules or more
+(141 ms against 346 ms). In the row of 1,000 to 9,999 rules the inputs with at most 6 dead ends
+carry a third of the SMT fallback's time (a tenth to a fifth in the other rows), and the
+graph-based fallback takes 0.70 of the time on them, hence the 0.63 of that row.
+
+**Earlier versions.** The first run of this comparison (commit `1139e07`) timed the first version
+of the learn search, which went back to the empty state after every dead end and ran Kahn's loop
+over every rule of the component each time. Over all 2,834 inputs its fallback took 78.1 s,
+against 6.8 s with the SMT fallback; on the 263 inputs that reach a search 72.8 s against 1.7 s,
+51.9 s of it on the two inputs that it handed to the solver after 1,000 dead ends (`double-igp` on
+`ba:50:2` with 50 flows, seed 13, and `halve-igp` on Ntelos with 20 flows, seed 0) and 10.9 s on
+`double-igp` on Geant2012 with 20 flows, seed 0 (97.5 ms with the SMT fallback). The current learn
+search (learning at the earliest point after which a dead end was certain and jumping back there
+instead of starting over, rules activated in rounds and checked through watched pairs, the
+mirrored direction) took 355 ms against 702 ms on those 263 inputs in a second run (commit
+`16495e5`). The shared steps have been made faster since, for both searches: on the 2,571 inputs
+that they settle they took 5.0 s with the SMT fallback in the first run, 1.63 s in the second and
+1.33 s now.
 
 ### A data-center change: hardware refresh of a Clos fabric (`clos-refresh`)
 
@@ -1496,7 +1526,7 @@ python3 eval/eval.py learn
 python3 eval/report.py
 ```
 
-The two rankings of the learn search on the 263 inputs that need a dead end (about 9 minutes):
+The two rankings of the learn search on the 263 inputs that need a dead end (about 4 minutes):
 
 ```bash
 python3 -c 'import gzip, json; [print(r["scenario"], r["topology"], r["flows"], r["seed"]) for r in map(json.loads, gzip.open("eval/results/corpus.jsonl.gz", "rt")) if r["outcome"] in ("solver", "none")]' > ranking-inputs.txt
@@ -1506,11 +1536,12 @@ python3 -c 'import gzip, json; [print(r["scenario"], r["topology"], r["flows"], 
 cargo run -p cursor-testkit --release --example learn_ranking -- ranking-inputs.txt
 ```
 
-The two searches timed side by side on the same inputs, three rounds each (about 65 minutes on
+The two searches timed side by side on the same inputs, three rounds each (about 80 minutes on
 4 cores; it needs the Topology Zoo files of `eval/fetch-zoo.sh`). `run` writes
 `eval/results/fallback-compare.jsonl`; `report` writes `eval/results/fallback-compare.csv` (one row
-per input), `eval/results/fallback-compare.md` (the tables and the columns) and the figure
-`eval/figures/f9_fallback_compare.png` (it needs matplotlib):
+per input), `eval/results/fallback-compare.md` (the tables and the columns) and the figures
+`eval/figures/f9_fallback_compare.png` and `eval/figures/f10_fallback_speedup.png` (it needs
+matplotlib):
 
 ```bash
 python3 eval/fallback_compare.py run
