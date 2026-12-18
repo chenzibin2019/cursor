@@ -606,52 +606,113 @@ without the solver, by the greedy order itself: it is Kahn's algorithm on the A-
 stringent rules an update waits for all of its predecessors and Kahn's loop fails on a cycle;
 with A-B rules an update `u` is *blocked* only while some unsatisfied rule has `u` as its last
 unapplied `P` update and none of its `N` applied, and then `u` waits for any one of that rule's
-`N` updates. At a dead end every update left is blocked:
+`N` updates. The search runs the loop on a growing set of *active* rules, as the solver search
+adds its rules lazily, and when it fails it goes back only as far as it must, as a CDCL solver
+backjumps. `Active` keeps, per active rule, the number of its `N` updates applied and the number
+and XOR of its unapplied `P` updates, so that applying or undoing an update costs one visit of
+each active rule it occurs in, and the updates each blocks follow from them:
 
-1. For each update `u` left, one blocking rule `c_u` is picked: the fewest `P` updates, then the
-   fewest `N` updates, then the lowest index (small `P` sides make the learnt rule small). All of
-   `N(c_u)` is unapplied, all of `P(c_u)` but `u` is applied.
-2. The **waiting graph** on the updates left has an edge `u -> a` for each `a` in `N(c_u)`. Every
+1. **Start.** The loop starts where the greedy order got stuck: its applied prefix, with the
+   blocker of each update left (the fewest `P` updates, then the fewest `N` updates, then the
+   lowest index: small `P` sides make small learnt rules) as the only active rules. The
+   *reference order* is the greedy order: its prefix, then the updates left in ascending order.
+   Every update left is blocked, so the first step is a dead end (step 4).
+2. **The next update** is the first one in the reference order that is neither applied nor
+   blocked, except that an update in the `N` of unsatisfied learnt rules goes first when one is
+   available: the one in the most of them, then the earliest in the reference order
+   (`AbTuning::learnt_first`, on by default; see below).
+3. **A full order: a round.** Kahn's loop applies no blocked update, so when every update is
+   applied the order satisfies every active rule. It is checked against the rules that are not
+   active (watched pairs, below); if it breaks none, it is the component's order. Otherwise at
+   most 8 of the broken rules become active, those with the fewest pairs (`|N| * |P|`, then the
+   index; a later check finds the others again if the order then still breaks them), the full
+   order becomes the reference order, and the loop goes back to just before the latest `P`
+   update of the new rule that the order breaks earliest: there that rule blocks it. Each round
+   (`learn_rounds`) activates rules for good, so there are at most as many rounds as rules.
+4. **A dead end and its earliest doomed prefix.** When every update left is blocked, the search
+   looks for the shortest prefix of the applied updates that already makes a dead end certain. A
+   blocker `c` of an update `u` left blocks `u` in every prefix that holds the other `P` updates
+   of `c`, since none of its `N` is applied; let `from(c)` be the length of the shortest such
+   prefix. A prefix of length `t` is *doomed* when a nonempty set `K` of the updates left has, for
+   each `u` in `K`, a blocker `c_u` with `from(c_u) <= t` and `N(c_u)` inside `K`: after it no
+   update of `K` can ever be applied. Doom grows with `t` and the dead end itself is doomed, so
+   one sweep down from the dead end finds the shortest doomed prefix: as `t` falls, a blocker
+   stops counting once its `from` exceeds `t` or an update of its `N` escapes, and an update
+   escapes once none of its blockers counts; the sweep stops before every update left has
+   escaped. Each update of the greatest doomed `K` there gets one blocker (`from <= t`, `N`
+   inside `K`; the fewest `P` updates, then the fewest `N` updates, then the lowest index,
+   learnt rules after the component's).
+5. **Knots.** The **waiting graph** on `K` has an edge `u -> a` for each `a` in `N(c_u)`. Every
    node has an edge (`N` is not empty) and none points to itself (`N` and `P` are disjoint), so
-   the graph has a sink strongly connected component of two or more updates: a **knot** `K`, whose
+   the graph has a sink strongly connected component of two or more updates: a **knot**, whose
    updates wait only for each other. (Deadlock detection draws the same line: requests that need
    all of their resources deadlock on a cycle, requests that need any one of them on a knot.)
    Tarjan's algorithm finds the sink components.
-3. From every knot `K` the rule "one of `K` before the last of `B`" is learnt, with `B` the union
-   of `P(c_u)` minus `u` over `u` in `K` (all applied). Every safe order satisfies it: let `u` be
-   the first update of `K` in the order; `c_u` holds, so some `a` in `N(c_u)` comes before the
-   last update of `P(c_u)`; `a` lies in `K` and so after `u`, hence the last update of `P(c_u)`
-   is after `u`, is not `u`, and lies in `B`. The argument uses only the rules `c_u`, which are
-   recorded as the learnt rule's premises.
-4. If some knot has an empty `B`, its updates wait for nothing that is applied: the first of them
-   in any order breaks its rule, so no order exists. The proof is the knot's blockers, each learnt
-   rule replaced by its premises down to original rules (`proof_rules` counts them); it is shrunk
-   like the solver's subset below.
-5. Otherwise the learnt rules join the component's rules and the loop starts again from the empty
-   state. The dead end is a bad state of each learnt rule (all of `B` applied, none of `K`), so
-   the loop never returns to it, and the earlier rules allowed it, so every dead end is new;
-   there are finitely many states, so the loop ends, with an order (checked against every rule,
-   as always) or with a proof. A plain stringent cycle is the special case in which every blocker
-   has a single `P` update: the first knot has an empty `B`.
+6. **A new A-B rule.** From every knot `K` the rule "one of `K` before the last of `B`" is
+   learnt, with `B` the union of `P(c_u)` minus `u` over `u` in `K`: all applied, the latest at
+   position `t - 1` (were it earlier, a shorter prefix would be doomed). Every safe order
+   satisfies it: let `u` be the first update of `K` in the order; `c_u` holds, so some `a` in
+   `N(c_u)` comes before the last update of `P(c_u)`; `a` lies in `K` and so after `u`, hence the
+   last update of `P(c_u)` is after `u`, is not `u`, and lies in `B`. The argument uses only the
+   rules `c_u`, which are recorded as the learnt rule's premises. The doomed prefix breaks the
+   learnt rule (all of `B` applied, none of `K`), and the loop goes back to just after the second
+   latest update of `B` (to the empty prefix when `B` has one update): there the learnt rule
+   blocks the latest update of `B`, as a CDCL solver backjumps to the level at which its learnt
+   clause becomes unit. With several knots it goes back to the earliest of these points.
+7. **The proof.** If some knot has an empty `B` (every knot has when `t` is 0), its updates wait
+   for nothing that is applied: the first of them in any order breaks its rule, so no order
+   exists. The proof is the knot's blockers, each learnt rule replaced by its premises down to
+   original rules (`proof_rules` counts them); it is shrunk like the solver's subset below. A
+   plain stringent cycle is the special case in which every blocker has a single `P` update.
 
-The ranking puts the learnt rules first (`AbTuning::learnt_first`, on by default): among the
-updates that may come next, those that satisfy the most unsatisfied learnt rules go first, and the
-greedy key decides among the rest. A learnt rule asks for one update of its knot before the last
-of `B`; counted like any other rule, one rule more among thousands hardly moves the ranking, and
-the loop meets almost the same knot again. The two rankings differ only after a first dead end;
-on the 263 corpus inputs that need one (`cursor-testkit/examples/learn_ranking.rs`), the
-learnt-first ranking needs 3,356 dead ends and 2 hand-overs on the 63 that have an order (93 s),
-against 5,625 and 3 when a learnt rule counts like any other (197 s): fewer dead ends on 28 of
-them (from 1,000 and a hand-over to 62 on one, from 443 to 39 on another), as many on 28 and more
-on 7 (from 81 to 612 on one, and from 359 to a hand-over on another). On the 200 without an order
-they need about as many (4,131 against 4,056): a proof has to rule out every order, and the
-ranking only changes which order is tried first. A restart from the empty state keeps the search
-simple; backjumping instead (keeping the order up to the first update of the knot's `B` and
-redoing only the rest) gave no gain on the inputs tried and is not implemented.
+The applied prefix never breaks an active rule: Kahn's loop applies no blocked update, and the
+step back after a round or a dead end undoes what breaks a new rule. Each dead end learns a rule
+that its doomed prefix breaks, so no later prefix is that doomed prefix, and the earlier rules
+allowed it, so every dead end has a doomed prefix of its own. There are finitely many sequences
+of updates and at most as many rounds as rules, so the search ends, with an order (checked
+against every rule, as always) or with a proof.
+
+**Watched pairs.** A full order is checked only where it can break something new. Each rule that
+is not active is watched by a pair `(a, b)`, `a` in `N` and `b` in `P`, that the last checked
+order has in the right order (the rule's earliest `N` update and its latest `P` update there): an
+order that keeps `a` before `b` satisfies the rule. A check looks at the rules whose pair the new
+order inverts and at those not watched yet; a broken rule that a round leaves inactive waits for
+the next check. The forward direction starts with every rule that its greedy prefix satisfied
+watched by the pair that satisfied it (an `N` update applied while a `P` update was not), so its
+first check looks only at the others; the mirrored direction starts from the forward one's
+pairs. The pairs are the buckets of a `k * k` table, for components of at most 2,048 updates;
+larger ones check every rule that is not active. The solver watches two literals per clause for
+the same reason.
+
+**Both directions.** The reverse of a safe order is a safe order of the mirrored rules, `(P, N)` for
+every rule `(N, P)`: with `pos'(u) = k - 1 - pos(u)`, `min pos(N) < max pos(P)` reads `min pos'(P) <
+max pos'(N)`. A search on the mirrored rules builds the order from its last update back. The greedy
+order is built front to back, and a mirror image is a different problem for it (`halve-igp` inputs
+are the mirror images of `double-igp` ones; README, "The fallback on the A-B rules"). So the learn
+search also runs the mirrored direction, once the forward one looks lost: after 64 dead ends in a
+component, or one per 4,096 literals of its rules when that is more. It starts from its own greedy
+order (one more candidate; `mirrored` counts these components; a valid greedy order is the answer,
+reversed), and the two directions then take turns, a step each: to the next full order or dead end.
+Each has its own active and learnt rules. The start costs a greedy pass over every rule of the
+component, and from then on the forward direction gets half the steps, so it starts later on a large
+component. Measured on the 263 corpus inputs that need a dead end, timed in one process with the
+starts interleaved (the least of 9 runs each): without the mirrored direction three of them reach
+1,000 dead ends and the solver (`double-igp` on Geant2012 and `halve-igp` on Ntelos, both with 20
+flows and seed 0, and `halve-igp` on `ba:50:2` with 50 flows and seed 14), and starting it after 32
+dead ends instead took about 4% more time in all, 6% more on the 16 slowest inputs.
+
+**Learnt rules first.** Step 2 puts first the updates that satisfy unsatisfied learnt rules
+(`AbTuning::learnt_first`, on by default; off, the next update is the first available one in the
+reference order, and a learnt rule only blocks, like any other). A learnt rule asks for one update
+of its knot before the last of `B`; as one more blocking rule it would only hold the latest update
+of `B` back, and the loop would tend to meet almost the same knot again. The two rankings differ
+only after a first dead end; `cursor-testkit/examples/learn_ranking.rs` compares them on the corpus
+inputs that need one.
 
 The search is exact on its own, and exponential in the worst case, as any exact method must be.
-After `max_dead_ends` dead ends in one component (`cursor synth`: 1,000) it hands the component to
-the solver, with the last candidate order (its stuck prefix, then the updates left) as the first
+After `max_dead_ends` dead ends in one component, both directions together (`cursor synth`:
+1,000), it learns nothing from the last one and hands the component to the solver, with the
+forward direction's applied prefix, then the updates left in its reference order, as the first
 candidate of the lazy rules (`handoffs`); learnt rules follow from the original ones and are not
 handed over. A proof found at the last dead end allowed is still a proof. Every learnt fact is
 itself an A-B rule over update names, so a proof reads as rules, unlike a learnt clause over edge
@@ -665,11 +726,17 @@ variables. The CDCL solver does the same kind of work in graph terms:
 | learnt clause | these edges cannot all be chosen together |
 | backjump | undo the choices that led there |
 
+The learn search takes three of its techniques over in its own terms: rules added lazily (the
+rounds), watched literals (the watched pairs) and the backjump to the point where the learnt fact
+first applies (to just after the second latest update of `B`).
+
 Both searches run the decomposition and the first greedy order identically, so an input that
 these settle gets the same order and counters under either. Counters of the learn search:
-`learn_components` (components it settled after at least one dead end), `dead_ends`,
-`learnt_rules`, `learnt_a_updates` and `learnt_b_updates` (the sizes of their `N` and `P` sides,
-summed), `proof_rules` and `handoffs`. `shrink` runs with the search it was given.
+`learn_components` (components it ordered after at least one dead end, without the solver),
+`dead_ends` (both directions), `learnt_rules`, `learnt_a_updates` and `learnt_b_updates` (the
+sizes of their `N` and `P` sides, summed), `proof_rules`, `handoffs`, `learn_rounds`,
+`activated_rules` (the rules that rounds activated; the blockers it starts from are not counted)
+and `mirrored`. `shrink` runs with the search it was given.
 
 Measured on the 2,834 corpus inputs with cyclic stringent rules (`eval/eval.py learn`, both
 searches on each input; the tables are in the README, "The fallback on the A-B rules"): the
@@ -684,7 +751,8 @@ component (26 to 39 ms a pass with 41,660 to 71,951 rules), while a solver round
 once and resolves its conflicts on the rules handed to it (at most 432 on these inputs).
 
 Over the whole corpus (`eval/eval.py corpus-learn`: the 28,802 inputs whose analysis gave rules,
-again under the learn search), the stringent rules order 19,172 of the 19,200 BGP inputs (1 graph;
+again under the learn search, in its first version, which went back to the empty state after every
+dead end), the stringent rules order 19,172 of the 19,200 BGP inputs (1 graph;
 the decomposition orders the other 28, 2 graphs) and 6,796 of the 9,602 IGP inputs; of the other
 IGP inputs 1,976 explore 2 graphs, 665 explore 3 and 165 more than 3. The fallback takes under
 10 ms on 2,639 of the 2,834 inputs with cyclic stringent rules. The 480 other inputs, whose
@@ -1969,11 +2037,11 @@ run; `decomposition`, `greedy`, `learn` or `solver`: it found the order, and thi
 it, `learn` when the learn search needed a dead end and no hand-over; `none`: no safe order;
 `budget`), its `rule_updates`, `component_updates`, `component_rules`, `solver_updates`,
 `solver_rules`, `conflicts` and its time in seconds (these seven are `-` when the eighth is).
-With `--fallback-search` given explicitly, a second line with twelve fields follows: `search`,
+With `--fallback-search` given explicitly, a second line with fifteen fields follows: `search`,
 the search (`solver` or `learn`), `graphs`, `decomposed`, `candidates`, solver rounds, then the
 learn search's dead ends, learnt rules, updates in their `one_of` and `before_last_of` sides,
-proof rules and hand-overs (`-` when the fallback did not run; the last six are `-` under the
-solver search). The rules are filled whenever they were derived, also when ordering then
+proof rules, hand-overs, rounds, activated rules and mirrored components (`-` when the fallback
+did not run; the last nine are `-` under the solver search). The rules are filled whenever they were derived, also when ordering then
 fails. `scripts/sweep.sh` and `scripts/scale.sh` read the first seven fields into their tables.
 
 `--no-fallback` stops after the level-based synthesis (`Options::fallback` off).

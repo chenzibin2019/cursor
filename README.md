@@ -628,50 +628,61 @@ learns from every candidate that fails which edges to try next:
 
 1. **Kahn's loop on the A-B rules.** Updates are applied one at a time. An update is *blocked*
    while it is the last unapplied update of the `P` side of a rule none of whose `N` updates is
-   applied: applying it would break that rule. Any other update may come next, and the ranking of
-   the greedy order (step 3 above) picks one. With stringent rules an update waits for all of its
-   predecessors, and the loop gets stuck on a cycle; with A-B rules a blocked update waits for any
-   one update of the blocking rule's `N`.
-2. **A dead end and its knot.** When every update left is blocked, each gets one blocking rule
-   (the one with the fewest `P` updates). In the graph of "`u` waits for `a`" (an edge to each `a`
-   in the blocking rule's `N`) every update left waits for another, so some strongly connected
-   component waits for nothing outside itself: a *knot*. Deadlock detection draws the same line:
-   requests that need all of their resources deadlock on a cycle, requests that need any one of
-   them on a knot.
-3. **A new A-B rule.** From a knot `K` the search learns the rule "one of `K` before the last of
-   `B`", where `B` collects the other `P` updates of the knot's blocking rules, all of them
-   already applied. Every safe order satisfies it (the first update of `K` in a safe order comes
-   before an update of `B`; docs/design.md, section 5), and the dead end violates it, so the loop
-   never gets there again. In graph terms the learnt rule is the next set of edges to try: one
-   edge from the knot into `B`.
-4. **Again, learnt rules first.** The loop starts again from the empty state with the learnt rules
-   added, and its ranking puts first the updates that satisfy the most learnt rules: one rule
-   more among thousands of original ones would hardly change the order otherwise.
+   applied: applying it would break that rule. Any other update may come next: the first one in
+   the last full order tried (at first the greedy order of step 3 above). With stringent rules an
+   update waits for all of its predecessors, and the loop gets stuck on a cycle; with A-B rules a
+   blocked update waits for any one update of the blocking rule's `N`.
+2. **Rules only where needed.** The loop starts where the greedy order got stuck, and only the
+   rules that blocked it take part. When every update is applied, the order is checked against the
+   other rules; the rules it breaks join the loop (at most 8 at a time, as the solver of step 4
+   adds them), and the loop goes back to just before the update at which the first of them
+   breaks. A check looks only at the rules that the new order can break: each rule is watched by
+   one pair of its updates that the last order had in the right order (at first, the pair with
+   which the greedy order satisfied it), and keeps holding while that pair does.
+3. **A dead end and its knot.** When every update left is blocked, the search looks for the
+   earliest point of the order so far after which this was certain, and there gives each update
+   that was doomed one blocking rule (the one with the fewest `P` updates). In the graph of "`u`
+   waits for `a`" (an edge to each `a` in the blocking rule's `N`) every such update waits for
+   another, so some strongly connected component waits for nothing outside itself: a *knot*.
+   Deadlock detection draws the same line: requests that need all of their resources deadlock on
+   a cycle, requests that need any one of them on a knot.
+4. **A new A-B rule.** From a knot `K` the search learns the rule "one of `K` before the last of
+   `B`", where `B` collects the other `P` updates of the knot's blocking rules, all of them already
+   applied at that point. Every safe order satisfies it (the first update of `K` in a safe order
+   comes before an update of `B`; docs/design.md, section 5), and the order so far breaks it. In
+   graph terms the learnt rule is the next set of edges to try: one edge from the knot into `B`.
+   The loop goes back to just after the second latest update of `B`, where the new rule blocks the
+   latest one (as a CDCL solver backjumps to where its learnt clause applies), and from there puts
+   first the updates that satisfy the most learnt rules. After 64 dead ends (more on a large
+   component) it also runs on the mirror image of the rules, which builds the order from its last
+   update, and the two take turns.
 5. **The proof.** If a knot's `B` is empty, its updates wait for nothing that is applied: whichever
    of them comes first in an order breaks its rule, so no safe order exists. The rules behind the
    knot (learnt rules replaced by the rules they were learnt from) are the explanation, shrunk to
    a minimal set as before.
 
-Each dead end is a state that the earlier rules allowed and the new one forbids, and there are
-finitely many states, so the loop ends, with an order (checked against every rule, as always) or
-with a proof: the search is exact on its own. Every fact it learns is itself an A-B rule over update
-names. Deciding whether a safe order exists is NP-complete ("`a` lies between `b` and `c`" is two
-A-B rules, which encode Betweenness), so every exact search is exponential in the worst case;
-after 1,000 dead ends in one component (`--max-dead-ends`) the component goes to the solver of
-step 4 (a hand-over). The default search, `--fallback-search solver`, is the solver of steps 4 and
-5; its CDCL search does the same work in other terms (a decision chooses an edge, a conflict is a
-cycle among the chosen edges, a learnt clause says that some edges cannot all be chosen), but what
-it learns is a clause over edge variables, not a rule.
+The loop never builds an order that breaks a rule taking part in it, and each dead end adds a rule
+that the order so far breaks, so it never gets there again; there are finitely many orders and
+rules, so the loop ends, with an order (checked against every rule, as always) or with a proof:
+the search is exact on its own. Every fact it learns is itself an A-B rule over update names.
+Deciding whether a safe order exists is NP-complete ("`a` lies between `b` and `c`" is two A-B
+rules, which encode Betweenness), so every exact search is exponential in the worst case; after
+1,000 dead ends in one component (`--max-dead-ends`) the component goes to the solver of step 4 (a
+hand-over). The default search, `--fallback-search solver`, is the solver of steps 4 and 5; its
+CDCL search does the same work in other terms (a decision chooses an edge, a conflict is a cycle
+among the chosen edges, a learnt clause says that some edges cannot all be chosen), but what it
+learns is a clause over edge variables, not a rule.
 
 **Graphs explored before the order.** The dependency graphs on all updates that the fallback
 builds, in sequence, are: the stringent graph (cyclic on every input here); the decomposed graph,
 when step 2 settled any rule (rules satisfied by the order of the components keep only their edges
-between components); then one candidate order per pass of the loop: the first, and one more after
-every dead end that is not the proof. An input settled by the decomposition explores 2 graphs, one
-settled by the first greedy order 2 or 3. Under the solver search each solver round that returns
-an order is a candidate in place of a dead end. `--stats` writes the counts to `stats.fallback`
-(`graphs`, `decomposed`, `candidates`) under either search, and `--summary` adds a line with them
-when `--fallback-search` is given.
+between components); then the candidate orders: the first, and one more after every dead end that
+is neither the proof nor the last one allowed, after every full order that breaks a rule not yet
+in the loop, and for the first order of the mirror image. An input settled by the decomposition
+explores 2 graphs, one settled by the first greedy order 2 or 3. Under the solver search each
+solver round that returns an order is a candidate. `--stats` writes the counts to
+`stats.fallback` (`graphs`, `decomposed`, `candidates`) under either search, and `--summary` adds
+a line with them when `--fallback-search` is given.
 
 **Measured.** `python3 eval/eval.py learn` runs every input of the corpus whose stringent rules are
 cyclic under both searches: 2,834 of its 29,282 inputs, all generated by `cursor gen` (`double-igp`
@@ -740,14 +751,18 @@ rules over update names, and its count of graphs is the measure of this section.
 
 **The whole corpus under the learn search.** `python3 eval/eval.py corpus-learn` runs the corpus
 again with `--fallback-search learn`, each input once, with the same budgets and the same limit of
-60 s per input as the corpus run. It reruns the 28,802 inputs whose analysis gave rules there
-(19,200 of the 19,206 BGP inputs and 9,602 of the 10,076 IGP inputs) and, with `--undecided`, the
-480 others, whose analysis stopped before there were rules (*not analysed*, below). Every verdict
-is the corpus run's, the stringent rules, the decomposition and the first greedy order settle the
-same inputs, and each of the 2,834 inputs with cyclic stringent rules explores as many graphs,
-after as many dead ends, as in the learn experiment above. The dependency graphs explored per
-input, the stringent graph included, so that 1 graph means that the stringent rules gave the order
-and 2 graphs one graph after the stringent one:
+60 s per input as the corpus run. It ran with the first version of the learn search, which went back
+to the empty state after every dead end and ran Kahn's loop over every rule each time; the inputs
+that the stringent rules, the decomposition or the first greedy order settle run the same code under
+both versions, and the learn experiment above measures the current one on the 2,834 inputs with
+cyclic stringent rules. It reruns the 28,802 inputs whose analysis gave rules there (19,200 of the
+19,206 BGP inputs and 9,602 of the 10,076 IGP inputs) and, with `--undecided`, the 480 others, whose
+analysis stopped before there were rules (*not analysed*, below). Every verdict is the corpus run's,
+the stringent rules, the decomposition and the first greedy order settle the same inputs, and each
+of the 2,834 inputs with cyclic stringent rules explores as many graphs, after as many dead ends, as
+in the learn experiment with the same version. The dependency graphs explored per input, the
+stringent graph included, so that 1 graph means that the stringent rules gave the order and 2 graphs
+one graph after the stringent one:
 
 | Inputs | All | Not analysed | 1 graph (stringent rules) | 2 graphs | 3 | 4 | 5 | 6 to 10 | 11 to 100 | 101 to 1,000 | Over 1,000 |
 |---|---|---|---|---|---|---|---|---|---|---|---|
