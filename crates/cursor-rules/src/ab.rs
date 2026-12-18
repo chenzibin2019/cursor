@@ -122,7 +122,8 @@ pub struct AbStats {
     /// Rules of the components that those orders broke, which the learn search then activated.
     pub activated_rules: u64,
     /// Components on which the learn search also ran its mirrored direction (the rules with `N`
-    /// and `P` swapped, which order the updates from the last one), after 32 dead ends.
+    /// and `P` swapped, which order the updates from the last one), after 64 dead ends, or one
+    /// per 4,096 literals of the component's rules when that is more.
     pub mirrored: u32,
 }
 
@@ -1912,8 +1913,9 @@ impl<'a> Engine<'a> {
         let mut at = vec![0u32; k];
         let mut dead_ends = 0u64;
         let mut turn = 0usize;
+        let mirror_at = mirror_after(cl.local.len());
         loop {
-            if dirs.len() == 1 && dead_ends >= MIRROR_AFTER {
+            if dirs.len() == 1 && dead_ends >= mirror_at {
                 // Start the mirrored direction from its own greedy order: one more candidate.
                 self.stats.mirrored += 1;
                 self.stats.candidates += 1;
@@ -2829,8 +2831,21 @@ impl Active {
 /// Broken rules activated per full order of the learn search: those with the fewest pairs.
 const BATCH: usize = 8;
 
-/// Dead ends of the forward direction of the learn search before the mirrored one starts.
-const MIRROR_AFTER: u64 = 32;
+/// Dead ends of the forward direction of the learn search before the mirrored one starts, at
+/// least.
+const MIRROR_AFTER: u64 = 64;
+
+/// Literals of a component's rules per dead end before the mirrored direction starts.
+const MIRROR_LITERALS: usize = 4096;
+
+/// Dead ends of the forward direction before the mirrored one starts, for a component whose
+/// rules have `literals` literals. The mirrored direction starts with a greedy pass over all of
+/// them and then takes every other turn, so it pays off only where the forward direction is
+/// lost: it starts after [`MIRROR_AFTER`] dead ends, and on a large component, where that pass
+/// costs more, after one per [`MIRROR_LITERALS`] literals.
+fn mirror_after(literals: usize) -> u64 {
+    MIRROR_AFTER.max((literals / MIRROR_LITERALS) as u64)
+}
 
 /// What one step of a direction of the learn search ended with.
 enum Step {
@@ -3011,7 +3026,9 @@ impl Watch {
     }
 
     /// Watches each rule by the pair that the greedy order satisfied it with (`pairs`, from
-    /// [`greedy_run`]); a rule without one (`NIL`) stays not watched yet.
+    /// [`greedy_run`]); a rule without one (`NIL`) stays not watched yet. The rules that a
+    /// direction starts with as active, the blockers, have none: an active rule is never
+    /// watched (see [`Watch::seed`]).
     fn plant(&mut self, pairs: &[u32]) {
         self.fresh.clear();
         for (j, &b) in pairs.iter().enumerate() {
@@ -4929,11 +4946,27 @@ mod tests {
             };
             let initial =
                 |rng: &mut Rng| -> Vec<bool> { (0..m).map(|_| rng.below(4) == 0).collect() };
-            let first = (
-                Watch::new(k, m).expect("few updates"),
-                initial(&mut rng),
-                shuffled(&mut rng, k),
-            );
+            let mut w = Watch::new(k, m).expect("few updates");
+            let active = initial(&mut rng);
+            if rng.below(2) == 0 {
+                // Watched from the start, as from the greedy order's pairs: any pair of a rule's
+                // `N` and `P` updates, or none, and none for an active rule (the greedy order
+                // leaves the rules unsatisfied that the learn search starts with as active).
+                let pairs: Vec<u32> = (0..m)
+                    .map(|j| {
+                        let (ns, ps) = (cl.neg(j), cl.pos(j));
+                        if active[j] || rng.below(4) == 0 {
+                            NIL
+                        } else {
+                            let a = ns[rng.below(ns.len() as u64) as usize];
+                            let b = ps[rng.below(ps.len() as u64) as usize];
+                            a * k as u32 + b
+                        }
+                    })
+                    .collect();
+                w.plant(&pairs);
+            }
+            let first = (w, active, shuffled(&mut rng, k));
             let mut dirs = vec![first];
             let seed_at = rng.below(4);
             for step in 0..10 {

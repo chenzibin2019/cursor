@@ -353,7 +353,8 @@ pub struct LearnStats {
     /// Rules that those orders broke, which the search then made active.
     pub activated_rules: u64,
     /// Components on which the search also ran its mirrored direction (from the last update
-    /// back), after 32 dead ends.
+    /// back), after 64 dead ends, or one per 4,096 literals of the component's rules when that
+    /// is more.
     pub mirrored: u32,
 }
 
