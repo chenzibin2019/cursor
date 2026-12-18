@@ -67,7 +67,7 @@ pub struct SynthArgs {
     /// The instance file, or `-` for standard input.
     #[arg(value_name = "FILE | -")]
     pub input: PathBuf,
-    /// Worker threads; 0 means one per core.
+    /// Worker threads; 0 means one per core. The fallback uses at most 8, on large rule sets.
     #[arg(long, value_name = "N", default_value_t = Options::default().threads)]
     pub threads: usize,
     /// One next hop per router (the lowest link) instead of equal-cost multi-path forwarding.

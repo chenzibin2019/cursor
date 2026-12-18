@@ -47,7 +47,8 @@ const WORKER_STACK: usize = 256 << 20;
 /// Options of [`analyze`] and [`synthesize`].
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct Options {
-    /// Worker threads; 0 means one per core.
+    /// Worker threads; 0 means one per core. The fallback uses at most 8, on large rule sets
+    /// ([`AbOptions::threads`]).
     pub threads: usize,
     /// Equal-cost multi-path forwarding; otherwise one next hop per state, the lowest link id.
     pub ecmp: bool,
@@ -1537,6 +1538,7 @@ pub fn synthesize_with(
                     max_conflicts: opts.max_conflicts,
                     search: opts.fallback_search,
                     max_dead_ends: opts.max_dead_ends,
+                    threads: opts.threads,
                 },
             );
             let time = tf.elapsed();

@@ -465,7 +465,8 @@ and learns a new A-B rule at each (the learn search, `AbSearch::Learn`, below).
 ```rust
 pub struct AbOptions { pub max_conflicts: u64,           // 0: no limit
                        pub search: AbSearch,             // default Solver
-                       pub max_dead_ends: u64 }          // learn search, per component; 0: no limit
+                       pub max_dead_ends: u64,           // learn search, per component; 0: no limit
+                       pub threads: usize }              // large inputs; 0: available parallelism
 pub enum AbSearch { Solver, Learn }
 pub struct AbStats {                                     // all deterministic counters
     pub rounds: u32, pub components: u32, pub component_updates: u64, pub component_clauses: u64,
@@ -575,15 +576,18 @@ after inserting `x -> y` it collects the nodes reachable from `y` and those reac
 since it would close a cycle. Its explanation (the path through `x -> y`) is stored only while
 the assignment lives.
 
-**Guided start.** Before the solver, a greedy order is built by the safe-prefix rule: with `A`
-the applied updates, applying `u` is unsafe iff some unsatisfied rule has `u` as its last
-unapplied `P` update. Updates in no unsatisfied `P` go first (smallest id first); among the rest
-the greedy prefers the update that satisfies most rules, then the one in fewest unsatisfied `P`,
-then the smallest id. If the greedy never gets stuck, its order is valid and is the answer for
-the component. Otherwise it is the first candidate of the lazy rules below. A solver run is
-guided by its candidate: the initial topological order is the candidate with each hub right after
-the earliest update of its `N`, and the edges from the earliest `N` update and to the latest `P`
-update start with saved phase true and are decided first.
+**Guided start.** Before the solver, a greedy order is built by the safe-prefix rule: with `A` the
+applied updates, applying `u` is unsafe iff some unsatisfied rule has `u` as its last unapplied `P`
+update. Updates in no unsatisfied `P` go first (smallest id first); among the rest the greedy
+prefers the update that satisfies most rules, then the one in fewest unsatisfied `P`, then the
+smallest id. Each unsatisfied rule watches two of its unapplied `P` updates, as the solver watches
+two literals of a clause: a step visits only the rules that watch the update it applies, each of
+which watches another unapplied `P` update if it has one, and otherwise has found its last one,
+which is now blocked. If the greedy never gets stuck, its order is valid and is the answer for the
+component. Otherwise it is the first candidate of the lazy rules below. A solver run is guided by
+its candidate: the initial topological order is the candidate with each hub right after the
+earliest update of its `N`, and the edges from the earliest `N` update and to the latest `P` update
+start with saved phase true and are decided first.
 
 **Lazy rules.** The solver does not get a component's rules up front. It starts from a candidate
 order (the greedy one; the index order with `guided` off) and no rule. Each round lists the
@@ -771,7 +775,23 @@ Every kept edge points forward in the order, so the kept graph is acyclic, and e
 `N` update before all its kept `P` updates, so every linear extension satisfies every rule. The
 graph is layered as in `synthesize_levels`. When the order respects every stringent rule, case 1
 keeps all of them and the levels are those of `synthesize_levels`. An order that is not a valid
-permutation gives the error of `check_sequence`.
+permutation gives the error of `check_sequence`. With at most 128 updates `synthesize_ab` gathers
+the kept edges of all rules as one relation over the updates (the updates that some rule keeps
+after `u` through its hub, a bit set per update) in one pass over the rules, and takes the
+longest chains on the updates alone: a chain only goes through hubs, and a hub's value is the
+largest value of its kept `P` updates, so the levels are the same.
+
+**Large inputs.** With at most 128 updates every rule also keeps its `N` and its `P` as bit sets,
+which the decomposition, the peeling and the levels read. A pass over all the rules of an input
+with at least 2^18 literals runs on several threads, one per 2^17 literals, at most 8 and at most
+`AbOptions::threads` (`cursor synth --threads`; 0: the available parallelism): building the rules
+(each thread takes a run of clauses with about the same number of literals: when every clause lists
+distinct updates in increasing order and has both sides, a clause's place in the flat array is its
+place in the database; otherwise the build runs on one thread), copying a component's rules into
+its local update ids for its search, and gathering the kept edges of the levels (one relation per
+thread, joined by union). Each thread writes its own part of the output, so the result is the same
+for any number of threads; a unit test forces 2 to 4 threads on small inputs and compares every
+result with that of one thread.
 
 **Unsatisfiable subset.** When a component has no order, the error names a subset of its rules
 that has no order on its own: the rules the solver was given, or the rules behind the learn
@@ -1626,7 +1646,7 @@ pub struct LearnStats { /* the learn search's counters */ }
 3. **Merge** into one `ClauseDb` in instance order; `synthesize` then runs `normalize`.
 4. **Order** in two steps, as in the paper. First `synthesize_levels` on the stringent rules.
    If they are cyclic and `fallback` is on, `synthesize_ab` on the same rules with
-   `max_conflicts`, `fallback_search` and `max_dead_ends` (section 5); only then is
+   `max_conflicts`, `fallback_search`, `max_dead_ends` and `threads` (section 5); only then is
    `fallback_search` read. Either step's levels go through `sequence` and
    `check_sequence` (a failing check is a bug and panics). When the second step proves that
    no order exists the result is `NoSafeOrder` with the rules of the reported subset and their

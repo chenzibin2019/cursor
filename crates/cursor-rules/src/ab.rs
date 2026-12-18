@@ -35,6 +35,10 @@ pub struct AbOptions {
     /// With [`AbSearch::Learn`]: dead ends per component before the solver takes over from the
     /// last candidate order; 0 means no limit. A count, like `max_conflicts`.
     pub max_dead_ends: u64,
+    /// Most threads for a pass over the rules of a large input (from 2^18 literals on: building
+    /// the rules, setting up a component's search, gathering the edges of the levels); 0 means
+    /// the available parallelism. At most 8 are used, and the result is the same for any number.
+    pub threads: usize,
 }
 
 /// How [`synthesize_ab`] searches an irreducible component whose greedy order is stuck. Both
@@ -299,6 +303,9 @@ struct Rules {
     /// Per update: the clauses with it in `N`, and in `P`.
     ncount: Vec<u32>,
     pcount: Vec<u32>,
+    /// Most threads for a pass over these rules ([`AbOptions::threads`]; 0: the available
+    /// parallelism).
+    threads: usize,
 }
 
 /// Most updates for [`Rules::masks`].
@@ -308,8 +315,8 @@ const MASK_UPDATES: usize = 128;
 const PAR_LITS: usize = 1 << 17;
 
 /// The threads to share a pass over `lits` literals: one below `2 * PAR_LITS`, otherwise one
-/// per `PAR_LITS` literals, at most the available parallelism and 8.
-fn par_threads(lits: usize) -> usize {
+/// per `PAR_LITS` literals, at most `cap` (0: the available parallelism) and 8.
+fn par_threads(lits: usize, cap: usize) -> usize {
     #[cfg(test)]
     {
         let t = TEST_THREADS.with(|t| t.get());
@@ -317,13 +324,14 @@ fn par_threads(lits: usize) -> usize {
             return t;
         }
     }
-    if lits < 2 * PAR_LITS {
+    if lits < 2 * PAR_LITS || cap == 1 {
         return 1;
     }
-    std::thread::available_parallelism()
-        .map_or(1, |p| p.get())
-        .min(lits / PAR_LITS)
-        .min(8)
+    let cap = match cap {
+        0 => std::thread::available_parallelism().map_or(1, |p| p.get()),
+        c => c,
+    };
+    cap.min(lits / PAR_LITS).min(8)
 }
 
 #[cfg(test)]
@@ -450,23 +458,22 @@ fn build_chunk<const MASKS: bool>(
 }
 
 impl Rules {
-    fn build(db: &ClauseDb, n: usize) -> Result<Rules, AbError> {
-        let threads = par_threads(db.num_lits());
-        if threads > 1 {
-            let par = if n <= MASK_UPDATES {
-                Self::build_par::<true>(db, n, threads)
-            } else {
-                Self::build_par::<false>(db, n, threads)
-            };
-            if let Some(rules) = par {
-                return Ok(rules);
-            }
-        }
-        if n <= MASK_UPDATES {
-            Self::build_with::<true>(db, n)
-        } else {
-            Self::build_with::<false>(db, n)
-        }
+    /// The rules of `db` over `n` updates; a pass over all of them uses at most `threads`
+    /// threads (0: the available parallelism).
+    fn build(db: &ClauseDb, n: usize, threads: usize) -> Result<Rules, AbError> {
+        let par = par_threads(db.num_lits(), threads);
+        let built = match par {
+            1 => None,
+            _ if n <= MASK_UPDATES => Self::build_par::<true>(db, n, par),
+            _ => Self::build_par::<false>(db, n, par),
+        };
+        let mut rules = match built {
+            Some(rules) => rules,
+            None if n <= MASK_UPDATES => Self::build_with::<true>(db, n)?,
+            None => Self::build_with::<false>(db, n)?,
+        };
+        rules.threads = threads;
+        Ok(rules)
     }
 
     /// [`Rules::build_with`] on `threads` threads, each with a run of clauses of about the same
@@ -529,6 +536,7 @@ impl Rules {
             masks,
             ncount: count.iter().skip(1).step_by(2).copied().collect(),
             pcount: count.iter().step_by(2).copied().collect(),
+            threads: 0,
         })
     }
 
@@ -627,6 +635,7 @@ impl Rules {
             masks,
             ncount: count.iter().skip(1).step_by(2).copied().collect(),
             pcount: count.iter().step_by(2).copied().collect(),
+            threads: 0,
         })
     }
 
@@ -1955,7 +1964,7 @@ impl<'a> Engine<'a> {
         let mut nsplit = Vec::with_capacity(mc);
         let mut nocc = vec![0u32; nstart[k] as usize];
         let mut nf = nstart[..k].to_vec();
-        let threads = par_threads(total);
+        let threads = par_threads(total, rules.threads);
         let local = if threads > 1 {
             // The places of the sides and the clauses of each update in `N` first, then the
             // sides themselves on several threads.
@@ -3879,7 +3888,7 @@ pub fn synthesize_ab_tuned(
         n + db.len() < u32::MAX as usize,
         "too many updates and clauses for u32 node ids"
     );
-    let rules = Rules::build(db, n)?;
+    let rules = Rules::build(db, n, opts.threads)?;
     let active: Vec<u32> = (0..db.len() as u32)
         .filter(|&c| rules.is_active(c))
         .collect();
@@ -4199,7 +4208,7 @@ fn longest_chains_masks(rules: &Rules, order: &[u32], pos: &[u32]) -> Vec<u32> {
         before[i + 1] = b;
     }
     let m = rules.masks.len();
-    let threads = par_threads(rules.upd.len());
+    let threads = par_threads(rules.upd.len(), rules.threads);
     let after = if threads > 1 {
         // The union of the parts' relations, whatever the parts.
         par_parts(m, threads, |cs| kept_edges(rules, order, pos, &before, cs))
@@ -4769,8 +4778,8 @@ mod tests {
                 let s: Vec<Lit> = order.iter().map(|&i| lits[i as usize]).collect();
                 mixed.push(&s, c as u32);
             }
-            let a = Rules::build(&db, n).expect("valid clauses");
-            let b = Rules::build(&twin, n).expect("valid clauses");
+            let a = Rules::build(&db, n, 0).expect("valid clauses");
+            let b = Rules::build(&twin, n, 0).expect("valid clauses");
             assert_eq!(a.start, b.start, "round {round}");
             assert_eq!(a.mid, b.mid, "round {round}");
             assert_eq!(a.upd, b.upd, "round {round}");
@@ -4778,7 +4787,7 @@ mod tests {
             assert_eq!(a.ncount, b.ncount, "round {round}");
             assert_eq!(a.pcount, b.pcount, "round {round}");
             assert_eq!(a.masks.is_empty(), n > MASK_UPDATES, "round {round}");
-            let s = Rules::build(&mixed, n).expect("valid clauses");
+            let s = Rules::build(&mixed, n, 0).expect("valid clauses");
             let sorted = |x: &[u32]| {
                 let mut v = x.to_vec();
                 v.sort_unstable();
@@ -4835,6 +4844,20 @@ mod tests {
         }
     }
 
+    /// A pass uses one thread below `2 * PAR_LITS` literals or with a cap of one, else one per
+    /// `PAR_LITS` literals, at most the cap and 8.
+    #[test]
+    fn par_threads_caps() {
+        assert_eq!(par_threads(2 * PAR_LITS - 1, 0), 1);
+        assert_eq!(par_threads(64 * PAR_LITS, 1), 1);
+        assert_eq!(par_threads(2 * PAR_LITS, 4), 2);
+        assert_eq!(par_threads(3 * PAR_LITS - 1, 4), 2);
+        assert_eq!(par_threads(5 * PAR_LITS, 4), 4);
+        assert_eq!(par_threads(64 * PAR_LITS, 16), 8);
+        let all = std::thread::available_parallelism().map_or(1, |p| p.get());
+        assert_eq!(par_threads(64 * PAR_LITS, 0), all.min(8));
+    }
+
     /// The passes that use several threads on large inputs give the results of one thread on
     /// any input when made to use them.
     #[test]
@@ -4888,7 +4911,7 @@ mod tests {
             let m = 1 + rng.below(300) as usize;
             let side = 1 + rng.below(4);
             let db = random_db(&mut rng, n, m, side, round % 2 == 1);
-            let rules = Rules::build(&db, n).expect("valid clauses");
+            let rules = Rules::build(&db, n, 0).expect("valid clauses");
             let clauses: Vec<u32> = (0..m as u32).filter(|_| rng.below(4) != 0).collect();
             if clauses.is_empty() {
                 continue;
@@ -4929,7 +4952,7 @@ mod tests {
             let m = 1 + rng.below(3 * n as u64) as usize;
             let side = 1 + rng.below(4);
             let db = random_db(&mut rng, n, m, side, round % 4 == 3);
-            let rules = Rules::build(&db, n).expect("valid clauses");
+            let rules = Rules::build(&db, n, 0).expect("valid clauses");
             let updates: Vec<u32> = if round % 2 == 0 {
                 (0..n as u32).collect()
             } else {
@@ -5093,7 +5116,7 @@ mod tests {
                 }
                 db.push(&v, c as u32);
             }
-            let rules = Rules::build(&db, n).expect("valid clauses");
+            let rules = Rules::build(&db, n, 0).expect("valid clauses");
             let want = levels_from_order(&db, &order, n).expect("the order keeps every rule");
             assert_eq!(levels_on(&rules, &order, n), want, "round {round}");
         }
