@@ -179,9 +179,10 @@ fn input_handling() {
 }
 
 /// The learn search (`AbSearch::Learn`) on hand-traced rule sets, each one strongly connected
-/// component of the stringent graph (the decomposition settles no rule). Each pass of Kahn's
-/// loop on the A-B rules is one candidate order, so the dependency graphs explored
-/// (`AbStats::graphs`) are the stringent graph plus one per pass.
+/// component of the stringent graph (the decomposition settles no rule). The dependency graphs
+/// explored (`AbStats::graphs`) are the stringent graph plus one per candidate order: the first,
+/// one after each dead end that is not the proof, and one after each round (a full order that
+/// breaks a rule not active yet).
 #[test]
 fn learn_search_cases() {
     // (dead ends, learnt rules, their N updates, their P updates, proof rules, candidates)
@@ -217,7 +218,8 @@ fn learn_search_cases() {
     // One dead end, then the order. The loop applies 1; then 0 waits for one of {2, 3} (rule
     // 0), 2 for 3 (rule 2) and 3 for 0 (rule 1). The knot {0, 2, 3} gives the rule "one of
     // {0, 2, 3} before the last of {1}" (1 is the other P update of rule 0), with which the
-    // second pass finds the only valid order. 3 graphs: the stringent one and two candidates.
+    // loop, back at the start, finds the only valid order (rule 3 is not active, and the order
+    // keeps it). 3 graphs: the stringent one and two candidates.
     let mut db = ClauseDb::new();
     rule(&mut db, &[2, 3], &[0, 1]);
     rule(&mut db, &[0], &[3]);
@@ -262,11 +264,14 @@ fn learn_search_cases() {
     );
     assert!(s.solver_rounds > 0);
 
-    // Three dead ends, then the proof. Pass 1 applies 0: the knot {1, 2} learns "one of {1, 2}
-    // before the last of {0}"; pass 2 applies 1: the knot {0, 2} learns "one of {0, 2} before
-    // the last of {1}"; pass 3 is stuck at once, and the knot {0, 1, 2} waits for nothing
-    // applied. Its blockers are the two learnt rules and rule 0; unwound, rules 0, 1 and 2.
-    // 4 graphs: the stringent one and three candidates.
+    // Three dead ends and a round, then the proof. The greedy order applies 0 and is stuck: the
+    // search goes on with the rules that block it there (1 and 2), and the knot {1, 2} learns
+    // "one of {1, 2} before the last of {0}". From the start the loop applies 1, 2, 0, an order
+    // that breaks rule 0, which joins the active rules (a round); back to before 2, after 1, the
+    // knot {0, 2} learns "one of {0, 2} before the last of {1}". From the start every update is
+    // blocked, and the knot {0, 1, 2} waits for nothing applied. Its blockers are the two learnt
+    // rules and rule 0; unwound, rules 0, 1 and 2. 5 graphs: the stringent one and four
+    // candidates (the first, one per dead end but the proof, and the round).
     let mut db = ClauseDb::new();
     rule(&mut db, &[0], &[2]);
     rule(&mut db, &[2], &[0, 1]);
@@ -281,8 +286,11 @@ fn learn_search_cases() {
         panic!("an order")
     };
     assert_eq!((clauses, minimal), (vec![0, 1, 2], true));
-    assert_eq!(learnt(&stats), (3, 2, 4, 2, 3, 3));
-    assert_eq!((stats.handoffs, stats.graphs()), (0, 4));
+    assert_eq!(learnt(&stats), (3, 2, 4, 2, 3, 4));
+    assert_eq!(
+        (stats.handoffs, stats.learn_rounds, stats.graphs()),
+        (0, 1, 5)
+    );
     // Handed to the solver after the first dead end: the same rules, also minimal.
     let Err(AbError::Unsatisfiable {
         clauses,

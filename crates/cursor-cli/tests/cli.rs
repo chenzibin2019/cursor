@@ -808,7 +808,7 @@ fn fallback_search_learn() {
     assert_eq!(summary_fields(&r.stderr)[7], "learn");
     assert_eq!(
         &search_fields(&r.stderr)[1..],
-        ["learn", "4", "1", "2", "0", "1", "1", "3", "2", "0", "0"]
+        ["learn", "5", "1", "3", "0", "1", "1", "3", "2", "0", "0"]
     );
     let r = synth(
         &instance,
@@ -841,7 +841,7 @@ fn fallback_search_learn() {
     assert_eq!(summary_fields(&r.stderr)[7], "none");
     assert_eq!(
         &search_fields(&r.stderr)[1..],
-        ["learn", "4", "1", "2", "0", "2", "1", "3", "1", "6", "0"]
+        ["learn", "7", "1", "5", "0", "2", "1", "3", "1", "6", "0"]
     );
     let r = synth(&instance, &[]);
     assert_eq!(r.code, 5, "{}", r.stderr);

@@ -387,9 +387,10 @@ fn every_step_is_reached() {
 /// applied. No input reaches the solver (no hand-over), and some proof needs a learnt rule
 /// first, whose premises are unwound into the original rules.
 ///
-/// Each pass of Kahn's loop on the A-B rules is one candidate order, so the dependency graphs
-/// explored are the stringent graph, the decomposed graph when the decomposition settled a rule,
-/// and one per pass: the first, then one per dead end that is not the proof.
+/// The dependency graphs explored are the stringent graph, the decomposed graph when the
+/// decomposition settled a rule, and one per candidate order: the first, then one per dead end
+/// that is not the proof, one per full order that breaks a rule not active yet, and the first
+/// order of the mirrored direction.
 #[test]
 fn learn_search_steps() {
     let mut learnt_before_proof = false;
@@ -465,7 +466,12 @@ fn learn_search_steps() {
         }
         let first = u64::from(s.components > 0);
         let proof = u64::from(s.proof_rules > 0);
-        assert_eq!(s.candidates, first + s.dead_ends - proof, "{}", case.name);
+        assert_eq!(
+            s.candidates,
+            first + s.dead_ends - proof + s.learn_rounds + u64::from(s.mirrored),
+            "{}",
+            case.name
+        );
         assert_eq!(
             s.graphs(),
             1 + u64::from(s.settled_rules > 0) + s.candidates,
