@@ -848,6 +848,40 @@ analysis, which the fallback does not change: the slowest BGP input (`fm2msrr` w
 on Kdl, 283,333 updates, 27.6 s) and the slowest IGP inputs with acyclic stringent rules (on
 Cogentco, up to 20.6 s) never run it.
 
+**Every experiment of the paper, by scenario.** `python3 eval/graphs.py` runs, with the current
+learn search, the 29,282 inputs of the corpus (VII-B and VII-F), the 54 inputs of the scaling
+experiment (`fm2msrr` on `ba:<n>:3` for every size of the scaling figure, three property sets and
+seeds 0 to 2) that the corpus lacks (VII-C), 17 hardware refreshes of a Clos fabric (8 to 256 pods
+with one spine swapped, 8 to 192 with `--spine-swaps 2`; VII-D) and `fm2mcrr-rehome` on `ba:<n>:3`
+for 100 to 1,000 routers (VII-E): 29,361 inputs, each `cursor synth` run limited to 300 s, with the
+default budgets. It deals them into 20 shards of about equal estimated time, so that each shard can
+run on its own machine (`run --shard <i>`; `--part <j>/<n>` splits a shard further), and `report`
+writes `eval/results/graphs/report.md`. The dependency graphs explored per input, the stringent
+graph included:
+
+| Scenario | All | Not analysed | 1 graph (stringent rules) | 2 graphs | 3 | 4 | 5 | 6 to 10 | 11 to 100 | 101 to 1,000 | Over 1,000 |
+|---|---|---|---|---|---|---|---|---|---|---|---|
+| FM2SCRR | 3,492 | 0 | 3,492 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
+| SCRR2FM | 3,492 | 0 | 3,492 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
+| FM2MCRR | 3,492 | 0 | 3,492 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
+| MCRR2FM | 3,492 | 0 | 3,492 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
+| FM2MSRR | 3,546 | 6 | 3,512 | 28 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
+| Acquisition | 873 | 0 | 873 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
+| SplitTo2 | 873 | 0 | 873 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
+| DoubleIGPWeight | 5,038 | 237 | 3,398 | 992 | 340 | 2 | 8 | 22 | 31 | 8 | 0 |
+| HalveIGPWeight | 5,038 | 237 | 3,398 | 984 | 323 | 1 | 8 | 32 | 46 | 9 | 0 |
+| FM2MCRR-Rehome | 8 | 0 | 8 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
+| DC-refresh | 17 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 1 | 3 | 13 |
+| All | 29,361 | 480 | 26,030 | 2,004 | 663 | 3 | 16 | 54 | 78 | 20 | 13 |
+
+Every outcome of a corpus input is the corpus run's, and the limit of 300 s analyses none of the
+480 inputs that the corpus run could not analyse in 60 s. The current learn search explores fewer
+graphs on the IGP inputs than the first version above: at most 427 (`halve-igp` on `ba:50:2` with
+50 flows, seed 14), and it hands no IGP input to the solver. Every input over 1,000 graphs is a
+hardware refresh of 32 pods or more, which the learn search hands to the solver after 1,000 dead
+ends (2,070 to 2,832 graphs, at most 72 s); with 8 and 16 pods it finds the order itself (31 to
+712 graphs).
+
 #### The two searches timed side by side (`eval/fallback_compare.py`)
 
 `python3 eval/fallback_compare.py run` times both searches of the fallback on the same 2,834
@@ -1635,6 +1669,24 @@ python3 eval/plot.py
 python3 eval/export.py
 ```
 
+The graphs explored in every experiment of the paper, by scenario: `manifest` deals the 29,361
+inputs into 20 shards, `run --shard <i>` runs one (shard 0 to 19; about 35 to 70 minutes each on
+4 cores, with the Topology Zoo files of `eval/fetch-zoo.sh`; it resumes where it stopped), and
+`report` writes `eval/results/graphs/report.md`
+from every shard there is:
+
+```bash
+python3 eval/graphs.py manifest
+```
+
+```bash
+python3 eval/graphs.py run --shard 0
+```
+
+```bash
+python3 eval/graphs.py report
+```
+
 The table of `fm2mcrr-rehome` (best of five runs per cell; `REPS=1 scripts/rehome.sh 450` runs one
 row once), and the plans checked against its rules for one size:
 
@@ -1718,7 +1770,8 @@ docs/design.md       implementation notes: interfaces, algorithms, why each prun
 eval/                the evaluation harness (eval.py: corpus, the corpus under the learn search,
                      fallback, learn search, scaling, SMT; report.py and plot.py: tables and
                      figures; export.py: CSV files; fallback_compare.py: the two searches of the
-                     fallback timed side by side; fetch-zoo.sh: the Topology Zoo)
+                     fallback timed side by side; graphs.py: the graphs explored in every
+                     experiment, in shards; fetch-zoo.sh: the Topology Zoo)
 eval/figures/        the figures shown above (plot.py, fallback_compare.py)
 examples/            small instances
 scripts/scale.sh     the scaling table
