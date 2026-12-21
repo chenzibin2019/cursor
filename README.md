@@ -1672,8 +1672,7 @@ python3 eval/export.py
 The graphs explored in every experiment of the paper, by scenario: `manifest` deals the 29,361
 inputs into 20 shards, `run --shard <i>` runs one (shard 0 to 19; about 35 to 70 minutes each on
 4 cores, with the Topology Zoo files of `eval/fetch-zoo.sh`; it resumes where it stopped), and
-`report` writes `eval/results/graphs/report.md`
-from every shard there is:
+`report` writes `eval/results/graphs/report.md` from every shard there is:
 
 ```bash
 python3 eval/graphs.py manifest
