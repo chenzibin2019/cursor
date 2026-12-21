@@ -28,7 +28,8 @@ The work is split into shards so that several machines can run it at once:
             there).
   run       --shard I: runs the inputs of shard I that eval/results/graphs/shard-I.jsonl does not
             hold yet (cheapest first), appending one record per input, then writes
-            shard-I.jsonl.gz for committing (env-shard-I.json records the machine). Resumes where it stopped.
+            shard-I.jsonl.gz for committing (env-shard-I.json records the machine). With
+            --part J/N only every N-th input of the shard, into shard-I-part-J.jsonl. Resumes where it stopped.
   report    Reads every shard file and writes the tables (eval/results/graphs/report.md).
 """
 
@@ -241,10 +242,6 @@ def consistent(rec, corpus):
                 or (o in ev.ORDER) != (co in ev.ORDER))
 
 
-def shard_path(k):
-    return OUT / f"shard-{k:02d}.jsonl"
-
-
 def run_shard(args):
     man = read_manifest()
     k = args.shard
@@ -254,6 +251,13 @@ def run_shard(args):
     mine = [i for i in man["inputs"] if i["shard"] == k]
     if args.filter:
         mine = [i for i in mine if re.search(args.filter, i["id"])]
+    tag = f"{k:02d}"
+    if args.part:
+        # Part I of N: every N-th input of the shard, longest first, so that the parts get
+        # about the same work; each part has its own records file.
+        part, parts = map(int, args.part.split("/"))
+        mine = sorted(mine, key=lambda i: (-i["est_s"], i["id"]))[part::parts]
+        tag = f"{k:02d}-part-{part}"
     # The manifest was made from the same generators: check that its inputs still exist here
     # (the Topology Zoo files fetched, the same scenario lists).
     known = {i["id"] for i in all_inputs()}
@@ -261,7 +265,7 @@ def run_shard(args):
     if missing:
         sys.exit(f"graphs.py: {len(missing)} inputs of the manifest are unknown here, e.g. "
                  f"{missing[:3]} (run eval/fetch-zoo.sh?)")
-    path = shard_path(k)
+    path = OUT / f"shard-{tag}.jsonl"
     OUT.mkdir(parents=True, exist_ok=True)
     done = set()
     if path.exists():
@@ -271,10 +275,10 @@ def run_shard(args):
     corpus = {r["id"]: r for r in ev.load("corpus")}
     saved, ev.RESULTS = ev.RESULTS, OUT  # env-shard-<k>.json next to the shard's records
     try:
-        env = ev.write_env(f"shard-{k:02d}")
+        env = ev.write_env(f"shard-{tag}")
     finally:
         ev.RESULTS = saved
-    ev.log(f"graphs.py: shard {k} of {man['shards']}: {len(mine)} inputs, {len(todo)} to run, "
+    ev.log(f"graphs.py: shard {tag} of {man['shards']}: {len(mine)} inputs, {len(todo)} to run, "
            f"cap {cap:g} s, estimated {sum(i['est_s'] for i in todo) / 3600:.2f} h; "
            f"{env['cpu']}, {env['cores']} cores")
     tally = Counter()
@@ -313,7 +317,7 @@ def run_shard(args):
         for r in sorted(recs, key=lambda r: r["id"]):
             f.write(json.dumps(r, sort_keys=True) + "\n")
     left = len({i["id"] for i in mine} - {r["id"] for r in recs})
-    ev.log(f"graphs.py: shard {k} done: {len(recs)} records, {left} inputs left, "
+    ev.log(f"graphs.py: shard {tag} done: {len(recs)} records, {left} inputs left, "
            f"{(time.time() - t0) / 60:.1f} min -> {path.with_suffix('.jsonl.gz')}")
 
 
@@ -473,6 +477,8 @@ def main():
     ap.add_argument("--shards", type=int, default=SHARDS, help=f"manifest: shards ({SHARDS})")
     ap.add_argument("--cap", type=float, help=f"seconds per input ({CAP:g})")
     ap.add_argument("--filter", help="run: only inputs whose id matches this regular expression")
+    ap.add_argument("--part", help="run: I/N, only part I (from 0) of N of the shard, in its own "
+                    "records file shard-<shard>-part-<I>.jsonl")
     ap.add_argument("--no-build", action="store_true", help="use the binary as it is")
     args = ap.parse_args()
     if args.command == "manifest":
