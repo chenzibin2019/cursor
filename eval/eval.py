@@ -967,10 +967,11 @@ def run_corpus_unlimited(args):
     def again(cap):
         """A run over the node budget or the memory, or one that died of a signal, runs once
         more on one thread with twice the budget: its largest task then has the memory to
-        itself."""
+        itself. Only the runs of the pass with limit `cap`, so that a resumed run gives each
+        the limit of the pass that stopped it."""
         todo = [r for r in load("corpus-unlimited", committed=False)
                 if r["outcome"] in ("node-budget", "memory-cap", "signal")
-                and r.get("threads") != 1 and r["id"] in by_id]
+                and r.get("threads") != 1 and r.get("cap_s") == cap and r["id"] in by_id]
         if todo:
             log(f"corpus-unlimited: {len(todo)} inputs over the node budget or the memory, run "
                 f"again on one thread with a budget of {UNLIMITED_NODES_ONE_THREAD:,} nodes")
