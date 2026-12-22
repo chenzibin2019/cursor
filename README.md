@@ -1718,8 +1718,9 @@ docs/design.md       implementation notes: interfaces, algorithms, why each prun
 eval/                the evaluation harness (eval.py: corpus, the corpus under the learn search,
                      fallback, learn search, scaling, SMT; report.py and plot.py: tables and
                      figures; export.py: CSV files; fallback_compare.py: the two searches of the
-                     fallback timed side by side; fetch-zoo.sh: the Topology Zoo)
-eval/figures/        the figures shown above (plot.py, fallback_compare.py)
+                     fallback timed side by side; fig11.py: CURSOR's curves of the paper's Fig. 11,
+                     raw runs in eval/results/fig11-cursor-runs.csv; fetch-zoo.sh: the Topology Zoo)
+eval/figures/        the figures shown above (plot.py, fallback_compare.py) and fig11.py's
 examples/            small instances
 scripts/scale.sh     the scaling table
 scripts/sweep.sh     every scenario on a list of topologies, one table
