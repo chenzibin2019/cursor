@@ -1,0 +1,2 @@
+scenario,topology,seed,routers,updates,states,violating,first
+fm2mcrr-rehome,ba:100:3,0,100,4960,4961,948,"state 223 (rm-r1-r76): Some(Some(ForwardingLoop { path: [NodeIndex(1), NodeIndex(2)], prefix: Prefix(6) }))"

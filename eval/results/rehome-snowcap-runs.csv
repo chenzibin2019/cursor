@@ -1,3 +1,7 @@
 scenario,topology,seed,rep,routers,links,sessions,updates,ebgp_updates,property_entries,reflectors,egresses,modifiers,conditions,outcome,snowcap_s,replay,peak_rss_kb
 fm2mcrr-rehome,ba:100:3,0,1,100,294,4950,4960,20,10,5,10,4960,1000,order,30.522838,ok,510184
 fm2mcrr-rehome,ba:100:3,0,2,100,294,4950,4960,20,10,5,10,4960,1000,order,25.563362,ok,510096
+fm2mcrr-rehome,ba:100:3,0,3,100,294,4950,4960,20,10,5,10,4960,1000,order,26.519390,ok,510004
+fm2mcrr-rehome,ba:100:3,0,4,100,294,4950,4960,20,10,5,10,4960,1000,order,25.943470,ok,509844
+fm2mcrr-rehome,ba:100:3,0,5,100,294,4950,4960,20,10,5,10,4960,1000,order,25.932022,ok,510284
+fm2mcrr-rehome,ba:142:3,0,1,142,420,10011,10018,28,14,7,14,10018,1988,order,231.647378,ok,1989208
