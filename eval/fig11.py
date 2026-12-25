@@ -251,7 +251,7 @@ def plot():
             ax.annotate(seconds(t[-1]), (x[-1], ps[-1]["hi"]), xytext=(0, 4),
                         textcoords="offset points", ha="center", va="bottom")
         ax.set_yscale("log")
-        ax.set_ylim(1e-4, 10 ** math.ceil(math.log10(3 * top)))
+        ax.set_ylim(1e-4, 10 ** math.ceil(math.log10(10 * top)))
         ax.set_xlim(-0.03 * xmax, xmax)
         ax.xaxis.set_major_locator(MultipleLocator(100e3))
         ax.xaxis.set_major_formatter(FuncFormatter(lambda v, _: f"{v:,.0f}"))
