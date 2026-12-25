@@ -1,4 +1,5 @@
-//! Runs Snowcap (SIGCOMM'21) on an instance of `cursor gen`: the baseline of eval/fig11.py.
+//! Runs Snowcap (SIGCOMM'21) on an instance of `cursor gen`: the baseline of eval/fig11.py and
+//! eval/rehome_snowcap.py.
 //!
 //!   snowcap-bridge synth INSTANCE [--time-limit SECONDS] [--order FILE] [--no-replay]
 //!   snowcap-bridge check INSTANCE ORDER     replays an order of CURSOR (`cursor synth -o`)
@@ -11,6 +12,11 @@
 //! How the instance maps to Snowcap:
 //! - Each egress router gets one external neighbour, which advertises the router's prefixes over
 //!   eBGP. A `local_pref` is an incoming route map there, the same before and after.
+//! - An update that adds or removes an external route (the `up-` and `down-` updates of
+//!   `fm2mcrr-rehome`) brings an eBGP session up or down: one modifier. Such a route has a neighbour
+//!   of its own, with one link to its router, so that a router can take over several circuits one by
+//!   one and no path inside the network leads through a neighbour. The link is always there; without
+//!   the session it carries no route.
 //! - Links are two directed weights in Snowcap, so an update that sets a link's weight becomes two
 //!   modifiers. Every other update is one modifier.
 //! - `reachability`: the source has a forwarding path to the prefix (`Condition::Reachable`).
@@ -22,7 +28,7 @@
 //! - Prefixes that no property mentions are left out: they cannot change the answer, and Snowcap
 //!   would spend time on them.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::process::exit;
 use std::time::{Duration, Instant};
 
@@ -89,6 +95,8 @@ enum Delta {
     SetSession(Session),
     RemoveSession { a: String, b: String },
     SetWeight(Link),
+    AddExternal(External),
+    RemoveExternal { router: String, prefix: String },
 }
 
 #[derive(Deserialize)]
@@ -125,18 +133,30 @@ struct State {
     weights: BTreeMap<Pair, u32>,
     /// `Client`: the first router is the reflector, as in Snowcap and in `cursor gen`.
     sessions: BTreeMap<Pair, (RouterId, RouterId, Kind)>,
+    /// The eBGP sessions that an update brings up or down: router and external neighbour.
+    ebgp: BTreeSet<Pair>,
+}
+
+/// The external neighbour of each route that an update adds or removes, by router and prefix.
+type Circuits = HashMap<(String, String), RouterId>;
+
+fn circuit(circuits: &Circuits, router: &str, prefix: &str) -> RouterId {
+    *circuits
+        .get(&(router.to_string(), prefix.to_string()))
+        .unwrap_or_else(|| die(format!("no circuit for {prefix} at {router}")))
 }
 
 struct Problem {
     net: Network,
     ids: HashMap<String, RouterId>,
+    circuits: Circuits,
     initial: Config,
     target: Config,
     policy: HardPolicy,
     conditions: usize,
 }
 
-fn apply(state: &mut State, delta: &Delta, id: &dyn Fn(&str) -> RouterId) {
+fn apply(state: &mut State, delta: &Delta, id: &dyn Fn(&str) -> RouterId, circuits: &Circuits) {
     match delta {
         Delta::SetSession(s) => {
             let (a, b) = (id(&s.a), id(&s.b));
@@ -154,6 +174,20 @@ fn apply(state: &mut State, delta: &Delta, id: &dyn Fn(&str) -> RouterId) {
                 .is_none()
             {
                 die(format!("no link {}-{} to change", l.a, l.b));
+            }
+        }
+        Delta::AddExternal(e) => {
+            let at = (id(&e.router), circuit(circuits, &e.router, &e.prefix));
+            if !state.ebgp.insert(at) {
+                die(format!("{} at {} is already there", e.prefix, e.router));
+            }
+        }
+        Delta::RemoveExternal { router, prefix } => {
+            if !state
+                .ebgp
+                .remove(&(id(router), circuit(circuits, router, prefix)))
+            {
+                die(format!("no {prefix} at {router} to remove"));
             }
         }
     }
@@ -187,7 +221,19 @@ fn config(state: &State, fixed: &[ConfigExpr]) -> Config {
                 Kind::Client => BgpSessionType::IBgpClient,
             },
         });
-    for e in weights.chain(sessions).chain(fixed.iter().cloned()) {
+    let ebgp = state
+        .ebgp
+        .iter()
+        .map(|&(source, target)| ConfigExpr::BgpSession {
+            source,
+            target,
+            session_type: BgpSessionType::EBgp,
+        });
+    for e in weights
+        .chain(sessions)
+        .chain(ebgp)
+        .chain(fixed.iter().cloned())
+    {
         c.add(e)
             .unwrap_or_else(|e| die(format!("configuration: {e}")));
     }
@@ -232,38 +278,78 @@ fn load(path: &str) -> (Instance, Problem) {
         })
         .collect();
     let mut prefixes: HashMap<&str, Prefix> = HashMap::new();
+    // Routes that an update adds or removes, with their router and prefix.
+    let added = || {
+        inst.updates
+            .iter()
+            .flat_map(|u| &u.deltas)
+            .filter_map(|d| match d {
+                Delta::AddExternal(e) => Some(e),
+                _ => None,
+            })
+    };
+    let moving: HashSet<(&str, &str)> = inst
+        .updates
+        .iter()
+        .flat_map(|u| &u.deltas)
+        .filter_map(|d| match d {
+            Delta::AddExternal(e) => Some((e.router.as_str(), e.prefix.as_str())),
+            Delta::RemoveExternal { router, prefix } => Some((router.as_str(), prefix.as_str())),
+            _ => None,
+        })
+        .collect();
+    if let Some((r, p)) = moving.iter().find(|(_, p)| !used.contains(p)) {
+        die(format!(
+            "an update moves {p} at {r}, which no property mentions"
+        ));
+    }
+    let mut circuits = Circuits::new();
+    // Per router, the neighbour of its routes that stay.
     let mut neighbours: BTreeMap<RouterId, RouterId> = BTreeMap::new();
     let mut fixed = Vec::new();
     let mut adverts = Vec::new();
-    for e in inst
-        .external
-        .iter()
-        .filter(|e| used.contains(e.prefix.as_str()))
+    let initial_routes = inst.external.iter().map(|e| (e, true));
+    for (e, at_start) in initial_routes
+        .chain(added().map(|e| (e, false)))
+        .filter(|(e, _)| used.contains(e.prefix.as_str()))
     {
         let r = id(&e.router);
         let next = Prefix(prefixes.len() as u32);
         let prefix = *prefixes.entry(&e.prefix).or_insert(next);
-        let ext = *neighbours.entry(r).or_insert_with(|| {
-            let ext = net
-                .add_external_router(format!("ext-{}", e.router), AsId(65_001 + r.index() as u32));
+        let mut connect = |name: String, session: bool| {
+            let ext = net.add_external_router(name, AsId(65_001 + r.index() as u32));
             net.add_link(r, ext);
-            fixed.push(ConfigExpr::IgpLinkWeight {
-                source: r,
-                target: ext,
-                weight: 1.0,
-            });
-            fixed.push(ConfigExpr::IgpLinkWeight {
-                source: ext,
-                target: r,
-                weight: 1.0,
-            });
-            fixed.push(ConfigExpr::BgpSession {
-                source: r,
-                target: ext,
-                session_type: BgpSessionType::EBgp,
-            });
+            for (source, target) in [(r, ext), (ext, r)] {
+                fixed.push(ConfigExpr::IgpLinkWeight {
+                    source,
+                    target,
+                    weight: 1.0,
+                });
+            }
+            if session {
+                fixed.push(ConfigExpr::BgpSession {
+                    source: r,
+                    target: ext,
+                    session_type: BgpSessionType::EBgp,
+                });
+            }
             ext
-        });
+        };
+        let ext = if moving.contains(&(e.router.as_str(), e.prefix.as_str())) {
+            let ext = connect(format!("ext-{}-{}", e.router, e.prefix), false);
+            let key = (e.router.clone(), e.prefix.clone());
+            if circuits.insert(key, ext).is_some() {
+                die(format!("{} comes to {} twice", e.prefix, e.router));
+            }
+            if at_start {
+                state.ebgp.insert((r, ext));
+            }
+            ext
+        } else {
+            *neighbours
+                .entry(r)
+                .or_insert_with(|| connect(format!("ext-{}", e.router), true))
+        };
         if let Some(lp) = e.local_pref {
             fixed.push(ConfigExpr::BgpRouteMap {
                 router: r,
@@ -285,7 +371,7 @@ fn load(path: &str) -> (Instance, Problem) {
     let mut target_state = state;
     for u in &inst.updates {
         for d in &u.deltas {
-            apply(&mut target_state, d, &id);
+            apply(&mut target_state, d, &id, &circuits);
         }
     }
     let target = config(&target_state, &fixed);
@@ -344,6 +430,7 @@ fn load(path: &str) -> (Instance, Problem) {
         Problem {
             net,
             ids,
+            circuits,
             initial,
             target,
             policy,
@@ -460,7 +547,7 @@ fn check(path: &str, order_path: &str) {
         if let Some(u) = u {
             let current = net.current_config().clone();
             for d in &by_id[u.as_str()].deltas {
-                for e in exprs(d, &id) {
+                for e in exprs(d, &id, &p.circuits) {
                     let m = modifier(&current, e);
                     net.apply_modifier(&m)
                         .unwrap_or_else(|e| die(format!("{u}: {e}")));
@@ -492,15 +579,31 @@ fn check(path: &str, order_path: &str) {
 }
 
 /// The expressions that a delta sets, or, with `None`, the session it removes.
-fn exprs(d: &Delta, id: &dyn Fn(&str) -> RouterId) -> Vec<(Option<ConfigExpr>, Pair)> {
+fn exprs(
+    d: &Delta,
+    id: &dyn Fn(&str) -> RouterId,
+    circuits: &Circuits,
+) -> Vec<(Option<ConfigExpr>, Pair)> {
     match d {
         Delta::SetSession(s) => {
             let mut st = State::default();
-            apply(&mut st, d, id);
+            apply(&mut st, d, id, circuits);
             let e = config(&st, &[]).iter().next().cloned();
             vec![(e, (id(&s.a), id(&s.b)))]
         }
         Delta::RemoveSession { a, b } => vec![(None, (id(a), id(b)))],
+        Delta::AddExternal(e) => {
+            let (source, target) = (id(&e.router), circuit(circuits, &e.router, &e.prefix));
+            let e = ConfigExpr::BgpSession {
+                source,
+                target,
+                session_type: BgpSessionType::EBgp,
+            };
+            vec![(Some(e), (source, target))]
+        }
+        Delta::RemoveExternal { router, prefix } => {
+            vec![(None, (id(router), circuit(circuits, router, prefix)))]
+        }
         Delta::SetWeight(l) => [(id(&l.a), id(&l.b)), (id(&l.b), id(&l.a))]
             .map(|(source, target)| {
                 (
