@@ -139,7 +139,7 @@ def snowcap(args):
                     for r in csv.DictReader(f)}
     # By size, so that a stopped run has both panels of the small sizes.
     todo = [(panel, target, n, seed, rep)
-            for sizes in zip(*(((p, t, n) for t, n in s.items()) for p, (_, s) in SIZES.items()))
+            for sizes in zip(*([(p, t, n) for t, n in s.items()] for p, (_, s) in SIZES.items()))
             for panel, target, n in sizes if not args.up_to or target <= args.up_to
             for seed in range(snowcap_plan(target)[0])
             for rep in range(1, snowcap_plan(target)[1] + 1)
