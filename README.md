@@ -1213,8 +1213,9 @@ no rules of its own.
 - **A failed run reports few counters.** `--stats` adds them to the output, and a run that fails
   writes none. `--summary` still prints its line, with the number of rules once they were derived
   and, when the fallback ran, what it did.
-- **Not built**, by the agreed scope: the Snowcap baseline, and the paper's comparison of the
-  sequence spaces of A-B and stringent rules (Fig. 10).
+- **Not built**, by the agreed scope: the paper's comparison of the sequence spaces of A-B and
+  stringent rules (Fig. 10). The Snowcap baseline is run only for Fig. 11 (`eval/fig11.py`), from
+  outside the tool: `eval/snowcap` hands `cursor gen`'s instances to Snowcap's own code.
 
 ## What makes it fast
 
@@ -1718,8 +1719,10 @@ docs/design.md       implementation notes: interfaces, algorithms, why each prun
 eval/                the evaluation harness (eval.py: corpus, the corpus under the learn search,
                      fallback, learn search, scaling, SMT; report.py and plot.py: tables and
                      figures; export.py: CSV files; fallback_compare.py: the two searches of the
-                     fallback timed side by side; fetch-zoo.sh: the Topology Zoo)
-eval/figures/        the figures shown above (plot.py, fallback_compare.py)
+                     fallback timed side by side; fig11.py: the paper's Fig. 11, CURSOR and Snowcap,
+                     raw runs in eval/results/fig11-*-runs.csv; fetch-zoo.sh: the Topology Zoo)
+eval/snowcap/        the Snowcap baseline of fig11.py: a crate of its own, not part of CURSOR
+eval/figures/        the figures shown above (plot.py, fallback_compare.py) and fig11.py's
 examples/            small instances
 scripts/scale.sh     the scaling table
 scripts/sweep.sh     every scenario on a list of topologies, one table

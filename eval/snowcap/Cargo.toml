@@ -1,0 +1,23 @@
+# The Snowcap baseline of eval/fig11.py. This crate is not part of CURSOR and CURSOR does not use
+# it: it only hands an instance of `cursor gen` to Snowcap, unmodified, at the revision below. It
+# is its own workspace, so building CURSOR neither fetches nor builds Snowcap (GPL-2.0-or-later).
+[package]
+name = "snowcap-bridge"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-2.0-or-later"
+publish = false
+
+[workspace]
+
+[dependencies]
+snowcap = { git = "https://github.com/chenzibin2019/snowcap", rev = "92f06af73fa72c640c8e009497d3868be8828c4b" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+# As for CURSOR (../../Cargo.toml).
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
