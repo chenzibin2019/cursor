@@ -141,6 +141,7 @@ def snowcap(args):
     todo = [(panel, target, n, seed, rep)
             for sizes in zip(*([(p, t, n) for t, n in s.items()] for p, (_, s) in SIZES.items()))
             for panel, target, n in sizes if not args.up_to or target <= args.up_to
+            if args.panel in (None, panel)
             for seed in range(snowcap_plan(target)[0])
             for rep in range(1, snowcap_plan(target)[1] + 1)
             if (panel, target, seed, rep) not in done]
@@ -283,6 +284,7 @@ def main():
     ap.add_argument("--snowcap-limit", type=float, default=5 * 3600,
                     help="Snowcap: seconds per run (the paper's 5 hours)")
     ap.add_argument("--up-to", type=int, help="Snowcap: only sizes with at most this many updates")
+    ap.add_argument("--panel", choices=list(SIZES), help="Snowcap: only this panel")
     args = ap.parse_args()
     if args.step != "plot":
         harness.build()
