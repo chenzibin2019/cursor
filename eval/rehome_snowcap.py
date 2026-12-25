@@ -43,11 +43,10 @@ from statistics import median
 import eval as harness  # eval/eval.py, next to this file
 
 SIZES = [100, 142, 200, 320, 450, 640, 775, 1000]
-# Runs of Snowcap per size. The sizes from 450 routers up are not run: Snowcap keeps the updates
-# that remain at every step, at least 4 U^2 bytes for the U updates of an order, which is 41 GB at
-# 450 routers, 167 GB at 640, 359 GB at 775 and 994 GB at 1,000, and they are larger than a size
-# that already reaches the time limit.
-PLAN = {100: 5, 142: 5, 200: 3, 320: 1}
+# Runs of Snowcap per size. From 320 routers up a run can take the whole time limit. Snowcap keeps
+# the updates that remain at every step, at least 4 U^2 bytes over an order of U updates: 10 GB at
+# 320 routers, 41 GB at 450, 167 GB at 640, 359 GB at 775 and 994 GB at 1,000.
+PLAN = {100: 5, 142: 5, 200: 3, 320: 1, 450: 1, 640: 1, 775: 1, 1000: 1}
 CHECK_UP_TO = 200
 INSTANCE = ["routers", "links", "sessions", "updates", "ebgp_updates", "property_entries",
             "reflectors", "egresses"]
