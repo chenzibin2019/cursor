@@ -687,8 +687,13 @@ the decomposition orders the other 28, 2 graphs) and 6,796 of the 9,602 IGP inpu
 IGP inputs 1,976 explore 2 graphs, 665 explore 3 and 165 more than 3. The fallback takes under
 10 ms on 2,639 of the 2,834 inputs with cyclic stringent rules. The 480 other inputs, whose
 analysis hit a budget or the time limit in the corpus run, stop before there are rules here too
-(`--undecided`). The tables by flow count and the figure of synthesis time against the number of
-updates are in the README.
+(`--undecided`). With those limits raised (`eval/eval.py corpus-unlimited`: no cube or conflict
+limit, a node budget of 2^27, a memory stop at 12.5 GiB, and 10 minutes, then 1 hour per input), 162
+of them finish, 160 with an order and 2 with a proof that there is none; the stringent graph orders
+27, the decomposed graph 79 and the first greedy order 51. They come out of the analysis with up to
+7.1 million rules, and 14 of the 16 that take more than 10 minutes spend most of it normalizing
+them. The tables by flow count and the figures of synthesis time against the number of updates are
+in the README.
 
 **Levels.** A valid order fixes levels by `levels_from_order`: with `pos` from the order, each
 rule keeps these edges of its stringent rule:

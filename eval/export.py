@@ -67,7 +67,7 @@ RESULT_COLUMNS = [
                 "safe order exists (exit 5); conflict-budget: the fallback's conflict budget; "
                 "cube-budget, node-budget: a budget of the analysis (exit 1); time-cap: over the "
                 "time limit (60 s per corpus input; corpus_unlimited.csv: still running at the "
-                "limit of its pass, cap_s, and not yet run in the next); memory-cap "
+                "limit of its last pass, cap_s, 3600 s); memory-cap "
                 "(corpus_unlimited.csv): stopped at the resident-memory limit, 12.5 GiB (13 GiB "
                 "until 18 December 2026, 05:00 UTC), or ended by the kernel's OOM killer first "
                 "(oom_kill); signal: died of a signal it was not sent; "
@@ -116,9 +116,9 @@ RESULT_COLUMNS = [
                       "when there is no sample"),
     ("attempt1_*, attempt2_*", "corpus_unlimited.csv, corpus_end_to_end.csv: the earlier "
                                "attempts of an input that ran again, in order: over the node "
-                               "budget or the memory, again on one thread with 2^28 nodes; "
-                               "still running at the limit of its pass, again from the start "
-                               "with the next limit (600 s, then 3600 s). Each with "
+                               "budget or the memory in the first pass, again on one thread "
+                               "with 2^28 nodes; still running at 600 s, again from the start "
+                               "with 3600 s. Each with "
                                "its outcome, wall_s, rss_kb, threads, cap_s, tasks_at_stop, "
                                "phase_at_stop and oom_kill"),
     ("same_order", "learn.csv: both searches of the fallback returned the same sequence"),

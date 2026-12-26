@@ -658,6 +658,12 @@ def corpus_unlimited_tables(learned, unlimited, corpus):
                   "merging its clauses), normalizing the rules (removing every rule that a "
                   "shorter one implies), and the fallback. The share is over the summed engine "
                   "times.")
+        # The harness reads phase times only from a run with an order (exit code 0).
+        bare = [r for r in unlimited if r["outcome"] in ANALYSED and not r.get("phases")]
+        if bare:
+            how = " with no safe order" if all(r["outcome"] == "none" for r in bare) else ""
+            t.note += (f" Left out: {len(bare)} input{'s' if len(bare) > 1 else ''} that now "
+                       f"finish{how}, without phase times.")
         for fam, flab in (("bgp", "BGP"), ("igp", "IGP")):
             rs = [r for r in done if r["family"] == fam]
             if not rs:

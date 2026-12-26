@@ -828,6 +828,127 @@ analysis, which the fallback does not change: the slowest BGP input (`fm2msrr` w
 on Kdl, 283,333 updates, 27.6 s) and the slowest IGP inputs with acyclic stringent rules (on
 Cogentco, up to 20.6 s) never run it.
 
+**The 480 others, with the limits raised.** `python3 eval/eval.py corpus-unlimited` runs the 480
+inputs that the corpus run did not decide again, under the learn search, with the limits that
+stopped them raised: no cube or conflict limit, and a node budget of 2^27 nodes per task, four times
+the default (it also decides when an IGP task collects garbage, so it cannot go away). A watchdog
+stops a run at 12.5 GiB of resident memory (13 GiB until 18 December 2026, 05:00 UTC), below the
+13.35 GiB that the container gives the harness and its runs. The runs went in passes, so that no
+input held up the others:
+
+1. every input, with a limit of 10 minutes;
+2. every input over the node budget or the memory once more, on one thread with 2^28 nodes, so that
+   its largest task has the memory to itself (2^28 nodes take about 8 GiB, 2^29 would take about
+   16 GiB, more than the container has);
+3. every input still running at 10 minutes again from the start, with a limit of 1 hour.
+
+The run ended after the third pass: 897 runs and 207 hours of machine time, between 17 and 26
+December 2026, 197 hours of it in runs that ended at a limit. The first 11 inputs ran before there
+were passes, without a time limit, and all finished within 117 s.
+
+| Corpus run | Inputs | Order: stringent rules | Order: fallback | No safe order | Node budget | Memory | Still running at 1 h | Time: median | Max |
+|---|---|---|---|---|---|---|---|---|---|
+| BGP, node budget | 4 | 0 | 1 | 0 | 3 | 0 | 0 | 33.7 s | 33.7 s |
+| BGP, time limit | 2 | 1 | 0 | 0 | 1 | 0 | 0 | 875.9 s | 875.9 s |
+| IGP, cube budget | 130 | 18 | 88 | 2 | 2 | 3 | 17 | 36.2 s | 1,266.8 s |
+| IGP, node budget | 67 | 0 | 8 | 0 | 55 | 0 | 4 | 165.4 s | 295.9 s |
+| IGP, time limit | 277 | 8 | 36 | 0 | 146 | 58 | 29 | 277.1 s | 1,683.4 s |
+
+Times are engine times of the inputs with an order or a proof that there is none. 162 of the 480 now
+finish: 160 with an order, 27 of them from the stringent rules and 133 from the fallback, and 2 with
+a proof that there is none (`double-igp` and `halve-igp` on Switch with 20 flows, seed 0: the learn
+search proves the first after 185 dead ends and hands the second to the solver after 1,000, which
+proves it in 33 rounds). Of the 162, 11 finished before there were passes, 129 in the first pass, 4
+in the second, out of 133 inputs that ran in it (on `ba:100:3` with 10 and 20 flows, seed 1, in 232
+to 412 s), and 18 in the third, out of 284, in 466 to 1,683 s. The other 318 stopped: 207 at the
+node budget and 61 at the memory, all in the analysis, and 50 still running at 1 hour. Of the 268
+stopped by the node budget or the memory, 121 were on one thread, with the most this container
+allows; the other 147 were on four threads in the third pass, and the run ended before they could
+run again on one thread (`--late-again` runs them).
+
+| Family | Inputs | Rules out of the analysis: median | Max | Analysis: median | Max | Normalizing the rules: median | Max | Fallback: median | Max | Share of the time normalizing |
+|---|---|---|---|---|---|---|---|---|---|---|
+| BGP | 2 | 63,958 | 123,020 | 454.7 s | 875.9 s | 83 ms | 164 ms | 41 ms | 82 ms | 0% |
+| IGP | 158 | 555,534 | 7,141,106 | 27.5 s | 772.1 s | 7.80 s | 1,558.2 s | 252 ms | 23.4 s | 57% |
+
+Phase times of `cursor synth --stats` on the inputs that now finish with an order (the harness reads
+them only from a run with an order): the analysis (symbolic execution, then merging its clauses),
+normalizing the rules (removing every rule that a shorter one implies) and the fallback; the share
+is of the summed engine times. These inputs come out of the analysis with far more rules than those
+that the corpus run decided: a median of 555,534 for the IGP inputs and up to 7.1 million, against a
+median of 6 and at most 166,126 there. On the median input the analysis still takes longest, but 48
+of the 158 spend more than half of their time normalizing the rules, and so do 14 of the 16 that
+take more than 10 minutes, with 2.3 to 5.1 million rules: 51 to 98% of 610 to 1,683 s. On Switch
+with 3 and 5 flows (seed 2), normalizing removes about 1,500 of 3.8 million rules and takes 97 to
+98% of the time. The other two inputs over 10 minutes, on Cogentco with 10 flows (seed 2), spend all
+but 7 s of 762 and 779 s in the analysis; normalizing then leaves 240,025 of 425,281 rules, and the
+fallback orders them in 0.12 to 0.13 s. The fallback takes more than 1 s on 34 inputs and more than
+10 s on 4, at most 23.4 s (`halve-igp` on Colt with 10 flows, seed 1: the first greedy order, 3
+graphs, over 1.58 million rules).
+
+| Last limit | Inputs | Analysis | Normalizing the rules | Fallback search |
+|---|---|---|---|---|
+| 1 h | 50 | 20 | 26 | 4 |
+| Node budget | 207 | 207 | 0 | 0 |
+| Memory | 61 | 61 | 0 | 0 |
+
+Where the 318 inputs that did not finish stopped. *Analysis*: more than one thread left, as the
+analysis runs on a thread pool that `cursor synth` drops afterwards; past it, a stack sample by gdb
+at the stop. Of the 50 still running at 1 hour, 20 were in the analysis (on Kdl, Deltacom, Ion,
+VtlWavenet2011, DialtelecomCz and Cogentco, at 3.3 to 12.2 GiB), 26 normalizing the rules (on Colt,
+Syringa, Switch, TataNld, VtlWavenet2011 and DialtelecomCz, at 3.1 to 8.1 GiB) and 4 in the exact
+search of the fallback: `double-igp` and `halve-igp` on Ntelos (58 updates) with 10 and 20 flows,
+seed 2, at under 0.3 GiB. A stack sample of one of them (`halve-igp`, 20 flows) during the run
+showed it in the solver, to which the learn search hands a component after 1,000 dead ends; with
+`--max-conflicts 0` the solver has no conflict limit.
+
+Every corpus input end to end: the 28,802 that the corpus run decided, as `corpus-learn` ran them
+(none hit a limit there), and the 480 others with the limits raised (`eval/plot.py`). Diamonds mark
+the 162 inputs analysed only with the limits raised, triangles the 318 that did not finish, at the
+time they stopped (the 50 still running at 1 hour on the dashed line):
+
+![Synthesis time against the number of updates: every corpus input end to end, 19,202 BGP and 9,762 IGP inputs, with the corpus run's limits raised for the 480 it did not decide](eval/figures/f11_corpus_end_to_end.png)
+
+| Inputs | All | Not analysed | Still running at 1 h | 1 graph (stringent rules) | 2 graphs | 3 | 4 | 5 | 6 to 10 | 11 to 100 | 101 to 1,000 | Over 1,000 |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| BGP | 19,206 | 4 | 0 | 19,173 | 29 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
+| IGP, 1 flow | 1,666 | 10 | 2 | 1,604 | 50 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
+| IGP, 2 flows | 1,666 | 22 | 6 | 1,500 | 136 | 2 | 0 | 0 | 0 | 0 | 0 | 0 |
+| IGP, 3 flows | 1,666 | 37 | 9 | 1,370 | 238 | 12 | 0 | 0 | 0 | 0 | 0 | 0 |
+| IGP, 5 flows | 1,666 | 58 | 8 | 1,088 | 454 | 53 | 3 | 0 | 1 | 1 | 0 | 0 |
+| IGP, 10 flows | 1,666 | 67 | 9 | 754 | 623 | 187 | 9 | 1 | 6 | 8 | 2 | 0 |
+| IGP, 20 flows | 1,666 | 70 | 16 | 506 | 540 | 428 | 36 | 14 | 18 | 30 | 6 | 2 |
+| IGP, 50 flows | 80 | 0 | 0 | 0 | 13 | 34 | 6 | 4 | 11 | 9 | 2 | 1 |
+| IGP, all flow counts | 10,076 | 264 | 50 | 6,822 | 2,054 | 716 | 54 | 19 | 36 | 48 | 10 | 3 |
+
+The dependency graphs explored per input, as in the table of the whole corpus above. *Not
+analysed*: the analysis stopped at the node budget or the memory. Most of the inputs that now
+finish need few graphs: the stringent graph gives the order of 27, the decomposed graph of 79 and
+the first greedy order of 51; the other five need 4 (two inputs), 6, 187 and 1,034 graphs, the
+last two before the proof that there is no order.
+
+| Inputs | Count | Median | 90th percentile | Max | Over 60 s | Over 10 min |
+|---|---|---|---|---|---|---|
+| BGP | 19,202 | 2.2 ms | 4.2 ms | 875.9 s | 1 | 1 |
+| IGP, acyclic stringent rules | 6,822 | 2.1 ms | 7.2 ms | 1,266.8 s | 14 | 4 |
+| IGP, cyclic stringent rules | 2,940 | 11 ms | 1.58 s | 1,683.4 s | 74 | 12 |
+
+Engine times, one run per input, of every input with an order or a proof that there is none; the
+inputs that the corpus run decided keep their times from the table above, and no run here could
+take more than 1 hour. The inputs over 10 minutes are the BGP input on Kdl (`fm2msrr` with
+waypoints only, seed 0, 283,333 updates, all of it in the analysis), the four on Switch, whose
+stringent rules give the order, and 12 with cyclic stringent rules, on Oteglobe, Missouri,
+Columbus and Cogentco.
+
+This run used another machine than `corpus-learn`: an Intel Xeon at 2.10 GHz with 4 cores (at 2.30
+GHz from 20 to 22 December), against 2.80 GHz there, so compare the times of the diamonds and
+triangles with those of the circles only roughly. The same input's time also varies from run to
+run: `double-igp` on UsCarrier with 3 flows (seed 2) was still running at 10 minutes in the first
+pass and finished in 466 s in the third. The run was resumed nine times, after a restart of the
+container or a change of the harness; each time the input that was running ran again from the
+start, and the records already written were kept (`eval/results/env-corpus-unlimited*.json` holds
+the environment of each part).
+
 ### A data-center change: hardware refresh of a Clos fabric (`clos-refresh`)
 
 Not one of the paper's scenarios; added to this repository as a realistic data-center change.
@@ -1478,6 +1599,20 @@ python3 eval/plot.py
 python3 eval/export.py
 ```
 
+The 480 inputs that the corpus run did not decide, with its limits raised (207 hours of machine time
+on the run's machine, nearly all of it in runs that end at a limit). It writes
+`eval/results/corpus-unlimited.jsonl`; `eval/report.py`, `eval/plot.py` and `eval/export.py`, run as
+above, then also write its tables, the end-to-end figure and two CSV files:
+`eval/export/corpus_end_to_end.csv`, every corpus input end to end, and
+`eval/export/corpus_unlimited.csv`, the 480 with their earlier attempts. With
+`--late-caps 3600 21600 0 --late-again` it adds what this run left out: the runs on one thread after
+the 1-hour pass, then a pass of 6 hours and one without a time limit, each followed by its runs on
+one thread:
+
+```bash
+python3 eval/eval.py corpus-unlimited
+```
+
 The table of `fm2mcrr-rehome` (best of five runs per cell; `REPS=1 scripts/rehome.sh 450` runs one
 row once), and the plans checked against its rules for one size:
 
@@ -1557,10 +1692,11 @@ crates/
 ci.sh                formatting, lints and the test suite
 docs/plan.md         the plan
 docs/design.md       implementation notes: interfaces, algorithms, why each pruning rule is exact
-eval/                the evaluation harness (eval.py: corpus, the corpus under the learn search,
-                     fallback, learn search, scaling, SMT; report.py and plot.py: tables and
-                     figures; export.py: CSV files; fetch-zoo.sh: the Topology Zoo)
-eval/figures/        the figure of synthesis time against updates shown above (plot.py)
+eval/                the evaluation harness (eval.py: corpus, the corpus under the learn search
+                     and with its limits raised, fallback, learn search, scaling, SMT; report.py
+                     and plot.py: tables and figures; export.py: CSV files; fetch-zoo.sh: the
+                     Topology Zoo)
+eval/figures/        the figures of synthesis time against updates shown above (plot.py)
 examples/            small instances
 scripts/scale.sh     the scaling table
 scripts/sweep.sh     every scenario on a list of topologies, one table

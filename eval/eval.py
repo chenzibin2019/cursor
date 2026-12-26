@@ -19,24 +19,24 @@ Abilene, power-law and Topology Zoo topologies); no rule set is built by hand.
              once more with the safety cap, so that every input the corpus run decided is
              covered; its record keeps the first attempt.
   corpus-unlimited  Every corpus input that the corpus run did not decide (a budget or the time
-             limit hit before there were rules), again with the learn search and without those
-             limits: no cube or conflict limit, and the node budget at 2^27 (four times the
-             default; it also decides when an IGP task collects garbage, so it cannot go away).
-             Only the machine's memory bounds a run: a watchdog stops a run whose resident
-             memory passes --rss-cap-gib, or the kernel's OOM killer does when the run's memory
-             grows faster than the watchdog looks (both "memory-cap"). In passes, so that no
-             input holds up the others: the first gives every input --first-cap seconds (600),
-             cheapest first (the inputs over the cube budget, then over the node budget, then
-             over the time limit); each later pass runs every input still running at the last
-             pass's limit again, from the start, with the next limit of --late-caps (1 h, then
-             6 h, then none). In each, those stopped in the analysis come first, then those
-             stopped while normalizing the rules, and those stopped in the exact search of the
-             fallback, which can take exponential time, last. After each pass, a run that ended
-             over the node budget or the memory runs once more, with that pass's limit, on one
-             thread with a budget of 2^28, so that its largest task has the memory to itself.
-             Where a stopped run was comes from its thread count (one thread left: past the
-             analysis) and, past the analysis, from a stack sample by gdb, when there is one. A
-             record that replaces another lists the earlier attempts.
+             limit hit before there were rules), again with the learn search and with those
+             limits raised: no cube or conflict limit, and the node budget at 2^27 (four times
+             the default; it also decides when an IGP task collects garbage, so it cannot go
+             away). A watchdog stops a run whose resident memory passes --rss-cap-gib, or the
+             kernel's OOM killer does when the run's memory grows faster than the watchdog looks
+             (both "memory-cap"). In passes, so that no input holds up the others: the first
+             gives every input --first-cap seconds (600), cheapest first (the inputs over the
+             cube budget, then over the node budget, then over the time limit); each later pass
+             runs every input still running at the last pass's limit again, from the start, with
+             the next limit of --late-caps (one pass of 1 h; the run ends after it). In each,
+             those stopped in the analysis come first, then those stopped while normalizing the
+             rules, and those stopped in the exact search of the fallback, which can take
+             exponential time, last. After the first pass, a run that ended over the node budget
+             or the memory runs once more, with that pass's limit, on one thread with a budget of
+             2^28, so that its largest task has the memory to itself; after a later pass too
+             with --late-again. Where a stopped run was comes from its thread count (one thread
+             left: past the analysis) and, past the analysis, from a stack sample by gdb, when
+             there is one. A record that replaces another lists the earlier attempts.
   fallback   E3. Every corpus input whose stringent rules are cyclic, again: timed runs, the
              rule list (which property instances the cycles come from), Z3 on the paper's
              formula (--z3) and a concrete walk of the order (test code that the tool does not
@@ -122,7 +122,7 @@ UNLIMITED_CUBES = 10**12
 UNLIMITED_NODES = 2**27
 UNLIMITED_NODES_ONE_THREAD = 2**28
 UNLIMITED_FIRST_CAP = SAFETY_CAP  # seconds per input in the first pass of corpus-unlimited
-UNLIMITED_LATE_CAPS = (3600.0, 21600.0, 0.0)  # the later passes' limits (0: none)
+UNLIMITED_LATE_CAPS = (3600.0,)  # the later passes' limits (0: none), as in 3600 21600 0
 # The container of the rerun gives the harness and its runs 13.35 GiB together (of the 16 GB of
 # the machine). The cap stays far enough below that for the watchdog, which looks every
 # WATCH_S, to stop a run whose table doubles at memory speed before the kernel's OOM killer
@@ -1005,7 +1005,8 @@ def run_corpus_unlimited(args):
             rec = run(by_id[r["id"]], cap, one_thread=r.get("threads") == 1)
             replace(rec, r)
             show(f"[{f'{cap:g} s' if cap else 'no limit'} {k}/{len(late)}]", rec)
-        again(cap)
+        if args.late_again:
+            again(cap)
 
 
 # The fields of a corpus record that describe its input.
@@ -1323,6 +1324,9 @@ def main():
                     help="corpus-unlimited: seconds per input in each later pass, which runs "
                     "the inputs still running at the last limit again (0: no limit; "
                     f"{' '.join(f'{c:g}' for c in UNLIMITED_LATE_CAPS)})")
+    ap.add_argument("--late-again", action="store_true",
+                    help="corpus-unlimited: after each later pass too, run those over the node "
+                    "budget or the memory once more on one thread with a budget of 2^28")
     ap.add_argument("--rss-cap-gib", type=float, default=RSS_CAP_GIB,
                     help="corpus-unlimited: resident memory a run may reach before it is "
                     f"stopped ({RSS_CAP_GIB:g}; leave room for a table that doubles below the "
