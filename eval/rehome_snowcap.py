@@ -190,9 +190,11 @@ def table():
     for r in rows(SNOWCAP_RUNS):
         snow.setdefault(int(r["routers"]), []).append(r)
     checks = {int(r["routers"]): r for r in rows(CHECKS)}
-    print("| Routers | Updates | Cursor [ms] | Snowcap [s] (min to max, runs) | Snowcap / Cursor "
-          "| Snowcap peak RAM, without swap | States of Cursor's order with a forwarding loop or black hole |")
-    print("|---|---|---|---|---|---|---|")
+    lines = [
+        "| Routers | Updates | Cursor [ms] | Snowcap [s] (min to max, runs) | Snowcap / Cursor "
+        "| Snowcap peak RAM, without swap "
+        "| States of Cursor's order with a forwarding loop or black hole |",
+        "|---|---|---|---|---|---|---|"]
     with open(FIGURE_DATA, "w", newline="") as f:
         w = csv.writer(f, lineterminator="\n")
         w.writerow(["scenario", "routers", "snowcap_s"])
@@ -215,8 +217,9 @@ def table():
             w.writerow(["fm2mcrr-rehome", n, value])
             c = checks.get(n)
             loops = f"{int(c['violating']):,} of {int(c['states']):,}" if c else "not checked"
-            print(f"| {n:,} | {int(rs[0]['updates']):,} | {1000 * t:.1f} | {cell} | {ratio} "
-                  f"| {peak} | {loops} |")
+            lines.append(f"| {n:,} | {int(rs[0]['updates']):,} | {1000 * t:.1f} | {cell} "
+                         f"| {ratio} | {peak} | {loops} |")
+    print("\n".join(lines))  # after the file is complete, in case the reader stops early
 
 
 def main():
