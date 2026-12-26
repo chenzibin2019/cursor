@@ -9,7 +9,7 @@ OUT_DIR (default eval/export):
 - <experiment>.csv       one row per input: the instance, the outcome, the counts, and the times
                          (for repeated runs their median, min and max)
 - <experiment>_runs.csv  one row per timed run, for the experiments that repeat runs
-- corpus_end_to_end.csv  every corpus input once, end to end without the corpus run's limits:
+- corpus_end_to_end.csv  every corpus input once, end to end with the corpus run's limits raised:
                          its corpus-learn row, or its corpus-unlimited row when the corpus run
                          did not decide it (the exp column says which)
 - README.md              what every column means
@@ -99,8 +99,8 @@ RESULT_COLUMNS = [
                                     "the safety cap (600 s), the first attempt's outcome and "
                                     "wall time"),
     ("cap_s", "corpus_unlimited.csv, corpus_end_to_end.csv: the time limit of the run, seconds "
-              "(600 in the first pass, then 3600, then 21600, empty in the last: none); a run "
-              "that finished within it is the same as one without"),
+              "(600 in the first pass, 3600 in the second and last; empty: none, the first runs "
+              "before the passes); a run that finished within it is the same as one without"),
     ("tasks_at_stop", "corpus_unlimited.csv: for a run stopped at the time or memory limit, its "
                       "threads then (1: past the analysis's thread pool, normalizing the rules "
                       "or in the fallback)"),
@@ -118,7 +118,7 @@ RESULT_COLUMNS = [
                                "attempts of an input that ran again, in order: over the node "
                                "budget or the memory, again on one thread with 2^28 nodes; "
                                "still running at the limit of its pass, again from the start "
-                               "with the next limit (600 s, 3600 s, 21600 s, none). Each with "
+                               "with the next limit (600 s, then 3600 s). Each with "
                                "its outcome, wall_s, rss_kb, threads, cap_s, tasks_at_stop, "
                                "phase_at_stop and oom_kill"),
     ("same_order", "learn.csv: both searches of the fallback returned the same sequence"),
@@ -320,7 +320,7 @@ def main():
             write_csv(out / f"{stem}_runs.csv", runs)
             written.append((f"{stem}_runs.csv", len(runs)))
     # Every corpus input once, end to end: the inputs the corpus run did not decide take their
-    # run without its limits.
+    # run with its limits raised.
     learned, unlimited = load(results, "corpus-learn"), load(results, "corpus-unlimited")
     if learned and unlimited:
         by_id = {r["id"]: r for r in learned}

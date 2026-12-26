@@ -572,15 +572,15 @@ def corpus_learn_tables(recs, corpus):
 
 def end_to_end(learned, unlimited):
     """Every corpus input once: its corpus-learn record, or its corpus-unlimited record when the
-    corpus run did not decide it and it ran again without the limits."""
+    corpus run did not decide it and it ran again with the limits raised."""
     by_id = {r["id"]: r for r in learned}
     by_id.update({r["id"]: r for r in unlimited})
     return list(by_id.values())
 
 
 def corpus_unlimited_tables(learned, unlimited, corpus):
-    """The corpus end to end: the inputs that the corpus run did not decide, run again without
-    its limits (eval.py corpus-unlimited), with every other input as corpus-learn ran it."""
+    """The corpus end to end: the inputs that the corpus run did not decide, run again with its
+    limits raised (eval.py corpus-unlimited), with every other input as corpus-learn ran it."""
     tables = []
     ran = {r["id"] for r in unlimited}
     pending = [r for r in corpus if r["outcome"] in NOT_ANALYSED and r["id"] not in ran]
@@ -588,7 +588,7 @@ def corpus_unlimited_tables(learned, unlimited, corpus):
               ("order: fallback", ["decomposition", "greedy", "learn", "solver"]),
               ("no safe order", ["none"]), ("node budget", ["node-budget"]),
               ("memory", ["memory-cap"]),
-              ("still running at the limit, next pass to come", ["time-cap"]),
+              ("still running at the time limit", ["time-cap"]),
               ("other", ["signal", "error", "cube-budget"])]
     groups = [(h, os) for h, os in groups if h.startswith(("order", "no safe"))
               or any(r["outcome"] in os for r in unlimited)]
@@ -596,24 +596,39 @@ def corpus_unlimited_tables(learned, unlimited, corpus):
     def tried(r, outcomes):
         return any(a.get("outcome") in outcomes for a in r.get("attempts") or [])
 
+    def span(s):
+        return f"{s / 3600:g} h" if s >= 3600 else f"{s / 60:g} min"
+
     one_thread = [r for r in unlimited if tried(r, ("node-budget", "memory-cap", "signal"))]
     uncapped = [r for r in unlimited if tried(r, ("time-cap",))]
-    note = ("No cube or conflict limit, the node budget at 2^27 on the default threads; only the "
-            "memory of the machine bounds a run (*memory*: stopped at 12.5 GiB of resident "
-            "memory, 13 GiB until 18 December 2026, 05:00 UTC, or ended by the kernel's OOM "
-            "killer first when the container's 13.35 GiB ran out). Every input had 10 min in "
-            "a first pass; those still running then run again from the start with 1 h, then "
-            "6 h, then without a time limit. *Time*: "
-            "engine time of the inputs with an order or a proof.")
-    for rs, what in ((one_thread, "over the node budget or the memory ran again on one thread "
-                                  "with 2^28 nodes"),
-                     (uncapped, "over 10 min ran again with a longer limit or none")):
+    first = min((a["cap_s"] for r in unlimited for a in r.get("attempts") or []
+                 if a.get("cap_s")), default=None)
+    later = sorted({r["cap_s"] for r in uncapped if r.get("cap_s")})
+    note = ("No cube or conflict limit, the node budget at 2^27 on the default threads "
+            "(*node budget*); a run stops at 12.5 GiB of resident memory (*memory*; 13 GiB "
+            "until 18 December 2026, 05:00 UTC), or the kernel's OOM killer ends it first when "
+            "the container's 13.35 GiB run out.")
+    if first and later:
+        note += (f" Every input had {span(first)} in a first pass; those still running then "
+                 f"ran again from the start with {', then '.join(span(c) for c in later)}, "
+                 "and the run ended after that pass.")
+    note += " *Time*: engine time of the inputs with an order or a proof."
+    for rs, what in ((one_thread, "over the node budget or the memory in the first pass ran "
+                                  "again on one thread with 2^28 nodes"),
+                     (uncapped, f"still running at {span(first or 0)} ran again with "
+                                f"{', then '.join(span(c) for c in later)}")):
         if rs:
             done = sum(1 for r in rs if r["outcome"] in ANALYSED)
             note += (f" {len(rs):,} input{'s' if len(rs) > 1 else ''} {what}; {done:,} of them "
                      "then finished.")
+    left = [r for r in uncapped if r["outcome"] in ("node-budget", "memory-cap", "signal")
+            and r.get("threads") != 1]
+    if left:
+        note += (f" {len(left):,} of those that ran again with a longer limit stopped at the "
+                 "node budget or the memory on the default threads and did not run again on one "
+                 "thread.")
     t = Table("corpus_unlimited",
-              "Inputs the corpus run did not decide, again without its limits (learn search)",
+              "Inputs the corpus run did not decide, again with its limits raised (learn search)",
               ["corpus run", "inputs"] + [h for h, _ in groups]
               + (["not run yet"] if pending else []) + ["time, median", "time, max"], note)
     for fam, flab in (("bgp", "BGP"), ("igp", "IGP")):
@@ -634,8 +649,8 @@ def corpus_unlimited_tables(learned, unlimited, corpus):
     done = [r for r in unlimited if r["outcome"] in ANALYSED and r.get("phases")]
     if done:
         t = Table("corpus_unlimited_phases",
-                  "Where the time goes without the corpus run's limits, on the inputs it did not "
-                  "decide that now finish",
+                  "Where the time goes with the corpus run's limits raised, on the inputs it "
+                  "did not decide that now finish",
                   ["family", "inputs", "rules out of the analysis: median", "max",
                    "analysis: median", "max", "normalizing the rules: median", "max",
                    "fallback: median", "max", "share of the time normalizing the rules"],
@@ -659,7 +674,7 @@ def corpus_unlimited_tables(learned, unlimited, corpus):
                   fmt_time(median(nm)), fmt_time(max(nm)), fmt_time(median(fb)),
                   fmt_time(max(fb)), f"{100 * sum(nm) / total:.0f}%" if total else "")
         tables.append(t)
-    stopped = [r for r in unlimited if r["outcome"] in ("time-cap", "memory-cap")]
+    stopped = [r for r in unlimited if r["outcome"] in ("time-cap", "node-budget", "memory-cap")]
     if stopped:
         phases = [("analysis", "analysis"), ("normalize", "normalizing the rules"),
                   ("fallback", "fallback search")]
@@ -668,16 +683,21 @@ def corpus_unlimited_tables(learned, unlimited, corpus):
                   ["last limit", "inputs"] + [lab for _, lab in phases] + ["other or unknown"],
                   "*Analysis*: more than one thread left (the analysis runs on a thread pool "
                   "that cursor synth drops afterwards); past it, a stack sample by gdb at the "
-                  "stop. *Unknown*: stopped before the harness took samples.")
+                  "stop. *Node budget*: in the analysis, whose tasks hold the BDDs. *Unknown*: "
+                  "stopped before the harness took samples.")
         def limit(r):
             """The limit a run stopped at, as a sort key with its label: the time limit of its
-            pass, or the memory."""
+            pass, the node budget or the memory."""
+            if r["outcome"] == "node-budget":
+                return (1, 0, "node budget")
             if r["outcome"] == "memory-cap":
-                return (1, 0, "memory")
+                return (1, 1, "memory")
             c = r.get("cap_s") or 0
             return (0, c, f"{c / 3600:g} h" if c >= 3600 else f"{c / 60:g} min")
 
         def where(r):
+            if r["outcome"] == "node-budget":
+                return "analysis"
             return r.get("phase_at_stop") or (
                 "analysis" if r.get("tasks_at_stop") not in (None, 1) else None)
 
@@ -690,17 +710,17 @@ def corpus_unlimited_tables(learned, unlimited, corpus):
 
     merged = end_to_end(learned, unlimited)
     waiting = {r["id"] for r in pending}
-    # Still running at the limit of the last pass, and not yet run in the next.
+    # Still running at the time limit of the last pass.
     later = {r["id"] for r in unlimited if r["outcome"] == "time-cap"}
     t = Table("corpus_unlimited_graphs",
-              "Dependency graphs explored per input, every corpus input end to end, without the "
-              "corpus run's limits (learn search)",
+              "Dependency graphs explored per input, every corpus input end to end, with the "
+              "corpus run's limits raised (learn search)",
               ["family", "inputs", "not analysed"] + (["not run yet"] if pending else [])
-              + (["still running at the limit, next pass to come"] if later else [])
+              + (["still running at the time limit"] if later else [])
               + [b for b, _, _ in CORPUS_GRAPH_BINS],
               "The inputs the corpus run decided as corpus-learn ran them (none hit a limit "
-              "there), the others without the limits. *Not analysed*: the analysis did not "
-              "finish within the memory of the machine.")
+              "there), the others with the limits raised. *Not analysed*: the analysis "
+              "stopped at the node budget or the memory stop.")
     fams = [("BGP", "bgp", None), ("IGP", "igp", None)] + [
         (f"IGP, {f} flow{'s' if f > 1 else ''}", "igp", f)
         for f in sorted({r["flows"] for r in corpus if r["family"] == "igp"})]
@@ -718,8 +738,8 @@ def corpus_unlimited_tables(learned, unlimited, corpus):
     tables.append(t)
 
     t = Table("corpus_unlimited_time",
-              "Synthesis time of every corpus input end to end, without the corpus run's limits "
-              "(learn search)",
+              "Synthesis time of every corpus input end to end, with the corpus run's limits "
+              "raised (learn search)",
               ["family", "inputs", "median", "90th percentile", "max", "over 60 s", "over 10 min",
                "over 1 h"],
               "Engine time of every input with an order or a proof that there is none; the "

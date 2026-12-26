@@ -632,19 +632,20 @@ def f8_corpus_learn(recs):
     save(fig, "f8_corpus_learn")
 
 
-def f9_corpus_end_to_end(learned, unlimited):
+def f11_corpus_end_to_end(learned, unlimited):
     """Synthesis time against the number of updates, every corpus input end to end: those the
-    corpus run decided as corpus-learn ran them, the others without the corpus run's limits
+    corpus run decided as corpus-learn ran them, the others with the corpus run's limits raised
     (eval.py corpus-unlimited), marked as diamonds."""
     recs = R.end_to_end(learned, unlimited)
     dec = [r for r in recs if r["outcome"] in R.ANALYSED and r.get("engine_s") is not None]
     if not dec:
         return
-    # Runs without the limits that ended before a result (over the first pass's time limit and
-    # not yet run in the second, or at the node budget or the memory): plotted at the time they
+    # Runs with the limits raised that ended before a result (still running at the time limit
+    # of their last pass, or at the node budget or the memory stop): plotted at the time they
     # stopped, a lower bound of their synthesis time.
     stopped = [r for r in unlimited if r["outcome"] not in R.ANALYSED and r.get("wall_s")
                and r.get("updates")]
+    caps = [r["cap_s"] for r in stopped if r["outcome"] == "time-cap" and r.get("cap_s")]
     fams = [("bgp", "BGP scenarios", SLOT[0]), ("igp", "IGP scenarios", SLOT[1])]
     fig, ax = plt.subplots(figsize=(4.6, 3.6))
     fig.subplots_adjust(left=0.15, right=0.97, top=0.83, bottom=0.12)
@@ -671,6 +672,13 @@ def f9_corpus_end_to_end(learned, unlimited):
     pow10_axis(ax.xaxis)
     pow10_axis(ax.yaxis)
     grid(ax)
+    if caps:
+        # The longest time limit: the inputs still running then sit on this line.
+        cap = max(caps)
+        ax.axhline(cap, color=INK2, lw=REF, ls=(0, (4, 2.7)), zorder=2)
+        ax.annotate(f"{cap / 3600:g} h limit" if cap >= 3600 else f"{cap / 60:g} min limit",
+                    (ax.get_xlim()[0], cap), xytext=(3, 2), textcoords="offset points",
+                    color=INK2, fontsize=7, ha="left", va="bottom")
     ax.set_xlabel("Number of updates")
     ax.set_ylabel("Synthesis time [s]")
     lifted = sum(1 for r in dec if r["exp"] == "corpus-unlimited")
@@ -679,7 +687,8 @@ def f9_corpus_end_to_end(learned, unlimited):
                       label=f"{lab} ({sum(1 for r in dec if r['family'] == f):,})")
                for f, lab, c in fams]
     handles.append(Line2D([], [], ls="none", marker="D", ms=6 * PT, mfc="none", mec=INK,
-                          mew=0.75 * PT, label=f"analysed only without the limits ({lifted:,})"))
+                          mew=0.75 * PT,
+                          label=f"analysed only with the limits raised ({lifted:,})"))
     if stopped:
         handles.append(Line2D([], [], ls="none", marker="^", ms=6 * PT, mfc=SURFACE, mec=INK,
                               mew=1.25 * PT,
@@ -693,7 +702,7 @@ def f9_corpus_end_to_end(learned, unlimited):
                         bbox_to_anchor=(0, 1.01 + 0.065 * (len(rows) - 1 - k)), ncol=len(row),
                         borderaxespad=0, columnspacing=1.2, handletextpad=0.4)
         ax.add_artist(leg)
-    save(fig, "f9_corpus_end_to_end")
+    save(fig, "f11_corpus_end_to_end")
 
 
 def main():
@@ -718,7 +727,7 @@ def main():
     if corpus_learn:
         f8_corpus_learn(corpus_learn)
     if corpus_learn and corpus_unlimited:
-        f9_corpus_end_to_end(corpus_learn, corpus_unlimited)
+        f11_corpus_end_to_end(corpus_learn, corpus_unlimited)
 
 
 if __name__ == "__main__":
