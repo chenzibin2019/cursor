@@ -27,8 +27,9 @@ Columns of the Snowcap runs: the instance's counts from `cursor gen`; modifiers,
 (one per update here); conditions, of the policy (routers times prefixes); outcome ("order",
 "timeout": no order within --snowcap-limit, "no-memory": the memory ran out first); snowcap_s, the
 time of `snowcap::synthesize` alone (else the time until the run stopped); replay, "ok" when the
-order, replayed on a fresh network, keeps the property after every step; peak_rss_kb. Snowcap
-searches in a random order that cannot be seeded, so the runs of one instance differ.
+order, replayed on a fresh network, keeps the property after every step; peak_rss_kb, the peak in
+RAM, without what was swapped out (so near the size of the RAM, more was in use). Snowcap searches
+in a random order that cannot be seeded, so the runs of one instance differ.
 """
 
 import argparse
@@ -190,7 +191,7 @@ def table():
         snow.setdefault(int(r["routers"]), []).append(r)
     checks = {int(r["routers"]): r for r in rows(CHECKS)}
     print("| Routers | Updates | Cursor [ms] | Snowcap [s] (min to max, runs) | Snowcap / Cursor "
-          "| Snowcap peak memory | States of Cursor's order with a forwarding loop or black hole |")
+          "| Snowcap peak RAM, without swap | States of Cursor's order with a forwarding loop or black hole |")
     print("|---|---|---|---|---|---|---|")
     with open(FIGURE_DATA, "w", newline="") as f:
         w = csv.writer(f, lineterminator="\n")
