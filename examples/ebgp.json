@@ -1,0 +1,17 @@
+{
+  "routers": ["old", "new", "leaf1", "leaf2"],
+  "asns": [
+    {"router": "old", "asn": 65000}, {"router": "new", "asn": 65000},
+    {"router": "leaf1", "asn": 65001}, {"router": "leaf2", "asn": 65002}
+  ],
+  "links": [],
+  "ebgp": [{"a": "leaf1", "b": "old"}, {"a": "leaf2", "b": "old"}],
+  "external": [{"router": "leaf2", "prefix": "rack2"}],
+  "updates": [
+    {"id": "rm1", "deltas": [{"remove_ebgp": {"a": "leaf1", "b": "old"}}]},
+    {"id": "rm2", "deltas": [{"remove_ebgp": {"a": "leaf2", "b": "old"}}]},
+    {"id": "add1", "deltas": [{"add_ebgp": {"a": "leaf1", "b": "new"}}]},
+    {"id": "add2", "deltas": [{"add_ebgp": {"a": "leaf2", "b": "new"}}]}
+  ],
+  "properties": [{"reachability": {"src": "leaf1", "prefix": "rack2"}}]
+}

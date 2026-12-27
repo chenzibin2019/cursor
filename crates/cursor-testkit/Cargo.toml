@@ -1,0 +1,14 @@
+[package]
+name = "cursor-testkit"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+cursor-bdd.workspace = true
+cursor-model.workspace = true
+cursor-rules.workspace = true
+cursor-core.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true
+cursor-scenarios.workspace = true

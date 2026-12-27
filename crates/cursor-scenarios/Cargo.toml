@@ -1,0 +1,8 @@
+[package]
+name = "cursor-scenarios"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+cursor-model.workspace = true
+serde_json.workspace = true

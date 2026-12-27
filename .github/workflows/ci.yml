@@ -1,0 +1,40 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  # Pinned so that a new clippy release cannot fail the build on its own (ci.sh denies warnings).
+  RUST_TOOLCHAIN: "1.97.0"
+
+jobs:
+  ci:
+    name: fmt, clippy, tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+          components: rustfmt, clippy
+
+      - uses: Swatinem/rust-cache@v2
+
+      # The same checks as a local run: formatting, lints (with and without mimalloc) and
+      # `cargo test --workspace --release`. The comparison with an external SMT solver is skipped
+      # because CURSOR_Z3 is not set.
+      - name: ci.sh
+        run: ./ci.sh
